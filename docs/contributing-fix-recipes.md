@@ -127,10 +127,19 @@ with it `remediation_target`) in `audit_report.py` and `FIX_TYPE` in `automerge_
 these files only `automerge_eligibility.py` is on its shared-plumbing list. Name each such edit in
 the pull request so a platform owner reviews it.
 
-The broker verifies only a fix that adds a file. A recipe that changes a field in an existing
-manifest needs the `edit-manifest` verb. Its editor
+The broker also verifies a recipe that changes declared scalar fields in an existing manifest
+through the `edit-manifest` verb. Its editor
 ([`fix_recipes/yaml_edit.py`](../agents/platform/scripts/fix_recipes/yaml_edit.py)) sets one scalar
 in block-style YAML and refuses what it cannot edit exactly: anchors, aliases and tags anywhere in
 the document, Helm templates anywhere in the file, and flow style or block scalars on the edited
-path. The broker side of the verb is not on `main` yet, so an edit recipe cannot be verified for
-auto-merge today.
+path. The broker side lives in
+[`agents/platform/scripts/automerge_edit.py`](../agents/platform/scripts/automerge_edit.py)
+(`verify_edited_manifest`) and is wired into
+[`agents/platform/scripts/vcs_broker.py`](../agents/platform/scripts/vcs_broker.py)
+(`_recognized_recipe_kind` and `_edit_manifest_refusal`): for a recipe declaring
+`verify: edit-manifest` (with `edit_api_version`, `edit_kind`, `edit_paths`, and `allowed_edit` in
+`fix.py`), it checks the single-file diff inside `clusters/<cluster>/` against the base and head the
+broker reads itself and requires `yaml_edit.set_scalar` to reproduce the head byte for byte.
+Verified edits are not labelled for auto-merge yet, though: `_edit_manifest_refusal` stops after
+naming the verified recipe because the cluster behind a manifest's path is not yet resolved to the
+project and location the automation rules and safety checks read.
