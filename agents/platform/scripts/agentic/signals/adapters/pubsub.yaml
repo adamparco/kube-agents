@@ -1,0 +1,30 @@
+schema: kube-agents.signal-adapter/v1
+name: pubsub
+description: Google Cloud Pub/Sub push envelope wrapping a base64-encoded JSON payload.
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+envelope:
+  unwrap_base64_json:
+    - message.data
+    - data
+  delegate_adapter_path:
+    - message.attributes.adapter
+    - attributes.adapter
+  fallback_adapter: generic
+  preserve_fields:
+    message_id:
+      - message.messageId
+      - message.message_id
+      - messageId
+    publish_time:
+      - message.publishTime
+      - message.publish_time
+      - publishTime
+    subscription:
+      - subscription
+    attributes:
+      - message.attributes
+      - attributes

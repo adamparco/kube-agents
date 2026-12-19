@@ -1,0 +1,140 @@
+schema: kube-agents.signal-adapter/v1
+name: pagerduty
+description: PagerDuty webhook v3 (with v2 fallback) incident event payload.
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+auth:
+  mode: hmac-sha256
+  header: X-PagerDuty-Signature
+  prefix: "v1="
+
+state_map:
+  "incident.triggered": firing
+  "incident.escalated": firing
+  "incident.reopened": firing
+  "incident.acknowledged": info
+  "incident.annotated": info
+  "incident.reassigned": info
+  "incident.delegated": info
+  "incident.priority_updated": info
+  "incident.resolved": resolved
+  "incident.trigger": firing
+  "incident.acknowledge": info
+  "incident.resolve": resolved
+  triggered: firing
+  acknowledged: info
+  resolved: resolved
+
+severity_map:
+  p1: critical
+  p2: critical
+  sev1: critical
+  sev2: critical
+  high: critical
+  critical: critical
+  error: critical
+  p3: warning
+  sev3: warning
+  warning: warning
+  warn: warning
+  low: warning
+  p4: info
+  p5: info
+  info: info
+
+fields:
+  kind:
+    literal: alert
+  state:
+    - event.event_type
+    - event.data.status
+    - messages[0].event
+    - messages[0].incident.status
+  severity:
+    - event.data.priority.summary
+    - event.data.priority.name
+    - event.data.urgency
+    - messages[0].incident.urgency
+  dedupe_id:
+    - event.data.id
+    - event.data.incident_key
+    - messages[0].incident.id
+    - event.id
+  title:
+    - event.data.title
+    - messages[0].incident.title
+    - messages[0].incident.summary
+  summary:
+    - event.data.body.details.message
+    - event.data.body.details.summary
+    - path: event.data.body.details
+      json_dump: true
+    - event.data.description
+    - event.data.title
+    - messages[0].incident.description
+  reason:
+    - event.event_type
+    - event.data.service.summary
+    - messages[0].event
+  started_at:
+    - event.data.created_at
+    - event.occurred_at
+    - messages[0].created_on
+  untrusted_excerpt:
+    - event.data.body.details
+    - event.data.title
+  target:
+    project:
+      - event.data.body.details.project
+      - event.data.body.details.project_id
+    location:
+      - event.data.body.details.location
+      - event.data.body.details.region
+    cluster:
+      - event.data.body.details.cluster
+    namespace:
+      - event.data.body.details.namespace
+    kind:
+      - event.data.body.details.kind
+    name:
+      - event.data.body.details.pod
+      - event.data.body.details.resource
+      - event.data.service.summary
+    workload:
+      - event.data.body.details.workload
+      - event.data.service.summary
+      - messages[0].incident.service.summary
+    node:
+      - event.data.body.details.node
+  labels:
+    extra:
+      service:
+        - event.data.service.summary
+        - messages[0].incident.service.summary
+      service_id:
+        - event.data.service.id
+        - messages[0].incident.service.id
+      urgency:
+        - event.data.urgency
+        - messages[0].incident.urgency
+      priority: event.data.priority.summary
+      incident_number: event.data.number
+      escalation_policy: event.data.escalation_policy.summary
+  annotations:
+    extra:
+      event_id: event.id
+      event_type: event.event_type
+      team: event.data.teams[0].summary
+  external:
+    url:
+      - event.data.html_url
+      - messages[0].incident.html_url
+    incident_id:
+      - event.data.id
+      - messages[0].incident.id
+    monitor_id:
+      - event.data.service.id
+      - messages[0].incident.service.id
