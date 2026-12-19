@@ -1,0 +1,17 @@
+# Turn off automatic token mounting on an unbound ServiceAccount.
+kind: unbound-sa-automount
+name: unbound-service-account token fixes
+title: Unbound service account tokens
+dial_environment: dev
+owner: platform
+eval_case: post-merge-unbound-sa-automount
+applied: field_equals
+applied_resource: serviceaccounts
+applied_noun: service account
+applied_field: automountServiceAccountToken
+applied_value: "false"
+health: none
+verify: edit-manifest
+edit_api_version: v1
+edit_kind: ServiceAccount
+edit_paths: automountServiceAccountToken

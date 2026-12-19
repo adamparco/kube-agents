@@ -31,6 +31,7 @@ from .types import (
     BLAST_UNKNOWN,
     CHANGE_ADDED,
     CHANGE_DELETED,
+    CHANGE_MODIFIED,
     CHANGE_RENAMED,
     DIM_BLAST_RADIUS,
     DIM_DISRUPTIVENESS,
@@ -346,6 +347,22 @@ _OVERLAY_SEGMENTS = frozenset({"patches", "overlays"})
 _TEMPLATE_DIR_SEGMENTS = frozenset({"templates"})
 _TERRAFORM_EXTENSIONS = frozenset({".tf", ".tfvars", ".hcl", ".tofu"})
 _TERRAFORM_COMPOUND_SUFFIXES = (".tf.json", ".tofu.json", ".tfvars.json")
+_TF_DISRUPTION_GRADE = {
+    "in-place": (RISK_LOW, BLAST_LOW, REVERT_EASY, DISRUPT_NONE, "TERRAFORM_GKE_IN_PLACE"),
+    "drain": (RISK_MEDIUM, BLAST_MEDIUM, REVERT_MODERATE, DISRUPT_DISRUPTIVE, "TERRAFORM_GKE_DRAIN"),
+    "node-recreate": (RISK_HIGH, BLAST_HIGH, REVERT_DIFFICULT, DISRUPT_DISRUPTIVE, "TERRAFORM_GKE_NODE_RECREATE"),
+    "forces-new": (RISK_CRITICAL, BLAST_CRITICAL, REVERT_IRREVERSIBLE, DISRUPT_DESTRUCTIVE, "TERRAFORM_GKE_FORCES_NEW"),
+}
+
+
+def _load_verify_render():
+    """Lazily import `agentic.verify.render` when available, else return None."""
+    try:
+        from agentic.verify import render as verify_render
+
+        return verify_render
+    except Exception:  # noqa: BLE001 -- optional when risk_classifier runs standalone
+        return None
 
 _MODE_SYMLINK = "120000"
 _MODE_GITLINK = "160000"
@@ -773,12 +790,82 @@ def _is_kube_agents_group(group: str) -> bool:
     )
 
 
-def classify_changes(changes: list[FileChange]) -> ClassificationResult:
+def _expand_with_verify_render(
+    changes: list[FileChange],
+    render_context: dict[str, Any] | None,
+) -> list[FileChange]:
+    """Replace unrendered Helm/Kustomize entries with rendered YAML when `render_context` names a repo."""
+    if not render_context:
+        return changes
+    repo_dir = render_context.get("repo_dir")
+    if not repo_dir:
+        return changes
+    needs_render = any(
+        (not fc.rendered) and (_is_unrendered_package_path(fc.path) or "/templates/" in f"/{fc.path.lower()}")
+        for fc in changes
+    )
+    if not needs_render:
+        return changes
+    verify_render = _load_verify_render()
+    if verify_render is None:
+        return changes
+    rendered = verify_render.render_changes(
+        repo_dir=repo_dir,
+        base_ref=render_context.get("base_ref"),
+        head_ref=render_context.get("head_ref"),
+        no_hooks=bool(render_context.get("no_hooks", False)),
+    )
+    rendered_entries = [
+        entry
+        for entry in (rendered.get("rendered_files") or [])
+        if isinstance(entry, dict) and entry.get("format") in ("helm", "kustomize")
+    ]
+    if not rendered_entries or rendered.get("errors"):
+        return changes
+    covered_roots = [str(entry.get("root") or "").strip("/") for entry in rendered_entries]
+
+    def _is_covered(path: str) -> bool:
+        norm = path.strip("/")
+        for root in covered_roots:
+            if not root or norm == root or norm.startswith(f"{root}/"):
+                return True
+        return False
+
+    kept = [fc for fc in changes if fc.rendered or not _is_covered(fc.path)]
+    for entry in rendered_entries:
+        before_text = str(entry.get("before") or "")
+        after_text = str(entry.get("after") or "")
+        if before_text and after_text:
+            ctype = CHANGE_MODIFIED
+        elif after_text:
+            ctype = CHANGE_ADDED
+        else:
+            ctype = CHANGE_DELETED
+        kept.append(
+            FileChange(
+                path=str(entry.get("path") or "rendered.yaml"),
+                change_type=ctype,
+                before=before_text.encode("utf-8") if before_text else None,
+                after=after_text.encode("utf-8") if after_text else None,
+                before_mode="100644" if before_text else "",
+                after_mode="100644" if after_text else "",
+                rendered=True,
+            )
+        )
+    return kept
+
+
+def classify_changes(
+    changes: list[FileChange],
+    *,
+    render_context: dict[str, Any] | None = None,
+) -> ClassificationResult:
     """Deterministically classify a list of changed PR files across all 4 risk axes."""
     if not changes:
         return unknown_result("EMPTY_PR_DIFF", "pull request contains no changed files")
 
     raw_file_count = len(changes)
+    changes = _expand_with_verify_render(changes, render_context)
     expanded = _expand_cross_boundary_renames(changes)
 
     # Sort changes deterministically by path
@@ -1176,6 +1263,76 @@ def classify_changes(changes: list[FileChange]) -> ClassificationResult:
         # `.tf.json`/`.tofu.json` and oversized `.tf` deletions keep HIGH/CRITICAL destructive!)
         if _is_terraform_path(norm_path):
             any_effective = True
+            if (
+                fc.change_type != CHANGE_DELETED
+                and fc.before is not None
+                and fc.after is not None
+                and not fc.is_binary
+                and not fc.oversized
+                and fc.after_mode != _MODE_EXEC
+            ):
+                verify_render = _load_verify_render()
+                if verify_render is not None:
+                    tf_changes, tf_disrupt, tf_supported = verify_render.classify_terraform_diff(
+                        fc.before.decode("utf-8", errors="replace"),
+                        fc.after.decode("utf-8", errors="replace"),
+                        file_path=norm_path,
+                        provider_schema=(render_context or {}).get("provider_schema"),
+                    )
+                    grade = _TF_DISRUPTION_GRADE.get(tf_disrupt)
+                    if tf_supported and grade is not None:
+                        base_risk, base_blast, base_rev, base_disrupt, code = grade
+                        if _is_production_path(norm_path):
+                            base_risk = escalate_risk(
+                                base_risk,
+                                high_impact=base_disrupt in (DISRUPT_DISRUPTIVE, DISRUPT_DESTRUCTIVE),
+                            )
+                        sec_reasons = _scan_raw_blob_secrets(fc.after, norm_path, is_binary=fc.is_binary)
+                        if sec_reasons:
+                            reasons.extend(sec_reasons)
+                            base_risk = combine_risk(base_risk, RISK_CRITICAL)
+                            base_blast = combine_blast_radius(base_blast, BLAST_HIGH)
+                            base_rev = combine_revertability(base_rev, REVERT_IRREVERSIBLE)
+                        if tf_changes:
+                            for ch in tf_changes:
+                                reasons.append(
+                                    Reason(
+                                        code=code,
+                                        dimension=DIM_DISRUPTIVENESS,
+                                        severity=base_risk,
+                                        message=f"Terraform {ch['resource']}.{ch['field']} change classified as {ch['disruption']}",
+                                        file=norm_path,
+                                        field_path=str(ch["field"]),
+                                    )
+                                )
+                        else:
+                            reasons.append(
+                                Reason(
+                                    code=code,
+                                    dimension=DIM_DISRUPTIVENESS,
+                                    severity=base_risk,
+                                    message=f"Terraform GKE file {norm_path!r} has no effective attribute change",
+                                    file=norm_path,
+                                )
+                            )
+                        file_verdicts.append(
+                            FileVerdict(
+                                path=norm_path,
+                                old_path=norm_old,
+                                change_type=fc.change_type,
+                                category="terraform",
+                                risk_level=base_risk,
+                                blast_radius=base_blast,
+                                revertability=base_rev,
+                                disruptiveness=base_disrupt,
+                                supported=True,
+                            )
+                        )
+                        overall_risk = combine_risk(overall_risk, base_risk)
+                        overall_blast = combine_blast_radius(overall_blast, base_blast)
+                        overall_revert = combine_revertability(overall_revert, base_rev)
+                        overall_disrupt = combine_disruptiveness(overall_disrupt, base_disrupt)
+                        continue
             all_supported = False
             unsupported_files += 1
             if fc.change_type == CHANGE_DELETED:

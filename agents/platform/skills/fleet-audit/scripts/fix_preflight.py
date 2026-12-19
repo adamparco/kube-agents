@@ -78,7 +78,9 @@ def unanswered(kind: str, detail: str) -> list[dict]:
 
 def read_spec(kind: str, checks) -> recheck.Recheck:
     """The re-check's read for the kind, with the recipe's own `read_kinds`."""
-    return recheck.RECHECKS[kind]._replace(kinds=checks.read_kinds)
+    if kind in recheck.RECHECKS:
+        return recheck.RECHECKS[kind]._replace(kinds=checks.read_kinds)
+    return recheck.Recheck(checks.read_kinds, ())
 
 
 def budget_from_text(text: str, namespace: str) -> tuple[str, dict] | None:
@@ -151,6 +153,18 @@ CHANGES: dict[str, Callable[[dict, str | None], tuple[SimpleNamespace | None, st
 }
 
 
+def describe_for(kind: str) -> Callable[[dict, str | None], tuple[SimpleNamespace | None, str]] | None:
+    """Return the `(finding, file_text) -> (change, why)` descriptor from `CHANGES` or `fix.py`."""
+    if kind in CHANGES:
+        return CHANGES[kind]
+    try:
+        fix_module = registry.generator(kind)
+    except registry.RecipeError:
+        return None
+    descriptor = getattr(fix_module, "describe_change", None)
+    return descriptor if callable(descriptor) else None
+
+
 def check_fix(
     finding: dict,
     file_text: str | None,
@@ -170,8 +184,8 @@ def check_fix(
     kind = str(finding.get("check") or "")
     answer = {"finding_id": str(finding.get("id", "")), "command": "", "eligible": False}
     checks = recipe_checks(kind)
-    describe = CHANGES.get(kind)
-    if checks is None or describe is None or kind not in recheck.RECHECKS:
+    describe = describe_for(kind)
+    if checks is None or describe is None:
         answer["checks"] = unanswered(kind, f"no recipe checks a {kind or 'unnamed'} fix before it opens")
         return answer
     change, why = describe(finding, file_text)

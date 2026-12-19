@@ -3293,10 +3293,11 @@ def safety_section(group: list[dict], snapshot: dict[str, bytes], manifest: dict
     """
     if automerge_switch() == SWITCH_OFF:
         return ""
+    known_checks = registered_fix_checks()
     budgets = [
         f
         for f in group
-        if str(f.get("check") or "") == GENERATED_FIX_CHECK
+        if str(f.get("check") or "") in known_checks
         and (f.get("remediation") or {}).get("kind") == MANIFEST_REMEDIATION_KIND
     ]
     if not budgets:
@@ -3313,6 +3314,7 @@ def safety_section(group: list[dict], snapshot: dict[str, bytes], manifest: dict
     }
     answers = []
     for finding in budgets:
+        finding_kind = str(finding.get("check") or GENERATED_FIX_CHECK)
         path = str((finding.get("remediation") or {}).get("path") or "")
         raw = snapshot.get(path)
         if GENERATED_THIS_RUN.get(str(finding.get("id", ""))) != path:
@@ -3323,7 +3325,7 @@ def safety_section(group: list[dict], snapshot: dict[str, bytes], manifest: dict
                 "command": "",
                 "eligible": False,
                 "checks": preflight.unanswered(
-                    GENERATED_FIX_CHECK,
+                    finding_kind,
                     "the audit did not write this file on this run at the path it chooses for the budget, so it was not read again"
                 ),
             })
@@ -3339,7 +3341,7 @@ def safety_section(group: list[dict], snapshot: dict[str, bytes], manifest: dict
                 "finding_id": str(finding.get("id", "")),
                 "command": "",
                 "eligible": False,
-                "checks": preflight.unanswered(GENERATED_FIX_CHECK, f"the check failed ({type(exc).__name__}: {exc})"),
+                "checks": preflight.unanswered(finding_kind, f"the check failed ({type(exc).__name__}: {exc})"),
             }
         answers.append(answer)
     eligible = len(budgets) == len(group) and all(a["eligible"] for a in answers)
@@ -16220,12 +16222,12 @@ def _remediation_budget(finding: dict, snapshot: dict[str, bytes] | None) -> str
 def remediation_target(group: list[dict], snapshot: dict[str, bytes] | None = None) -> dict | None:
     """The finding a group fixes, for the post-merge check, else None.
 
-    Only a group of one GENERATED_FIX_CHECK finding: the check re-checks one
+    Only a group of one registered fix-recipe finding: the check re-checks one
     workload, so a group fixing several is not followed. When `snapshot` holds
     the fix's PodDisruptionBudget YAML, includes its `metadata.name` as
     `budget`.
     """
-    if len(group) != 1 or str(group[0].get("check", "")) != GENERATED_FIX_CHECK:
+    if len(group) != 1 or str(group[0].get("check", "")) not in registered_fix_checks():
         return None
     finding = group[0]
     target = {key: str(finding.get(field) or "") for key, field in
@@ -18671,7 +18673,7 @@ def sync_open_remediation_labels(
         # label it applied comes off once the switch, the rules or the cluster
         # no longer allow it.
         if carries_practice_label(pr) or any(
-            str(f.get("check") or "") == GENERATED_FIX_CHECK for f in group
+            str(f.get("check") or "") in registered_fix_checks() for f in group
         ):
             request_practice_label(repo, number)
     # A labelled fix whose finding is not a manifest group this run (left
@@ -20028,6 +20030,26 @@ def unwritten_refusal_message(
         "written or declined."
     )
     return " ".join(parts)
+
+
+def registered_fix_checks(*, verify: str | None = None) -> frozenset[str]:
+    """Registered fix-recipe check ids from `fix_recipes.registry` (always includes `GENERATED_FIX_CHECK`)."""
+    try:
+        from fix_recipes import registry
+
+        items = registry.recipes()
+        if verify is not None:
+            return frozenset(r.kind for r in items if r.verify == verify)
+        return frozenset(r.kind for r in items) | {GENERATED_FIX_CHECK}
+    except Exception:  # noqa: BLE001 -- preserve no-pdb when registry is unavailable
+        return frozenset({GENERATED_FIX_CHECK}) if verify in (None, "add-manifest") else frozenset()
+
+
+def _recipe_manifest(kind: str, candidate: dict, finding_id: str) -> tuple[str, str] | None:
+    """`(name, text)` from `kind`'s registered recipe generator, or None."""
+    from fix_recipes import registry
+
+    return registry.generator(kind).generate(candidate, finding_id)
 
 
 def _no_pdb_fix():
