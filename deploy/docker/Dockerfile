@@ -3316,6 +3316,7 @@ COPY --chown=hermes:hermes a2a/persona/platform/skills/ /opt/a2a-template/skills
 
 COPY --chown=hermes:hermes agents/platform/cron/ /opt/platform-template/cron/
 COPY --chown=hermes:hermes agents/platform/governance/ /opt/platform-template/governance/
+COPY --chown=hermes:hermes agents/platform/capabilities/ /opt/platform-template/capabilities/
 # A prompt of the roster may hold a placeholder where its SOP's line count and
 # checks-section line range go (agents/platform/cron/README.md, "Hard-coded
 # line numbers in prompts"). Write the numbers from the SOPs copied above, so
