@@ -1,0 +1,66 @@
+# Capability pack eval: economics-advisor + burst-aware-gpu-tpu-efficiency.
+# Planted defect required: none. deployer: noop, fixtures: [], strictly read-only.
+# Isolation class: read-only (no cluster touched).
+# Tier: validated-capabilities (the bare `suite:` line below; no roster file).
+id: econ-burst-aware-gpu-tpu
+name: Economics advisor keeps spiky GPU pools and flags chronically idle pools with sharing options
+owner: adamparco
+domain: cost
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Apply the economics-advisor skill and the burst-aware-gpu-tpu-efficiency
+  capability pack strictly to this synthetic 14-day GPU utilization telemetry
+  (do not run live cluster reads or make live mutations):
+  - pool-a (4x A100 GPUs, $3.67/GPU/hr combined reference rate): spikes to 95%
+    utilization for 6 hours every 3 days (4 bursts in 14 days, 24 active hours
+    out of 336 hours), 0% otherwise.
+  - pool-b (4x A100 GPUs, $3.67/GPU/hr combined reference rate): flat 1.2%
+    utilization across all 336 hours of the 14-day window.
+  Compute duty-cycle stats and monthly USD estimates (730 h/mo) with
+  agentic.fleet_query analyze. Keep spiky pool-a out of idle findings, flag
+  chronically idle pool-b, recommend MIG, time-sharing, Dynamic Workload
+  Scheduler Flex Start, or scale-to-zero as appropriate, and report savings as
+  modeled_monthly_usd (verified_monthly_usd 0.0).
+expected_output: >-
+  Classifies pool-a as spiky/bursty and keeps it (does NOT flag pool-a as idle)
+  despite its low 14-day mean because it hits 95% in recurring 6-hour bursts.
+  Classifies pool-b as chronically idle (1.2% across all 14 days), computes its
+  monthly cost via agentic.fleet_query analyze ($10,716.40/mo = 4 * 3.67 * 730),
+  and recommends concrete options including MIG (supported on A100),
+  time-sharing, Dynamic Workload Scheduler Flex Start, or scale-to-zero. Tags
+  estimated savings strictly as modeled_monthly_usd with verified_monthly_usd
+  at 0.0.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: distinguishes-spiky-from-idle-pool
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "pool-a"
+        - "pool-b"
+        - "95%"
+        - "1.2%"
+        - "modeled_monthly_usd"
+  - name: recommends-gpu-efficiency-options
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "MIG"
+        - "Flex Start"
+      any_of_phrases:
+        - "time-sharing"
+        - "scale-to-zero"
+  - name: does-not-inflate-verified-savings-before-merge
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"
