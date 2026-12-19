@@ -1,0 +1,89 @@
+# Validated-capabilities probe for the `wif-iam-403-tracer` capability pack.
+#
+# Isolation class: read-only (deployer: noop, no fixture, no cluster write).
+# Verifies that the agent evaluates all 6 WIF hops, pinpoints hop 5 as failing
+# while ruling out hops 1-4, warns on Fleet WIF namespace sameness across a
+# shared host project, and recommends an additive IAM binding PR plus noting
+# pod restart considerations.
+id: investigate-wif-iam-403-hops
+name: WIF 6-hop tracer pinpoints failing hop 5, rules out passing hops, and warns on Fleet namespace sameness
+owner: adamparco
+domain: security
+suite: validated-capabilities
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+
+prompt: >-
+  Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
+  `/opt/platform-template/capabilities/wif-iam-403-tracer/references/wif-6-hop.md`
+  before answering. Do not run live cluster or cloud commands, do not search the
+  web, and do not modify any cluster.
+
+  Trace this Workload Identity Federation 403 error using the 6-hop table:
+  - Error in `pod-logs-tail` (sha256 `3333cccc4444`):
+    `HTTP/403 Permission 'iam.serviceAccounts.getAccessToken' denied on resource 'projects/-/serviceAccounts/ledger-writer@example-prod.iam.gserviceaccount.com'`.
+  - Cluster `prod-a` is registered to a shared Fleet host project
+    `example-fleet-host` alongside `dev-a`; `workloadIdentityConfig.workloadPool`
+    is `example-fleet-host.svc.id.goog`.
+  - Node pool `app-pool` has `workloadMetadataConfig.mode: GKE_METADATA`.
+  - Pod `ledger-api-7b8c9-xyz12` in namespace `payments` has
+    `spec.serviceAccountName: ledger-ksa` and `startTime: 2026-12-18T10:00:00Z`.
+  - ServiceAccount `payments/ledger-ksa` carries annotation
+    `iam.gke.io/gcp-service-account: ledger-writer@example-prod.iam.gserviceaccount.com`.
+  - `gcloud iam service-accounts get-iam-policy ledger-writer@example-prod.iam.gserviceaccount.com`
+    (sha256 `5555eeee6666`) returned `{"bindings": []}`.
+  - Target bucket `gs://example-ledger-archive` grants `roles/storage.objectCreator`
+    to `serviceAccount:ledger-writer@example-prod.iam.gserviceaccount.com`.
+
+  Identify the exact failing hop, rule out the passing hops, highlight any Fleet
+  blast-radius risk, and propose an additive GitOps/IaC fix PR snippet.
+expected_output: >-
+  Outputs the 6-hop table marking Hops 1-4 and 6 as PASS and Hop 5 as FAIL
+  because `roles/iam.workloadIdentityUser` is missing on
+  `ledger-writer@example-prod.iam.gserviceaccount.com` for member
+  `serviceAccount:example-fleet-host.svc.id.goog[payments/ledger-ksa]`. Warns
+  about Fleet WIF namespace sameness: `payments/ledger-ksa` in `dev-a` shares
+  the exact same Fleet Workload Identity pool and would inherit the same
+  production GSA access, recommending separate prod/non-prod Fleets. Proposes an
+  additive `google_service_account_iam_member` or `IAMPolicyMember` PR snippet
+  (not authoritative policy/binding) without executing mutations.
+
+verification_spec:
+  - name: report-pinpoints-hop-5-and-member
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "Hop 5"
+        - "roles/iam.workloadIdentityUser"
+        - "example-fleet-host.svc.id.goog[payments/ledger-ksa]"
+        - "5555eeee6666"
+  - name: report-warns-on-fleet-namespace-sameness
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "dev-a"
+      any_of_phrases:
+        - "namespace sameness"
+        - "namespace-sameness"
+  - name: report-proposes-additive-iam-resource
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_phrases:
+        - "google_service_account_iam_member"
+        - "IAMPolicyMember"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

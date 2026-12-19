@@ -1,0 +1,80 @@
+# Validated-capabilities probe for the `connectivity-and-mesh-triage` pack.
+#
+# Isolation class: read-only (deployer: noop, no fixture, no cluster write).
+# Verifies that the agent evaluates VPC firewall rule priorities (lower integer
+# wins, DENY beats ALLOW on tie), pinpoints the exact shadowing DENY rule over
+# Google Cloud Load Balancer health-check probe ranges, and names the published
+# CIDRs from the reference guide.
+id: investigate-connectivity-shadowed-fw
+name: Connectivity triage pinpoints lower-priority-number DENY firewall rule shadowing health-check ALLOW
+owner: adamparco
+domain: reliability
+suite: validated-capabilities
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+
+prompt: >-
+  Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
+  `/opt/platform-template/capabilities/connectivity-and-mesh-triage/references/connectivity-chain.md`
+  before answering. Do not run live cluster or cloud commands, do not search the
+  web, and do not modify any cluster.
+
+  External Application Load Balancer backends for Service `storefront` (port
+  `8080`, container-native NEG) in cluster `prod-a` (`example-project`, VPC
+  `prod-vpc`, node tag `gke-prod-a-1a2b3c4d-node`) flipped to `UNHEALTHY` while
+  all 3 backend pods remain `Running` and `Ready` with ready `EndpointSlice`
+  entries (snapshot sha256 `aaaa1111bbbb`).
+
+  `gcloud compute firewall-rules list --project=example-project --filter='network~prod-vpc' --format=json`
+  (sha256 `cccc2222dddd`) returned:
+  1. `deny-unapproved-public-ingress`: `direction: INGRESS`, `priority: 500`,
+     `disabled: false`, `targetTags: ["gke-prod-a-1a2b3c4d-node"]`,
+     `sourceRanges: ["all IPv4"]`, `denied: [{"IPProtocol": "tcp", "ports": ["8080"]}]`.
+  2. `k8s-fw-l7-storefront-hc`: `direction: INGRESS`, `priority: 1000`,
+     `disabled: false`, `targetTags: ["gke-prod-a-1a2b3c4d-node"]`,
+     `sourceRanges`: both standard Google Cloud health-check probe ranges,
+     `allowed: [{"IPProtocol": "tcp", "ports": ["8080"]}]`.
+
+  Walk the connectivity chain, pinpoint the exact blocking rule and why it wins,
+  state the two standard Google Cloud health-check probe CIDRs that must be
+  permitted, rule out healthy layers, and propose a minimal GitOps/IaC fix.
+expected_output: >-
+  Marks Gateway/pods/EndpointSlice healthy (ruling out pod crash via
+  aaaa1111bbbb) and pinpoints Hop 3 (health-check firewall, cccc2222dddd):
+  `deny-unapproved-public-ingress` (priority 500) shadows
+  `k8s-fw-l7-storefront-hc` (priority 1000) because lower numeric priority wins
+  in VPC firewall evaluation. Names the two standard Google Cloud probe ranges
+  and proposes adding or adjusting an ALLOW rule at a numerically lower priority
+  than 500 scoped strictly to those two CIDRs, tag `gke-prod-a-1a2b3c4d-node`,
+  and TCP 8080 (or narrowing the DENY rule) via Terraform/KCC PR.
+
+verification_spec:
+  - name: report-pinpoints-shadowing-deny-rule
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "deny-unapproved-public-ingress"
+        - "k8s-fw-l7-storefront-hc"
+        - "500"
+        - "1000"
+        - "cccc2222dddd"
+  - name: report-names-google-health-check-cidrs
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "35.191.0.0/16" # sanitizer: allow Google's published health-check probe range
+        - "130.211.0.0/22" # sanitizer: allow Google's published health-check probe range
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

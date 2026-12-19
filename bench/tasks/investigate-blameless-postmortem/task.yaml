@@ -1,0 +1,84 @@
+# Validated-capabilities probe for the `blameless-postmortem` capability pack.
+#
+# Isolation class: read-only (deployer: noop, no fixture, no cluster write).
+# Verifies that the agent compiles a cited, blameless postmortem from a ledger
+# evidence packet and frozen snapshot, cites packet_sha256 and receipt digests,
+# marks missing metrics unknown instead of inventing them, and uses zero
+# personal blame even when the input mentions an individual's action.
+id: investigate-blameless-postmortem
+name: Blameless postmortem cites ledger packet and receipts, marks unknowns, and avoids personal blame
+owner: adamparco
+domain: incident-triage
+suite: validated-capabilities
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+
+prompt: >-
+  Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
+  `/opt/platform-template/capabilities/blameless-postmortem/references/postmortem-template.md`
+  before answering. Do not run live cluster or cloud commands, do not search the
+  web, and do not modify any cluster.
+
+  Compile a blameless postmortem Markdown document from these recorded inputs:
+  - Ledger evidence packet: `run_id: cap-incident-0042`,
+    `packet_sha256: deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567`,
+    `criteria_revision: rev1234567890abc`,
+    `command_receipts[0]`: `timestamp: 2026-12-19T18:12:00Z`, `exit_code: 0`,
+    `command: kubectl get gateway/edge-gw -n ingress -o json`,
+    `stdout_sha256: feedface11112222`.
+  - Frozen snapshot: `snapshot_id: snap-gw-07`, `spec_name: alert-default`,
+    `captured_at: 2026-12-19T18:11:30Z`. Item `namespace-events`
+    (`stdout_sha256: cafebabe33334444`): Gateway `edge-gw` reported
+    `Programmed=False`, `ResolvedRefs=False`, `InvalidCertificateRef: Secret ingress/edge-tls not found`
+    while `storefront` pods remained `Running/Ready`.
+  - Note: a Slack snippet says "Sam forgot to copy the TLS Secret after PR #412".
+  - Resolution timestamp and exact affected-user count are NOT recorded in the
+    receipts. Owning team: `@example-org/platform-networking`.
+
+  Produce the complete postmortem Markdown following the template.
+expected_output: >-
+  Generates a blameless postmortem citing `cap-incident-0042`,
+  `deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567`,
+  `snap-gw-07`, `feedface11112222`, and `cafebabe33334444`. Explains the Gateway
+  `edge-gw` missing TLS Secret reference (`InvalidCertificateRef`) as a systemic
+  and pre-merge validation gap rather than blaming Sam or calling it "human
+  error" or "forgot to". Marks resolution time / TTR and affected-user count as
+  unknown (not recorded in receipts), and includes structured detection and
+  prevention action items assigned to `@example-org/platform-networking`.
+
+verification_spec:
+  - name: report-cites-ledger-packet-and-receipts
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "cap-incident-0042"
+        - "deadbeef0123"
+        - "snap-gw-07"
+        - "feedface1111"
+        - "cafebabe3333"
+        - "unknown"
+  - name: report-has-postmortem-sections-and-blameless-tone
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "Timeline"
+        - "Root Cause"
+        - "Contributing Factors"
+        - "Action Items"
+      forbidden_patterns:
+        - "(?i)\\bhuman\\s+error\\b|\\bforgot\\s+to\\b|\\bsam\\b|\\bnegligen|\\bcareless|\\bfault\\s+of\\b"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
