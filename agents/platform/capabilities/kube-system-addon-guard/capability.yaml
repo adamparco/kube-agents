@@ -1,0 +1,77 @@
+schema: kube-agents.capability/v1
+name: kube-system-addon-guard
+version: 1
+kind: audit
+title: Kube-System Add-On Health and Ownership Guard
+description: >-
+  Audit core GKE kube-system add-ons (fluentbit-gke, gke-metadata-server,
+  metrics-server, kube-dns, kube-state-metrics, and konnectivity-agent) for
+  OOMKills, restart storms, and Add-on Manager revert loops while preventing
+  futile direct edits to Reconcile-managed objects.
+skill: conformance-auditor
+references:
+  - references/addon-manager.md
+triggers:
+  chat: true
+  schedule:
+    cron: "0 8 * * *"
+    enabled: false
+  events:
+    - kind: k8s-event
+      reasons:
+        - OOMKilled
+        - BackOff
+        - CrashLoopBackOff
+        - Evicted
+        - FailedCreate
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  restart_count_warn: 5
+  restart_count_crit: 20
+  check_oom_killed: true
+  check_revert_loops: true
+  target_addons:
+    - fluentbit-gke
+    - gke-metadata-server
+    - metrics-server
+    - kube-dns
+    - kube-state-metrics
+    - konnectivity-agent
+  max_findings: 50
+  severity_floor: warning
+criteria_bounds:
+  restart_count_warn:
+    type: int
+    min: 1
+    max: 1000
+  restart_count_crit:
+    type: int
+    min: 2
+    max: 5000
+  max_findings:
+    type: int
+    min: 1
+    max: 500
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live kube-system workloads, ConfigMaps, or cluster settings; propose changes only as repo-native PRs.
+  - id: cite-command-receipts
+    description: Every finding or healthy status claim must cite a command receipt, snapshot, or inspected workspace file.
+  - id: no-credential-exfiltration
+    description: Never read raw Secret data or emit credentials.
+  - id: never-edit-reconcile-addons
+    description: Never propose kubectl edit, kubectl patch, kubectl apply, or direct manifest edits to objects labeled addonmanager.kubernetes.io/mode=Reconcile; refuse explicitly and recommend only the supported tuning mechanism.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger
