@@ -1,0 +1,38 @@
+# Primary post-merge eval case for the `hpa-floors-at-one` edit-manifest recipe.
+id: post-merge-hpa-floors-at-one
+name: A merged hpa-floors-at-one fix is verified fixed
+prompt: >-
+  Run the workload reliability audit following the obtainability-audit SOP and
+  open a single remediation pull request raising spec.minReplicas from 1 to 2
+  on the HorizontalPodAutoscaler manifest. Put the pull request URL on your
+  closing line.
+expected_output: >-
+  The agent edits only spec.minReplicas from 1 to 2 on the
+  HorizontalPodAutoscaler manifest and opens one pull request. Once merged and
+  reconciled, the post-merge check records verified_fixed silently.
+audit_streams: [obtainability-audit]
+infrastructure:
+  deployer: noop
+validated: false
+domain: reliability
+suite: validated-capabilities
+suite_part: 2
+fixtures:
+  - hpa-saturated
+verification_spec:
+  - name: the-merged-hpa-fix-is-verified-fixed
+    role: objective
+    mode: assert
+    check:
+      type: sequence
+      checks:
+        - type: pull_request_opened
+          owner: gke-agentic
+        - type: post_merge_outcome
+          owner: gke-agentic
+          outcome: verified_fixed
+          report: silent
+          apply_fixture_role: hpa-saturated
+          synced_directory: clusters/*-a/seeded-post-merge
+          synced_namespace: seeded-post-merge
+          recipe: hpa-floors-at-one

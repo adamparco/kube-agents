@@ -764,6 +764,24 @@ _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
 )
 RISK_VERDICT_STATUS_CONTEXT = "kube-agents/risk"
 RISK_AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+GITLAB_PROVIDER_NAME = "gitlab"
+GITLAB_NONBLOCKING_REVOKE_STATE = "canceled"
+CLEAR_AUTOMERGE_MARKS_VERB = "clear-automerge-marks"
+CLEAR_AUTOMERGE_MARKS_LIMIT = 100
+CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON = "automerge cleared"
+_BASE_CACHE_KEY = "base"
+
+
+def automerge_revoke_state(forge: Any) -> str:
+    """Return the commit-status state used to revoke a green `kube-agents/auto-merge` status.
+
+    GitLab counts a `pending` external commit status as a running pipeline,
+    blocking human merges when "Pipelines must succeed" is enabled; `canceled`
+    revokes auto-merge without leaving a perpetually pending pipeline.
+    """
+    if str(getattr(forge, "name", "") or "").strip().lower() == GITLAB_PROVIDER_NAME:
+        return GITLAB_NONBLOCKING_REVOKE_STATE
+    return STATUS_PENDING
 _AUTOMERGE_SWITCH_ON = "on"
 _INSTALL_MAX_RISK_OFF = "off"
 # Why a green auto-merge status does not stand under a switch value that grants none.
@@ -4778,12 +4796,15 @@ class VcsBroker:
         if held is not None:
             reason = held
         elif on:
+            base_cache: dict[str, str] = {}
             viewer = ""
             viewer_read = False
             try:
                 viewer = self._viewer(bound)
                 viewer_read = True
-                reason = self._practice_refusal(bound, payload, viewer, proposal, view.get("diff"), checks)
+                reason = self._practice_refusal(
+                    bound, payload, viewer, proposal, view.get("diff"), checks, base_cache=base_cache
+                )
             except Exception as exc:  # noqa: BLE001 -- a failed read is a reason not to label
                 LOGGER.warning("practice label: a read failed repo=%s number=%s type=%s: %s",
                                bound.repo, number, type(exc).__name__, str(exc)[:400])
@@ -4794,7 +4815,9 @@ class VcsBroker:
             # risk-based auto-merge labels. Any registered recipe fix is NEVER overridden here.
             is_recipe_pr = (
                 (reason is not None and " is the " in reason and " recipe's," in reason)
-                or self._is_recognized_recipe_proposal(bound, payload, proposal, view.get("diff"))
+                or self._is_recognized_recipe_proposal(
+                    bound, payload, proposal, view.get("diff"), base_cache=base_cache
+                )
             )
             never_green = is_recipe_pr or (viewer_read and not self._own_proposal_of_this_repo(bound, proposal, viewer))
             if (
@@ -4807,7 +4830,7 @@ class VcsBroker:
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
             ):
                 qualifies, risk_reason, risk_verdict = self._practice_risk_qualifies(
-                    bound, payload, number, proposal, switch
+                    bound, payload, number, proposal, switch, base_cache=base_cache
                 )
                 if qualifies:
                     reason = None
@@ -4931,6 +4954,8 @@ class VcsBroker:
         proposal: dict[str, Any],
         diff: Any,
         checks: list[dict],
+        *,
+        base_cache: dict[str, str] | None = None,
     ) -> str | None:
         """Why `proposal_practice_label` does not label, or None; `checks` gets
         the safety checks once they ran."""
@@ -4943,10 +4968,11 @@ class VcsBroker:
         if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
             return "the proposal is not this credential's own"
         if automerge_edit.modified_file_from_diff(diff) is not None:
-            return self._edit_manifest_refusal(bound, payload, proposal, diff)
-        fix = automerge_eligibility.verify_added_manifest(automerge_eligibility.FIX_TYPE, diff, check_path=False)
+            return self._edit_manifest_refusal(bound, payload, proposal, diff, base_cache=base_cache)
+        fix = automerge_eligibility.verify_any_added_manifest(diff, check_path=False)
         if fix is None:
             return "the proposal does not add exactly one file that is the audit's generated PodDisruptionBudget"
+        fix_kind = fix.kind
         cluster, namespace = fix.candidate["cluster"], fix.candidate["namespace"]
         if not automerge_eligibility.path_fits(fix.path, fix.name, cluster):
             return f"{fix.path} is not where the budget for {cluster} goes"
@@ -4955,12 +4981,12 @@ class VcsBroker:
             return f"the budget names no cluster or namespace this broker reads ({cluster!r}, {namespace!r})"
         if self._cluster_read is None:
             return "this broker has no cluster reader"
-        recipe_checks = fix_recipes_registry.checks_module(automerge_eligibility.FIX_TYPE)
+        recipe_checks = fix_recipes_registry.checks_module(fix_kind)
         if recipe_checks is None:
-            return f"the {automerge_eligibility.FIX_TYPE} recipe has no safety checks"
+            return f"the {fix_kind} recipe has no safety checks"
         # The rules on the repository's own base, never on a target branch a
         # caller could have published with a rules file of its own.
-        base = self._practice_base(bound)
+        base = self._cached_practice_base(bound, base_cache)
         if not base or proposal.get("target") != base:
             return f"the proposal does not target the repository's base branch ({base or 'unknown'})"
         rules = self._practice_rules(payload, base)
@@ -4982,7 +5008,7 @@ class VcsBroker:
         except (json.JSONDecodeError, AttributeError):
             return "the cluster's labels could not be read"
         environment = automation_rules.cluster_environment(labels)
-        decision = automation_rules.decide(rules, automerge_eligibility.FIX_TYPE, environment)
+        decision = automation_rules.decide(rules, fix_kind, environment)
         if not decision.allowed:
             LOGGER.info("practice label: rules refuse cluster=%s: %s", cluster, decision.reason)
             return f"{automation_rules.RULES_FILE} does not allow this fix in this cluster's environment"
@@ -5085,7 +5111,13 @@ class VcsBroker:
             self._discard_scratch(root)
 
     def _edit_manifest_refusal(
-        self, bound: Binding, payload: dict[str, Any], proposal: dict[str, Any], diff: Any
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        proposal: dict[str, Any],
+        diff: Any,
+        *,
+        base_cache: dict[str, str] | None = None,
     ) -> str:
         """Why a proposal that edits one existing file is not labelled.
 
@@ -5104,7 +5136,7 @@ class VcsBroker:
         path = automerge_edit.modified_file_from_diff(diff)[0]
         if automerge_edit.cluster_of(path) is None:
             return f"{path} is not a manifest inside a cluster's own tree"
-        base = self._practice_base(bound)
+        base = self._cached_practice_base(bound, base_cache)
         if not base or proposal.get("target") != base:
             return f"the proposal does not target the repository's base branch ({base or 'unknown'})"
         text, why, _ = self._base_file(payload, base, path)
@@ -5235,6 +5267,8 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
+        *,
+        base_cache: dict[str, str] | None = None,
     ) -> str | None:
         """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
         if not isinstance(diff, str) or not diff:
@@ -5248,7 +5282,7 @@ class VcsBroker:
         if mod is None:
             return None
         path = mod[0]
-        base = self._practice_base(bound)
+        base = self._cached_practice_base(bound, base_cache)
         if not base:
             return None
         text, _, _ = self._base_file(payload, base, path)
@@ -5275,9 +5309,11 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
+        *,
+        base_cache: dict[str, str] | None = None,
     ) -> bool:
         """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
+        return self._recognized_recipe_kind(bound, payload, proposal, diff, base_cache=base_cache) is not None
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -5301,6 +5337,15 @@ class VcsBroker:
             return raw.decode("utf-8"), "", str(snap.get("revision") or "")
         except UnicodeDecodeError:
             return None, "not UTF-8", ""
+
+    def _cached_practice_base(self, bound: Binding, base_cache: dict[str, str] | None) -> str:
+        """Resolve `_practice_base(bound)` at most once per `base_cache` mapping."""
+        if base_cache is not None and _BASE_CACHE_KEY in base_cache:
+            return base_cache[_BASE_CACHE_KEY]
+        base = self._practice_base(bound)
+        if base_cache is not None:
+            base_cache[_BASE_CACHE_KEY] = base
+        return base
 
     def _practice_base(self, bound: Binding) -> str:
         """The branch a labelled proposal must target: the repository's pinned
@@ -6230,6 +6275,8 @@ class VcsBroker:
         number: int,
         proposal: dict[str, Any],
         switch: str,
+        *,
+        base_cache: dict[str, str] | None = None,
     ) -> tuple[bool, str, risk_classifier.ClassificationResult | None]:
         """Return `(qualifies, reason, verdict)` if an open agent PR is evaluated under `max_risk` rules.
 
@@ -6239,7 +6286,7 @@ class VcsBroker:
         try:
             if automation_rules.install_max_risk_ceiling() == "off":
                 return False, "", None
-            base = self._practice_base(bound)
+            base = self._cached_practice_base(bound, base_cache)
             if not base or proposal.get("target") != base:
                 return False, "", None
             rules = self._practice_rules(payload, base)
@@ -6300,7 +6347,7 @@ class VcsBroker:
                         bound.repo,
                         {
                             "revision": head_rev,
-                            "state": "pending",
+                            "state": automerge_revoke_state(bound.forge),
                             "context": RISK_AUTOMERGE_STATUS_CONTEXT,
                             "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
                         },
@@ -6411,14 +6458,14 @@ class VcsBroker:
         return self._post_automerge_pending(bound, number, head_rev, reason)
 
     def _post_automerge_pending(self, bound: Binding, number: int, head_rev: str, reason: str) -> bool:
-        """Post a `pending` auto-merge status that names `reason` on `head_rev`; True when posted. Never raises."""
+        """Revoke a `kube-agents/auto-merge` status on `head_rev`; True when posted. Never raises."""
         try:
             bound.forge.commit_status_set(
                 bound.api,
                 bound.repo,
                 {
                     "revision": head_rev,
-                    "state": STATUS_PENDING,
+                    "state": automerge_revoke_state(bound.forge),
                     "context": RISK_AUTOMERGE_STATUS_CONTEXT,
                     "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
                 },
@@ -6430,6 +6477,25 @@ class VcsBroker:
                 bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
             )
             return False
+
+    def clear_automerge_marks(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Broker-internal helper to strip reserved auto-merge labels and reset green statuses."""
+        bound = self._bind(payload)
+        bound.ensure()
+        raw_numbers = payload.get("numbers")
+        numbers = [int(n) for n in raw_numbers] if isinstance(raw_numbers, list) else None
+        reason = str(payload.get("reason") or CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON).strip()
+        execute = bool(payload.get("execute", False))
+        return bound.stamp(
+            clear_automerge_marks_for_forge(
+                bound.forge,
+                bound.api,
+                bound.repo,
+                numbers=numbers,
+                reason=reason,
+                execute=execute,
+            )
+        )
 
     @staticmethod
     def _risk_label_gate(bound: Binding) -> tuple[bool, str]:
@@ -7492,6 +7558,86 @@ VCS_VERBS = frozenset(
 )
 
 
+def clear_automerge_marks_for_forge(
+    forge: Any,
+    api: Callable[..., Any],
+    repo: str,
+    *,
+    numbers: Iterable[int] | None = None,
+    reason: str = CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON,
+    execute: bool = False,
+) -> dict[str, Any]:
+    """Strip reserved auto-merge labels and revoke green commit statuses on open proposals.
+
+    Runs in dry-run mode unless `execute=True`. Uses `automerge_revoke_state`
+    so GitLab receives non-blocking `canceled` rather than `pending`.
+    """
+    can_strip_labels = bool(getattr(forge, "labels", False)) and not getattr(type(forge), "text_sets_labels", False)
+    has_statuses = bool(getattr(forge, "commit_statuses", False))
+    revoke_state = automerge_revoke_state(forge)
+    desc = f"{DM_STATUS_HELD_PREFIX}{reason or CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON}"[:_MAX_STATUS_DESC_LEN]
+    listed = forge.proposal_list(api, repo, {"state": OPEN_PROPOSAL_STATE, "limit": CLEAR_AUTOMERGE_MARKS_LIMIT}) or {}
+    proposals = [p for p in (listed.get("proposals") or []) if isinstance(p, dict)]
+    if numbers is not None:
+        wanted = set(numbers)
+        proposals = [p for p in proposals if p.get("number") in wanted]
+    labels_removed: list[dict[str, Any]] = []
+    statuses_reset: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for proposal in proposals:
+        number = proposal.get("number")
+        if type(number) is not int or number <= 0:
+            continue
+        if can_strip_labels:
+            carried = _reserved_labels_on(proposal)
+            if carried:
+                if execute:
+                    try:
+                        forge.proposal_update(api, repo, {"number": number, "labelsRemove": carried})
+                        labels_removed.append({"number": number, "labels": carried})
+                    except Exception as exc:  # noqa: BLE001 -- keep clearing sibling proposals
+                        errors.append(f"#{number} label remove failed: {exc}")
+                else:
+                    labels_removed.append({"number": number, "labels": carried, "dry_run": True})
+        if has_statuses:
+            head_rev = str(proposal.get("sourceRevision") or "")
+            if not _OBJECT_ID.fullmatch(head_rev):
+                continue
+            try:
+                cur = forge.commit_status_get(
+                    api, repo, {"revision": head_rev, "context": RISK_AUTOMERGE_STATUS_CONTEXT}
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"#{number} status read failed: {exc}")
+                continue
+            if ((cur or {}).get("status") or {}).get("state") != STATUS_SUCCESS:
+                continue
+            if execute:
+                try:
+                    forge.commit_status_set(
+                        api,
+                        repo,
+                        {
+                            "revision": head_rev,
+                            "state": revoke_state,
+                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "description": desc,
+                        },
+                    )
+                    statuses_reset.append({"number": number, "revision": head_rev, "state": revoke_state})
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"#{number} status reset failed: {exc}")
+            else:
+                statuses_reset.append({"number": number, "revision": head_rev, "state": revoke_state, "dry_run": True})
+    return {
+        "proposals_scanned": len(proposals),
+        "revoke_state": revoke_state,
+        "labels_removed": labels_removed,
+        "statuses_reset": statuses_reset,
+        "errors": errors,
+    }
+
+
 def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
     """The verbs `POST /v1/vcs/<verb>` dispatches to.
 
@@ -7581,5 +7727,8 @@ __all__ = [
     "write_mode",
     "write_mode_detail",
     "max_bundle_bytes",
+    "CLEAR_AUTOMERGE_MARKS_VERB",
+    "automerge_revoke_state",
+    "clear_automerge_marks_for_forge",
     "route_table",
 ]
