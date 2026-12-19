@@ -213,7 +213,7 @@ func TestNewFilterFromFlagsWiresTheScope(t *testing.T) {
 	}
 	clusters := buildClusterSet(&stubGetter{obj: managedFieldsObject()}, directClusterIdentity(f), nil)
 	var got []DriftEvent
-	filter, join := newFilterFromFlags(f, clusters, func(_ context.Context, e DriftEvent) { got = append(got, e) }, nil, digestRoutes{})
+	filter, join := newFilterFromFlags(f, clusters, func(_ context.Context, e DriftEvent) error { got = append(got, e); return nil }, nil, digestRoutes{})
 
 	if join.scope == nil {
 		t.Fatal("joiner.scope = nil with --profiles-dir set -- the scope did not reach the joiner, and nothing is ever held")

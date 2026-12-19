@@ -359,6 +359,10 @@ type DriftEvent struct {
 	// every other record.
 	ReleaseRevision    string
 	ReleaseRevisionEnd string
+
+	// Coalesced carries additional DriftEvents folded into this primary event
+	// by burstCoalescer. Empty when the event was not coalesced with others.
+	Coalesced []DriftEvent
 }
 
 // late reports whether the event goes to the digest and reached the detector
@@ -372,7 +376,7 @@ func (e DriftEvent) late() bool {
 // logDriftEvent first and then injects. The inject is layered over the log line
 // rather than swapped for it, so the DRIFT lines an operator greps for are the
 // same whether or not escalation is on.
-type driftEventHandler func(context.Context, DriftEvent)
+type driftEventHandler func(context.Context, DriftEvent) error
 
 // objectGetter is the slice of dynamic.Interface the join uses. Narrowing it
 // here is what lets the tests drive the join with a stub instead of standing up
@@ -576,7 +580,7 @@ func parseGitopsManagers(value string) map[string]bool {
 }
 
 // Handle enriches one record and forwards it.
-func (j *joiner) Handle(ctx context.Context, record AuditRecord) {
+func (j *joiner) Handle(ctx context.Context, record AuditRecord) error {
 	event := j.join(ctx, record)
 
 	switch event.Outcome {
@@ -618,7 +622,7 @@ func (j *joiner) Handle(ctx context.Context, record AuditRecord) {
 	}
 	event.Digest = backlogDigest || event.OwnRelease != ownReleaseNone
 
-	j.next(ctx, event)
+	return j.next(ctx, event)
 }
 
 // alreadyInjected is the injected hook with nil meaning never.
@@ -1020,7 +1024,7 @@ func (j *joiner) Counts() joinCounts {
 // logDriftEvent is the terminal handler, replacing T2's logActionable. It stays
 // the terminal handler with the inject on: driftInjectHandler.Handle calls it
 // before sending, so a record whose inject fails is still on stdout.
-func logDriftEvent(_ context.Context, event DriftEvent) {
+func logDriftEvent(_ context.Context, event DriftEvent) error {
 	record := event.Record
 
 	// The record half of the line is unchanged from T2's, deliberately: an
@@ -1081,8 +1085,12 @@ func logDriftEvent(_ context.Context, event DriftEvent) {
 	if event.ReleaseRevisionEnd != "" {
 		line += fmt.Sprintf(" %s=%s", releaseRevisionEndField, event.ReleaseRevisionEnd)
 	}
+	if len(event.Coalesced) > 0 {
+		line += fmt.Sprintf(" coalesced=%d", 1+len(event.Coalesced))
+	}
 
 	log.Print(line)
+	return nil
 }
 
 // renderOwners formats the ownership list for a log line.

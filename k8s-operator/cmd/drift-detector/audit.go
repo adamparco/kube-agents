@@ -162,6 +162,11 @@ type AuditRecord struct {
 	// Backlog is set by the subscriber on a record that reached this process
 	// late. subscriber.backlog has the rule and the reason for it.
 	Backlog bool
+
+	// AckID is the Pub/Sub acknowledgement identifier for the message carrying
+	// this record. Set by subscriber.processBatch so deferred handlers (such as
+	// burst coalescing) can report which messages to ack or nack on flush.
+	AckID string
 }
 
 // Succeeded reports whether the call changed the cluster. An audit entry

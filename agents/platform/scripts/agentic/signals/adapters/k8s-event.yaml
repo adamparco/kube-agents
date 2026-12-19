@@ -1,0 +1,148 @@
+schema: kube-agents.signal-adapter/v1
+name: k8s-event
+description: Kubernetes event payload from k8s-event-watcher InjectPayload or core/v1 Event.
+default_kind: k8s-event
+default_state: firing
+default_severity: warning
+default_snapshot_spec: pod-failure
+
+state_map:
+  k8s-event-followup: resolved
+  k8s-event: firing
+  warning: firing
+  normal: info
+  quiet: resolved
+
+severity_map:
+  nodenotready: critical
+  oomkilled: critical
+  failedtodrainnode: critical
+  nodehasdiskpressure: critical
+  nodehasmemorypressure: critical
+  nodehaspidpressure: critical
+  networknotready: critical
+  crashloopbackoff: warning
+  backoff: warning
+  imagepullbackoff: warning
+  errimagepull: warning
+  failedmount: warning
+  unhealthy: warning
+  failedscheduling: warning
+  failed: warning
+  evicted: warning
+  updatefailed: warning
+  deletefailed: warning
+  dependencynotready: warning
+  dependencynotfound: warning
+  dependencyinvalid: warning
+  managementconflict: warning
+  unmanaged: warning
+  preactuationtransformfailed: warning
+  postactuationtransformfailed: warning
+  warning: warning
+  normal: info
+
+snapshot_rules:
+  - field: reason
+    regex: "^(NodeNotReady|FailedToDrainNode|NodeHas.+Pressure|NetworkNotReady)$"
+    spec: node-failure
+  - field: target.kind
+    equals: Node
+    spec: node-failure
+  - field: target.namespace
+    regex: ".+"
+    spec: pod-failure
+
+fields:
+  kind:
+    literal: k8s-event
+  state:
+    - path: kind
+      map:
+        k8s-event-followup: resolved
+        k8s-event: firing
+    - type
+  severity:
+    - reason
+    - type
+  dedupe_id:
+    - template: "{{uid}}:{{reason}}"
+      require_all: true
+    - template: "{{involvedObject.uid}}:{{reason}}"
+      require_all: true
+    - metadata.uid
+    - uid
+    - template: "{{cluster}}/{{namespace}}/{{name}}/{{reason}}"
+  title:
+    - template: "{{reason}}: {{kind_of_object|involvedObject.kind|'Object'}}/{{namespace|involvedObject.namespace|'cluster'}}/{{name|involvedObject.name}}"
+    - reason
+  summary:
+    - template: "{{message}} (cause: {{pull_cause}})"
+      require_all: true
+    - message
+    - pull_cause
+  reason:
+    - reason
+  started_at:
+    - first_seen
+    - firstTimestamp
+    - eventTime
+    - last_seen
+    - lastTimestamp
+    - metadata.creationTimestamp
+  untrusted_excerpt:
+    - message
+    - pull_cause
+  target:
+    project:
+      - project
+    location:
+      - location
+    cluster:
+      - cluster
+    namespace:
+      - namespace
+      - involvedObject.namespace
+      - metadata.namespace
+    kind:
+      - kind_of_object
+      - involvedObject.kind
+    name:
+      - name
+      - involvedObject.name
+    workload:
+      - path: context.controller_ref
+        regex:
+          pattern: "^[^/]+/(.+)$"
+          group: 1
+      - context.controller_ref
+      - name
+      - involvedObject.name
+    node:
+      - context.node
+      - source.host
+      - reportingInstance
+  labels:
+    merge:
+      - context.labels
+      - metadata.labels
+    extra:
+      container: container
+      event_type: type
+      count: count
+      controller_ref: context.controller_ref
+  annotations:
+    merge:
+      - metadata.annotations
+    extra:
+      uid:
+        - uid
+        - involvedObject.uid
+      pull_cause: pull_cause
+      last_seen:
+        - last_seen
+        - lastTimestamp
+  external:
+    incident_id:
+      - uid
+      - involvedObject.uid

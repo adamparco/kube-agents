@@ -1,0 +1,92 @@
+schema: kube-agents.signal-adapter/v1
+name: drift
+description: Out-of-band GitOps drift payload from drift-detector DriftInjectPayload.
+default_kind: drift
+default_state: firing
+default_severity: warning
+default_snapshot_spec: drift-default
+
+state_map:
+  "true": resolved
+  "false": firing
+  reconciled: resolved
+  firing: firing
+  resolved: resolved
+
+severity_map:
+  delete: critical
+  deletecollection: critical
+  patch: warning
+  update: warning
+  create: warning
+
+snapshot_rules:
+  - field: target.kind
+    equals: nodes
+    spec: node-failure
+  - field: kind
+    equals: drift
+    spec: drift-default
+
+fields:
+  kind:
+    literal: drift
+  state:
+    - reconciled
+    - state
+  severity:
+    - severity
+    - verb
+  dedupe_id:
+    - insert_id
+    - template: "{{cluster}}/{{resource.namespace}}/{{resource.resource}}/{{resource.name}}/{{principal}}/{{verb}}"
+  title:
+    - summary
+    - template: "Drift: {{principal}} {{verb}} {{resource.resource}}/{{resource.name}} on {{cluster}}"
+  summary:
+    - summary
+  reason:
+    - verb
+    - method_name
+  started_at:
+    - timestamp
+    - publish_time
+  untrusted_excerpt:
+    - summary
+  target:
+    project:
+      - project
+    location:
+      - location
+    cluster:
+      - cluster
+    namespace:
+      - resource.namespace
+    kind:
+      - resource.resource
+    name:
+      - resource.name
+    workload:
+      - resource.name
+  labels:
+    extra:
+      principal: principal
+      verb: verb
+      join: join
+      reconciled: reconciled
+      reconciled_by: reconciled_by
+      backlog: backlog
+      own_release: own_release
+      coalesced_count: coalesced_count
+  annotations:
+    extra:
+      method_name: method_name
+      user_agent: user_agent
+      insert_id: insert_id
+      lookup_error: lookup_error
+      resource_group: resource.group
+      resource_version: resource.version
+      subresource: resource.subresource
+  external:
+    incident_id:
+      - insert_id

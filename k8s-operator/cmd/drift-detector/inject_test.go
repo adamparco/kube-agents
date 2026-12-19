@@ -441,16 +441,21 @@ func TestInjectDoesNotRetryARejection(t *testing.T) {
 	}
 }
 
-// The failure has to be loud and name the insertId, because the record is
-// acked either way: this log line is the only remaining trace of a change that
-// was detected and never escalated.
+// The failure has to be loud, name the insertId, leave the id unseen, and say
+// the record will be nacked for redelivery.
 func TestInjectReportsAFailureWithTheInsertID(t *testing.T) {
 	daemon, url := newFakeDaemon(t)
 	daemon.injectStatus = http.StatusBadRequest
 	handler := handlerAgainst(t, url)
 
 	logs := captureLog(t)
-	handler.Handle(context.Background(), driftEvent("insert-1"))
+	err := handler.Handle(context.Background(), driftEvent("insert-1"))
+	if err == nil {
+		t.Fatal("Handle returned nil error on a 400 inject failure, want non-nil so the message is nacked")
+	}
+	if handler.AlreadyInjected("insert-1") {
+		t.Error("AlreadyInjected(\"insert-1\") = true after a failed inject, want false")
+	}
 
 	out := logs.String()
 	if !strings.Contains(out, "INJECT FAILED") {
@@ -459,8 +464,8 @@ func TestInjectReportsAFailureWithTheInsertID(t *testing.T) {
 	if !strings.Contains(out, "insert-1") {
 		t.Errorf("the failure did not name the insert_id, which is what the change is found by:\n%s", out)
 	}
-	if !strings.Contains(out, "will not be redelivered") {
-		t.Errorf("the failure did not say the record was acked anyway:\n%s", out)
+	if !strings.Contains(out, "will be nacked for redelivery") {
+		t.Errorf("the failure did not say the record will be nacked:\n%s", out)
 	}
 }
 

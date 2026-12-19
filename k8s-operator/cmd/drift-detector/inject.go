@@ -164,6 +164,11 @@ const (
 	// slow records it takes to exhaust the batch. It does not remove the
 	// coupling -- per-record budgets for the whole handler are the real fix,
 	// tracked separately -- it bounds the blast radius from one record to six.
+	// maxSummaryCoalescedResources caps how many extra resource names are listed
+	// inline in driftSummary for a coalesced burst.
+	maxSummaryCoalescedResources = 5
+	coalescedSummarySeparator    = ", "
+
 	perRecordInjectBudget = 5 * time.Second
 )
 
@@ -289,6 +294,12 @@ type DriftInjectPayload struct {
 	OwnRelease            string `json:"own_release,omitempty"`
 	OwnReleaseRevision    string `json:"own_release_revision,omitempty"`
 	OwnReleaseRevisionEnd string `json:"own_release_revision_end,omitempty"`
+
+	// CoalescedCount, CoalescedInsertIDs, and CoalescedResources are populated
+	// only when burstCoalescer merged two or more rapid events into one payload.
+	CoalescedCount     int                   `json:"coalesced_count,omitempty"`
+	CoalescedInsertIDs []string              `json:"coalesced_insert_ids,omitempty"`
+	CoalescedResources []DriftInjectResource `json:"coalesced_resources,omitempty"`
 }
 
 // DriftInjectResource is the object reference on the payload.
@@ -655,8 +666,8 @@ type injectCounts struct {
 	// opened.
 	Duplicate int
 
-	// Failed is events whose inject did not land. They were acked regardless,
-	// so this counter is the only record that they existed.
+	// Failed is events whose inject did not land. Their insertIds are not marked
+	// seen and their Pub/Sub messages are nacked for redelivery.
 	Failed int
 
 	// OutOfScope is events the joiner marked DriftEvent.OutOfScope: logged
@@ -774,105 +785,97 @@ func (h *driftInjectHandler) AlreadyInjected(insertID string) bool {
 	return h.inject != nil && h.seen.Has(insertID)
 }
 
+func allInsertIDs(event DriftEvent) []string {
+	ids := make([]string, 0, 1+len(event.Coalesced))
+	if event.Record.InsertID != "" {
+		ids = append(ids, event.Record.InsertID)
+	}
+	for _, extra := range event.Coalesced {
+		if extra.Record.InsertID != "" {
+			ids = append(ids, extra.Record.InsertID)
+		}
+	}
+	return ids
+}
+
+func (h *driftInjectHandler) allSeen(ids []string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		if !h.seen.Has(id) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *driftInjectHandler) markSeen(ids []string) {
+	for _, id := range ids {
+		h.seen.Add(id)
+	}
+}
+
 // Handle logs the event, then injects it -- unless there is no injector, the
-// joiner marked it out of scope, or its insertId was already sent.
+// joiner marked it out of scope, or all of its insertIds were already delivered.
 //
-// The log comes first and unconditionally. It is the record that the detector
-// saw this change, and it has to survive a daemon that is down -- an operator
-// reading a run whose injects all failed still needs the DRIFT lines to know
-// what was missed, and they are the input to replaying it by hand.
-//
-// A failed inject is logged and counted, and the record is acked anyway: the
-// handler signature returns nothing, so there is no way from here to tell
-// processBatch to nack. That is a real gap and it is stated in the README
-// rather than hidden -- making handlers fallible touches T1 through T3 and
-// belongs in its own change.
-func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) {
-	logDriftEvent(ctx, event)
+// The seen set is written only after send or sendBacklog succeeds, and a
+// failed delivery returns a non-nil error so subscriber.processBatch nacks the
+// underlying Pub/Sub message(s) instead of acking undelivered drift.
+func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) error {
+	_ = logDriftEvent(ctx, event)
 
 	if h.inject == nil {
-		return
+		return nil
 	}
 
-	// The seen set is asked first and written last, and the hold sits between.
-	// A record whose id was already injected is a duplicate whatever the
-	// scope says now: a redelivery after the reconcile offboarded its cluster
-	// would otherwise be logged as "not sent" when a card for that id was,
-	// and counted held rather than duplicate. A held record is never marked,
-	// because nothing is sent: marking it would turn a later in-scope record
-	// carrying the id into a "duplicate" of a card that never existed.
 	record := event.Record
-	if h.seen.Has(record.InsertID) {
-		// Logged rather than silent: a run whose duplicate count is climbing is
-		// a run whose batches are being redelivered, which points at the ack
-		// deadline and not at the cluster.
+	ids := allInsertIDs(event)
+	if h.allSeen(ids) {
 		h.counts.Duplicate++
 		log.Printf("%s: already injected insert_id=%s (redelivered by the subscription), not opening a second session", commandName, record.InsertID)
-		return
+		return nil
 	}
 
-	// Read off the event rather than off the outcome, since joinUnreachable
-	// alone does not say whether a profile names the cluster --
-	// DriftEvent.OutOfScope is the joiner's answer to that, and the cases it
-	// leaves unmarked (a profiled cluster the join could not read, an unknown
-	// scope) are the ones that must keep sending so a detector that was meant
-	// to reach a cluster stays loud about it.
 	if event.OutOfScope {
 		h.counts.OutOfScope++
 		log.Printf("%s: inject held for insert_id=%s cluster=%s (outside the install's scope: no readable Cluster Agent profile names it); the %s card was not sent and no alert budget was spent",
 			commandName, record.InsertID, record.Cluster, injectKindDrift)
-		return
+		return nil
 	}
 
-	// Marked seen before the send, not after, so a record whose inject failed
-	// is not retried on redelivery either. The alternative loses more than it
-	// saves: the case it would rescue (a failed send whose batch is then
-	// redelivered, reachable because Ack is best-effort and a non-graceful exit
-	// leaves the batch unacked) is rarer than the case it would break, where
-	// the daemon acted and only the response was lost, and a human is paged
-	// twice for one change. A record lost this way is still on stdout as a
-	// DRIFT line, which is what makes the trade survivable; a run whose
-	// duplicate count and failure count climb together is the shape to look
-	// for.
-	h.seen.Add(record.InsertID)
-
-	// Derived from the handler's context rather than replacing it, so a SIGTERM
-	// or an exhausted batch budget still cuts the escalation short: this caps
-	// what one record may take out of the batch, it does not buy it more.
 	injectCtx, cancelInject := context.WithTimeout(ctx, perRecordInjectBudget)
 	defer cancelInject()
 
-	// event.Digest, set by the joiner from the same routes this handler holds,
-	// so the DRIFT line's backlog and own_release markers and the route taken
-	// are one decision.
 	if event.Digest {
 		if err := h.sendBacklog(injectCtx, payloadForEvent(event)); err != nil {
 			h.counts.Failed++
-			log.Printf("%s: BACKLOG POST FAILED for insert_id=%s cluster=%s resource=%s; the record was acked and will not be redelivered: %v",
+			log.Printf("%s: BACKLOG POST FAILED for insert_id=%s cluster=%s resource=%s; the record was not marked seen and will be nacked for redelivery: %v",
 				commandName, record.InsertID, record.Cluster, record.Resource, err)
-			return
+			return err
 		}
+		h.markSeen(ids)
 		h.counts.Backlog++
-		return
+		return nil
 	}
 
 	status, err := h.send(injectCtx, payloadForEvent(event))
 	if err != nil {
 		h.counts.Failed++
-		// insert_id is named because it is what the operator searches Cloud
-		// Logging with to find the change this run failed to escalate.
-		log.Printf("%s: INJECT FAILED for insert_id=%s cluster=%s resource=%s; the record was acked and will not be redelivered: %v",
+		log.Printf("%s: INJECT FAILED for insert_id=%s cluster=%s resource=%s; the record was not marked seen and will be nacked for redelivery: %v",
 			commandName, record.InsertID, record.Cluster, record.Resource, err)
-		return
+		return err
 	}
 
+	h.markSeen(ids)
 	if status == injectStatusSuppressed {
 		h.counts.Suppressed++
 		log.Printf("%s: inject accepted then suppressed for insert_id=%s (the daemon's alert ceiling for this signal is spent); nobody was told",
 			commandName, record.InsertID)
-		return
+		return nil
 	}
 	h.counts.Injected++
+	return nil
 }
 
 // send opens a session, posts the payload into it, and retries once on a fault
@@ -1012,6 +1015,24 @@ func payloadForEvent(event DriftEvent) DriftInjectPayload {
 		payload.Owners = append(payload.Owners, claim)
 	}
 
+	if len(event.Coalesced) > 0 {
+		payload.CoalescedCount = 1 + len(event.Coalesced)
+		payload.CoalescedInsertIDs = allInsertIDs(event)
+		resources := make([]DriftInjectResource, 0, len(event.Coalesced))
+		for _, extra := range event.Coalesced {
+			res := extra.Record.Resource
+			resources = append(resources, DriftInjectResource{
+				Group:       res.Group,
+				Version:     res.Version,
+				Namespace:   res.Namespace,
+				Resource:    res.Resource,
+				Name:        res.Name,
+				Subresource: res.Subresource,
+			})
+		}
+		payload.CoalescedResources = resources
+	}
+
 	return payload
 }
 
@@ -1021,6 +1042,25 @@ func payloadForEvent(event DriftEvent) DriftInjectPayload {
 // human needs to decide whether to care, and appends the ownership only when
 // the join actually read it. A summary that claimed ownership the join never
 // looked up would be the most-read field in the payload and wrong.
+func appendCoalescedSummary(summary string, extra []DriftEvent) string {
+	if len(extra) == 0 {
+		return summary
+	}
+	shown := len(extra)
+	if shown > maxSummaryCoalescedResources {
+		shown = maxSummaryCoalescedResources
+	}
+	names := make([]string, 0, shown)
+	for i := 0; i < shown; i++ {
+		names = append(names, extra[i].Record.Resource.String())
+	}
+	joined := strings.Join(names, coalescedSummarySeparator)
+	if len(extra) > maxSummaryCoalescedResources {
+		return fmt.Sprintf("%s (+%d coalesced: %s, and %d more)", summary, len(extra), joined, len(extra)-maxSummaryCoalescedResources)
+	}
+	return fmt.Sprintf("%s (+%d coalesced: %s)", summary, len(extra), joined)
+}
+
 func driftSummary(event DriftEvent) string {
 	record := event.Record
 
@@ -1028,15 +1068,13 @@ func driftSummary(event DriftEvent) string {
 		record.Principal, pastTenseVerb(record.Verb), record.Resource, record.Cluster)
 
 	if event.Outcome != joinEnriched {
-		return fmt.Sprintf("%s (field ownership not read: %s)", summary, event.Outcome)
+		summary = fmt.Sprintf("%s (field ownership not read: %s)", summary, event.Outcome)
+	} else if event.Reconciled {
+		summary = fmt.Sprintf("%s, since reconciled by %s", summary, event.ReconciledBy)
+	} else if managers := ownerManagers(event.Owners); managers != "" {
+		summary = fmt.Sprintf("%s, fields owned by %s", summary, managers)
 	}
-	if event.Reconciled {
-		return fmt.Sprintf("%s, since reconciled by %s", summary, event.ReconciledBy)
-	}
-	if managers := ownerManagers(event.Owners); managers != "" {
-		return fmt.Sprintf("%s, fields owned by %s", summary, managers)
-	}
-	return summary
+	return appendCoalescedSummary(summary, event.Coalesced)
 }
 
 // pastTenseVerb conjugates one audit verb for the summary, leaving anything

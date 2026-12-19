@@ -1,0 +1,132 @@
+schema: kube-agents.signal-adapter/v1
+name: datadog
+description: Datadog Webhook integration payload with comma-separated or list tags.
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+auth:
+  mode: bearer
+  header: Authorization
+  prefix: "Bearer "
+
+state_map:
+  triggered: firing
+  re-triggered: firing
+  alert: firing
+  warn: firing
+  "re-warn": firing
+  "no data": firing
+  "re-no data": firing
+  recovered: resolved
+  ok: resolved
+  resolved: resolved
+
+severity_map:
+  p1: critical
+  p2: critical
+  error: critical
+  critical: critical
+  alert: critical
+  p3: warning
+  warning: warning
+  warn: warning
+  p4: info
+  p5: info
+  info: info
+  success: info
+  ok: info
+  low: info
+  normal: warning
+
+fields:
+  kind:
+    literal: alert
+  state:
+    - alert_transition
+    - alert_status
+    - status
+  severity:
+    - alert_priority
+    - alert_type
+    - $meta.labels.severity
+    - priority
+  dedupe_id:
+    - template: "{{alert_id}}:{{alert_scope}}"
+      require_all: true
+    - alert_id
+    - id
+  title:
+    - alert_title
+    - title
+  summary:
+    - text_only_msg
+    - body
+    - alert_status
+    - title
+  reason:
+    - alert_metric
+    - event_type
+    - alert_transition
+  started_at:
+    - date
+    - last_updated
+  untrusted_excerpt:
+    - text_only_msg
+    - body
+  target:
+    project:
+      - $meta.labels.project_id
+      - $meta.labels.project
+    location:
+      - $meta.labels.region
+      - $meta.labels.zone
+      - $meta.labels.location
+    cluster:
+      - $meta.labels.kube_cluster_name
+      - $meta.labels.cluster_name
+      - $meta.labels.cluster
+    namespace:
+      - $meta.labels.kube_namespace
+      - $meta.labels.namespace
+    kind:
+      - $meta.labels.kind
+    name:
+      - $meta.labels.pod_name
+      - $meta.labels.kube_pod
+      - hostname
+    workload:
+      - $meta.labels.kube_deployment
+      - $meta.labels.kube_stateful_set
+      - $meta.labels.kube_daemon_set
+      - $meta.labels.kube_service
+      - $meta.labels.service
+      - $meta.labels.app
+    node:
+      - $meta.labels.kube_node
+      - $meta.labels.host
+      - hostname
+  labels:
+    kv_tags:
+      path: tags
+      separator: ","
+      kv_separator: ":"
+    extra:
+      org: org.name
+      alert_metric: alert_metric
+      alert_scope: alert_scope
+  annotations:
+    extra:
+      event_type: event_type
+      alert_transition: alert_transition
+      alert_status: alert_status
+  external:
+    url:
+      - link
+      - snapshot
+    incident_id:
+      - id
+      - alert_id
+    monitor_id:
+      - alert_id

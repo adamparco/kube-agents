@@ -1,0 +1,122 @@
+schema: kube-agents.signal-adapter/v1
+name: cloud-monitoring
+description: Google Cloud Monitoring webhook notification payload (v1.2).
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+auth:
+  mode: bearer
+  header: Authorization
+  prefix: "Bearer "
+
+state_map:
+  open: firing
+  firing: firing
+  closed: resolved
+  resolved: resolved
+
+severity_map:
+  critical: critical
+  error: critical
+  warning: warning
+  warn: warning
+  info: info
+  "no severity": unknown
+  unknown: unknown
+
+snapshot_rules:
+  - field: target.kind
+    equals: k8s_node
+    spec: node-failure
+  - field: target.kind
+    equals: k8s_pod
+    spec: pod-failure
+  - field: target.kind
+    equals: k8s_container
+    spec: pod-failure
+
+fields:
+  kind:
+    literal: alert
+  state:
+    - incident.state
+    - state
+  severity:
+    - incident.severity
+    - incident.policy_user_labels.severity
+    - incident.metadata.user_labels.severity
+    - severity
+  dedupe_id:
+    - incident.incident_id
+    - incident.name
+    - incident_id
+  title:
+    - incident.documentation.subject
+    - template: "{{incident.policy_name}}: {{incident.condition_name}}"
+      require_all: true
+    - incident.policy_name
+    - incident.condition_name
+    - incident.summary
+  summary:
+    - incident.summary
+    - incident.documentation.content
+    - incident.condition.displayName
+  reason:
+    - incident.condition_name
+    - incident.metric.type
+    - incident.resource.type
+  started_at:
+    - incident.started_at
+    - incident.open_time
+  untrusted_excerpt:
+    - incident.summary
+    - incident.documentation.content
+  target:
+    project:
+      - incident.resource.labels.project_id
+      - incident.scoping_project_id
+    location:
+      - incident.resource.labels.location
+      - incident.resource.labels.zone
+      - incident.resource.labels.region
+    cluster:
+      - incident.resource.labels.cluster_name
+    namespace:
+      - incident.resource.labels.namespace_name
+    kind:
+      - incident.resource.type
+    name:
+      - incident.resource.labels.pod_name
+      - incident.resource.labels.node_name
+      - incident.resource.labels.container_name
+      - incident.resource_display_name
+      - incident.resource_id
+    workload:
+      - incident.metadata.system_labels.top_level_controller_name
+      - incident.resource.labels.controller_name
+      - incident.resource.labels.pod_name
+    node:
+      - incident.resource.labels.node_name
+      - incident.metadata.system_labels.node_name
+  labels:
+    merge:
+      - incident.resource.labels
+      - incident.metric.labels
+      - incident.metadata.user_labels
+      - incident.policy_user_labels
+  annotations:
+    merge:
+      - incident.metadata.system_labels
+    extra:
+      policy_name: incident.policy_name
+      condition_name: incident.condition_name
+      metric_type: incident.metric.type
+  external:
+    url:
+      - incident.url
+    incident_id:
+      - incident.incident_id
+    monitor_id:
+      - incident.policy_name

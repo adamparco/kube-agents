@@ -1,0 +1,60 @@
+schema: kube-agents.snapshot-spec/v1
+name: node-failure
+description: Bounded read-only snapshot of node conditions, events, and scheduled pods.
+timeout_seconds: 20
+max_output_bytes: 65536
+
+commands:
+  - name: node-object
+    require:
+      - node
+    parse_json: true
+    argv:
+      - kubectl
+      - get
+      - "node/{{node}}"
+      - -o
+      - json
+
+  - name: node-describe
+    require:
+      - node
+    argv:
+      - kubectl
+      - describe
+      - "node/{{node}}"
+
+  - name: node-events
+    require:
+      - node
+    argv:
+      - kubectl
+      - get
+      - events
+      - -A
+      - "--field-selector=involvedObject.kind=Node,involvedObject.name={{node}}"
+      - --sort-by=.lastTimestamp
+      - -o
+      - custom-columns=LAST:.lastTimestamp,TYPE:.type,REASON:.reason,COUNT:.count,MESSAGE:.message
+
+  - name: node-pods
+    require:
+      - node
+    argv:
+      - kubectl
+      - get
+      - pods
+      - -A
+      - "--field-selector=spec.nodeName={{node}}"
+      - -o
+      - custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,RESTARTS:.status.containerStatuses[0].restartCount
+
+  - name: nodes-summary
+    require_absent:
+      - node
+    argv:
+      - kubectl
+      - get
+      - nodes
+      - -o
+      - wide

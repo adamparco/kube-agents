@@ -1,0 +1,149 @@
+schema: kube-agents.signal-adapter/v1
+name: generic
+description: Generic JSON webhook signal payload with common nested and flat fallbacks.
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+state_map:
+  firing: firing
+  open: firing
+  active: firing
+  triggered: firing
+  alerting: firing
+  error: firing
+  resolved: resolved
+  closed: resolved
+  ok: resolved
+  recovered: resolved
+  cleared: resolved
+  info: info
+  notice: info
+  normal: info
+
+severity_map:
+  critical: critical
+  crit: critical
+  fatal: critical
+  emergency: critical
+  error: critical
+  high: critical
+  p1: critical
+  sev1: critical
+  warning: warning
+  warn: warning
+  medium: warning
+  p2: warning
+  p3: warning
+  info: info
+  informational: info
+  low: info
+  p4: info
+  p5: info
+  unknown: unknown
+
+fields:
+  kind:
+    - kind
+    - type
+  state:
+    - state
+    - status
+  severity:
+    - severity
+    - level
+    - priority
+  dedupe_id:
+    - dedupe_id
+    - dedupeId
+    - fingerprint
+    - incident_id
+    - event_id
+    - id
+  title:
+    - title
+    - subject
+    - name
+    - summary
+  summary:
+    - summary
+    - message
+    - description
+    - body
+    - title
+  reason:
+    - reason
+    - code
+    - alertname
+    - event_type
+  started_at:
+    - started_at
+    - startedAt
+    - timestamp
+    - occurred_at
+    - time
+    - created_at
+  untrusted_excerpt:
+    - untrusted_excerpt
+    - message
+    - description
+    - summary
+  target:
+    project:
+      - target.project
+      - target.project_id
+      - project
+      - project_id
+    location:
+      - target.location
+      - target.region
+      - target.zone
+      - location
+      - region
+      - zone
+    cluster:
+      - target.cluster
+      - target.cluster_name
+      - cluster
+      - cluster_name
+    namespace:
+      - target.namespace
+      - namespace
+    kind:
+      - target.kind
+      - resource_kind
+    name:
+      - target.name
+      - target.pod
+      - resource_name
+      - pod
+    workload:
+      - target.workload
+      - target.deployment
+      - target.service
+      - workload
+      - service
+    node:
+      - target.node
+      - node
+  labels:
+    merge:
+      - labels
+      - tags
+  annotations:
+    merge:
+      - annotations
+      - metadata
+  external:
+    url:
+      - external.url
+      - url
+      - link
+    incident_id:
+      - external.incident_id
+      - incident_id
+      - id
+    monitor_id:
+      - external.monitor_id
+      - monitor_id
