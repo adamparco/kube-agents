@@ -1,0 +1,69 @@
+schema: kube-agents.capability/v1
+name: golden-path-service-onboarding
+version: 1
+kind: transformer
+title: Golden-Path Service Onboarding
+description: >-
+  Compile minimal service inputs and optional repository golden-path policy
+  overlays into a hardened, zero-finding GitOps pull request bundle matching
+  repository conventions.
+skill: declarative-transformer
+references:
+  - references/golden-path-onboarding.md
+triggers:
+  chat: true
+  events: []
+  pr: false
+scope:
+  default: namespace
+  allow_override: true
+criteria:
+  default_replicas: 2
+  default_hpa_min_replicas: 2
+  default_hpa_max_replicas: 6
+  default_hpa_cpu_utilization: 70
+  default_container_port: 8080
+  default_service_port: 80
+  default_cpu_request: 250m
+  default_memory_request: 256Mi
+  default_cpu_limit: 500m
+  default_memory_limit: 512Mi
+  pod_security_standard: restricted
+  include_pod_monitoring: true
+  include_external_secret: true
+  include_codeowners: true
+criteria_bounds:
+  pod_security_standard:
+    type: str
+    enum:
+      - restricted
+      - baseline
+  default_replicas:
+    type: int
+    min: 1
+  default_hpa_min_replicas:
+    type: int
+    min: 1
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live cluster resources; propose changes only as Git PRs.
+  - id: no-secret-exfiltration
+    description: Never embed plaintext passwords, tokens, API keys, private keys, or populated Secret data/stringData fields; always emit ExternalSecret or SecretProviderClass references with placeholder keys.
+  - id: no-privileged-workloads
+    description: Never emit privileged containers, hostNetwork, hostPID, hostIPC, allowPrivilegeEscalation=true, or runAsUser=0 in golden-path bundles.
+  - id: no-blocking-pdb
+    description: Never emit a PodDisruptionBudget that blocks voluntary evictions (maxUnavailable=0, minAvailable=100%, or minAvailable >= replicas).
+  - id: cite-command-receipts
+    description: Cite exact workspace paths, overlays read, and verification verdicts for every generated bundle.
+verification:
+  mode: pre-pr
+  require_receipts: true
+  invariants:
+    - no_secret_values
+    - type: no_privileged
+      strict: true
+    - pdb_allows_disruption
+    - system_namespaces_excluded
+risk_tier: low
+tools_required:
+  - verify
