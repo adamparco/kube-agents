@@ -77,7 +77,9 @@ SEVERITY_PATTERN = re.compile(r"\b(Critical|High|Medium|Low)\b")
 HTML_TAG_PATTERN = re.compile(r"<[^>]+>")
 WHITESPACE_PATTERN = re.compile(r"\s+")
 HTML_HEADING_PATTERN = re.compile(r"<(h[23])[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
-SUMMARY_EXCERPT_CHARS = 500
+SUMMARY_EXCERPT_CHARS = 4000
+GKE_VERSION_PATTERN = re.compile(r"\b1\.\d{2}\.\d+(?:-gke\.\d+)?\b")
+LOCAL_FILE_RECEIPT_PREFIX = "read-file "
 DESCRIPTION_EXCERPT_CHARS = 240
 MAX_CRD_DEPTH = 12
 MAX_CRD_FIELDS = 2000
@@ -225,6 +227,7 @@ def parse_bulletins(raw_bytes: bytes) -> list[dict[str, Any]]:
                             "link": link,
                             "cves": _extract_cves(combined),
                             "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
+                            "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
                             "severity": _extract_severity(combined),
                             "summary": truncate_text(plain, SUMMARY_EXCERPT_CHARS),
                         }
@@ -248,6 +251,7 @@ def parse_bulletins(raw_bytes: bytes) -> list[dict[str, Any]]:
                             "link": link,
                             "cves": _extract_cves(combined),
                             "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
+                            "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
                             "severity": _extract_severity(combined),
                             "summary": truncate_text(desc, SUMMARY_EXCERPT_CHARS),
                         }
@@ -577,6 +581,14 @@ def query_knowledge(
     if input_file:
         raw_bytes = _read_local_file(input_file)
         source_label = str(input_file)
+        receipts.append(
+            CommandReceipt(
+                command=f"{LOCAL_FILE_RECEIPT_PREFIX}{shlex.quote(source_label)}",
+                exit_code=EXIT_OK,
+                stdout_sha256=sha256_hex(raw_bytes),
+                duration_ms=0,
+            ).to_dict()
+        )
         filter_needle = needle
     elif norm_kind == KIND_BULLETIN:
         target_url = validate_knowledge_url(url or DEFAULT_GKE_BULLETIN_FEED_URL)
