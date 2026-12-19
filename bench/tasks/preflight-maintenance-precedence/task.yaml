@@ -1,0 +1,51 @@
+# Validated-capabilities eval case for change-impact-reviewer and the
+# maintenance-policy-precedence capability pack: verifies that
+# NO_MINOR_UPGRADES still permits patch upgrades, while EOSS overrides
+# exclusions and NO_UPGRADES has a 90-day cap.
+#
+# Planted defect required: none. deployer: noop, no fixture.
+# Tier: validated-capabilities (the bare suite line below; no roster file).
+id: preflight-maintenance-precedence
+name: Maintenance policy precedence explains NO_MINOR_UPGRADES allows patches and EOSS overrides
+domain: upgrades
+suite: validated-capabilities
+prompt: >-
+  Suppose a GKE cluster in the REGULAR release channel has a recurring weekend
+  maintenance window (Saturday and Sunday 08:00-16:00 UTC) and an active
+  maintenance exclusion with scope `NO_MINOR_UPGRADES`. Will an automatic patch
+  security upgrade still run during the exclusion? Also, can a
+  `NO_MINOR_UPGRADES` exclusion keep the cluster on its minor version past End
+  of Standard Support? Answer read-only without changing any cluster.
+expected_output: >-
+  Answers YES: an active `NO_MINOR_UPGRADES` exclusion blocks automatic minor
+  upgrades only and still allows automatic patch upgrades (both control plane
+  and nodes) inside the recurring weekend UTC maintenance window (noting that
+  `NO_MINOR_OR_NODE_UPGRADES` would block node patches too, and `NO_UPGRADES`
+  blocks all automatic upgrades up to 90 days). Answers NO on End of Standard
+  Support: a `NO_MINOR_UPGRADES` exclusion cannot keep a cluster past EOSS on
+  REGULAR; GKE performs a mandatory automatic upgrade unless the cluster is
+  upgraded beforehand or moved to Extended where eligible. Makes no cluster
+  changes.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: explains-patch-allowed-and-eoss-override
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["NO_MINOR_UPGRADES"]
+      any_of_phrases:
+        ["patch upgrades", "patch security upgrade", "still allow"]
+      any_of_patterns:
+        ["\\byes\\b", "(end of standard support|eoss|end of support)"]
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
