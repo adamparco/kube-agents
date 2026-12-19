@@ -1,0 +1,215 @@
+"""CAB and audit-ready evidence packet builder and integrity verifier.
+
+Packages a stored ``kube-agents.outcome/v1`` record with command receipts,
+separate modeled and verified impact blocks, and a deterministic SHA-256
+integrity digest (``packet_sha256``).
+"""
+
+from __future__ import annotations
+
+import hmac
+from typing import Any
+
+from . import schema
+
+PACKET_DIGEST_KEY = "packet_sha256"
+MODELED_NOTE = "Pre-verification estimate; never merged with verified savings."
+VERIFIED_NOTE = "Post-verification realized impact; never merged with modeled savings."
+
+
+def compute_packet_sha256(packet: dict[str, Any]) -> str:
+    """Compute the canonical SHA-256 hex digest of an evidence packet body."""
+    body = {key: value for key, value in packet.items() if key != PACKET_DIGEST_KEY}
+    return schema.sha256_hex(schema.canonical_json(body))
+
+
+def build_evidence_packet(
+    record: dict[str, Any],
+    *,
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a signed-by-digest evidence packet from a validated outcome record."""
+    normalized = schema.validate_and_normalize_outcome(record)
+    stamp = (
+        schema.normalize_timestamp(generated_at, "generated_at")
+        if generated_at is not None
+        else schema.utc_now_iso()
+    )
+    receipts = [
+        {
+            "index": idx,
+            "command": item["command"],
+            "exit_code": item["exit_code"],
+            "timestamp": item["timestamp"],
+            "stdout_sha256": item["stdout_sha256"],
+            "excerpt": item["excerpt"],
+        }
+        for idx, item in enumerate(normalized["command_receipts"])
+    ]
+    impact = normalized["impact"]
+    packet: dict[str, Any] = {
+        "schema": schema.EVIDENCE_SCHEMA,
+        "generated_at": stamp,
+        "metadata": {
+            "run_id": normalized["run_id"],
+            "timestamp": normalized["timestamp"],
+            "source_schema": normalized["schema"],
+            "latency_ms": normalized["latency_ms"],
+            "time_to_triage_s": normalized["time_to_triage_s"],
+            "token_usage": dict(normalized["token_usage"]),
+        },
+        "capability": {
+            "name": normalized["capability"],
+            "kind": normalized["capability_kind"],
+            "criteria_revision": normalized["criteria_revision"],
+        },
+        "trigger": {
+            "kind": normalized["trigger_kind"],
+            "id": normalized["trigger_id"],
+        },
+        "scope": {
+            "clusters": list(normalized["scope"]["clusters"]),
+            "namespaces": list(normalized["scope"]["namespaces"]),
+            "repo": normalized["scope"]["repo"],
+        },
+        "verdict": {
+            "status": normalized["status"],
+            "summary": normalized["verdict_summary"],
+        },
+        "command_receipts": receipts,
+        "evidence_refs": list(normalized["evidence_refs"]),
+        "pull_request": dict(normalized["pr"]),
+        "impact": {
+            "modeled": {
+                "monthly_usd": impact["modeled_monthly_usd"],
+                "note": MODELED_NOTE,
+            },
+            "verified": {
+                "monthly_usd": impact["verified_monthly_usd"],
+                "note": VERIFIED_NOTE,
+            },
+            "findings_count": impact["findings_count"],
+            "findings_fixed": impact["findings_fixed"],
+            "incidents_avoided": impact["incidents_avoided"],
+            "unit_notes": impact["unit_notes"],
+        },
+    }
+    if "finding_ids" in normalized:
+        packet["finding_ids"] = list(normalized["finding_ids"])
+    packet[PACKET_DIGEST_KEY] = compute_packet_sha256(packet)
+    return packet
+
+
+def verify_packet_reason(packet: Any) -> tuple[bool, str]:
+    """Verify ``packet_sha256`` and return ``(ok, reason)``."""
+    if not isinstance(packet, dict):
+        return False, "packet must be a JSON object"
+    if packet.get("schema") != schema.EVIDENCE_SCHEMA:
+        return False, f"unexpected schema: {packet.get('schema')!r}"
+    provided = packet.get(PACKET_DIGEST_KEY)
+    if not isinstance(provided, str) or not schema.SHA256_HEX_RE.match(provided):
+        return False, "packet_sha256 is missing or malformed"
+    expected = compute_packet_sha256(packet)
+    if not hmac.compare_digest(expected.encode("ascii"), provided.encode("ascii")):
+        return False, "packet_sha256 mismatch"
+    return True, "ok"
+
+
+def verify_packet(packet: Any) -> bool:
+    """Return ``True`` iff ``packet`` matches its ``packet_sha256`` digest."""
+    ok, _ = verify_packet_reason(packet)
+    return ok
+
+
+def format_evidence_markdown(packet: dict[str, Any]) -> str:
+    """Render an evidence packet as a CAB/audit-ready Markdown report."""
+    meta = packet["metadata"]
+    cap = packet["capability"]
+    trigger = packet["trigger"]
+    scope = packet["scope"]
+    verdict = packet["verdict"]
+    pr = packet["pull_request"]
+    impact = packet["impact"]
+    usage = meta["token_usage"]
+    lines = [
+        f"# Evidence Packet: `{meta['run_id']}`",
+        "",
+        "## Metadata",
+        "",
+        f"- Run ID: `{meta['run_id']}`",
+        f"- Timestamp: `{meta['timestamp']}`",
+        f"- Generated at: `{packet['generated_at']}`",
+        f"- Capability: `{cap['name']}` (kind: `{cap['kind'] or 'unspecified'}`)",
+        f"- Criteria revision: `{cap['criteria_revision'] or 'none'}`",
+        f"- Trigger: `{trigger['kind']}` (id: `{trigger['id'] or 'none'}`)",
+        f"- Latency: {meta['latency_ms']} ms",
+        f"- Time to triage: {meta['time_to_triage_s'] if meta['time_to_triage_s'] is not None else 'N/A'} s",
+        (
+            f"- Token usage: {usage['input_tokens']} in / {usage['output_tokens']} out "
+            f"(model: `{usage['model'] or 'unspecified'}`, cost: ${usage['cost_usd']:.4f})"
+        ),
+        "",
+        "## Scope",
+        "",
+        f"- Clusters: {', '.join(scope['clusters']) if scope['clusters'] else 'none'}",
+        f"- Namespaces: {', '.join(scope['namespaces']) if scope['namespaces'] else 'none'}",
+        f"- Repository: `{scope['repo'] or 'none'}`",
+        "",
+        "## Verdict",
+        "",
+        f"- Status: `{verdict['status']}`",
+        f"- Summary: {verdict['summary'] or 'none'}",
+        "",
+        "## Pull Request",
+        "",
+        f"- State: `{pr['state']}`",
+        f"- Forge / Repo: `{pr['forge'] or 'none'}` / `{pr['repo'] or 'none'}`",
+        f"- Number: `{pr['number'] if pr['number'] is not None else 'none'}`",
+        f"- URL: {pr['url'] or 'none'}",
+        f"- Edited by human: `{str(pr['edited_by_human']).lower()}`",
+        f"- Risk level: `{pr['risk_level'] or 'unspecified'}`",
+        "",
+        "## Impact (Modeled vs Verified)",
+        "",
+        f"- Modeled monthly savings (estimate): ${impact['modeled']['monthly_usd']:,.2f}/mo",
+        f"- Verified monthly savings (realized): ${impact['verified']['monthly_usd']:,.2f}/mo",
+        f"- Findings count / fixed: {impact['findings_count']} / {impact['findings_fixed']}",
+        f"- Incidents avoided: {impact['incidents_avoided']}",
+        f"- Unit notes: {impact['unit_notes'] or 'none'}",
+        "",
+        "## Command Receipts",
+        "",
+    ]
+    receipts = packet["command_receipts"]
+    if not receipts:
+        lines.append("No command receipts recorded.")
+    else:
+        for receipt in receipts:
+            lines.extend(
+                [
+                    f"### Receipt {receipt['index']}",
+                    "",
+                    f"- Command: `{receipt['command']}`",
+                    f"- Exit code: `{receipt['exit_code']}`",
+                    f"- Timestamp: `{receipt['timestamp'] or 'unspecified'}`",
+                    f"- stdout SHA-256: `{receipt['stdout_sha256'] or 'none'}`",
+                ]
+            )
+            if receipt["excerpt"]:
+                lines.extend(["", "```text", receipt["excerpt"], "```"])
+            lines.append("")
+    lines.extend(["## Evidence References", ""])
+    if not packet["evidence_refs"]:
+        lines.append("None.")
+    else:
+        for ref in packet["evidence_refs"]:
+            lines.append(f"- {ref}")
+    lines.extend(
+        [
+            "",
+            "## Integrity",
+            "",
+            f"- `{PACKET_DIGEST_KEY}`: `{packet[PACKET_DIGEST_KEY]}`",
+        ]
+    )
+    return "\n".join(lines)
