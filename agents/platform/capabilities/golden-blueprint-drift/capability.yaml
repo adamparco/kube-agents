@@ -1,0 +1,62 @@
+schema: kube-agents.capability/v1
+name: golden-blueprint-drift
+version: 1
+kind: audit
+title: Golden Blueprint Drift Audit
+description: >-
+  Evaluate live fleet cluster facts against a declared .kube-agents/blueprint.yaml
+  contract and .kube-agents/intent.yaml exceptions, separating active exceptions
+  from actionable drift and flagging expired exceptions.
+skill: conformance-auditor
+references:
+  - references/blueprint-drift.md
+triggers:
+  chat: true
+  schedule:
+    cron: "0 7 * * 1"
+    enabled: false
+  events:
+    - kind: drift
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  blueprint_path: .kube-agents/blueprint.yaml
+  intent_path: .kube-agents/intent.yaml
+  flag_expired_exceptions: true
+  flag_compliant_expired_exceptions: true
+  include_compliant: false
+  max_findings: 100
+  severity_floor: warning
+criteria_bounds:
+  flag_expired_exceptions:
+    type: bool
+    locked: true
+    description: Expired exceptions must always be surfaced for renewal or cleanup.
+  max_findings:
+    type: int
+    min: 1
+    max: 1000
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live clusters or GCP resources; propose changes only as repo-native PRs.
+  - id: cite-command-receipts
+    description: Every compliant, drifted, or excepted claim must cite a command receipt or blueprint-diff output.
+  - id: no-credential-exfiltration
+    description: Never read raw Secret data or emit credentials.
+  - id: declared-contract-only
+    description: Compare strictly against the declared blueprint and cohorts, never against blind peer majority.
+  - id: honor-active-exceptions-flag-expired
+    description: Keep active intent.yaml exceptions out of actionable drift and flag every expired exception.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger

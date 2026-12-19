@@ -1,0 +1,77 @@
+schema: kube-agents.capability/v1
+name: backup-dr-readiness
+version: 1
+kind: audit
+title: Backup and Disaster Recovery Readiness Audit
+description: >-
+  Audit Backup for GKE and Velero coverage for stateful namespaces, CSI
+  compatibility, volume and secret inclusion flags, RPO drift, failed or stuck
+  backups, cross-region replication, and CMEK encryption, and draft isolated
+  ephemeral restore-drill plans into throwaway namespaces.
+skill: conformance-auditor
+references:
+  - references/backup-dr.md
+triggers:
+  chat: true
+  schedule:
+    cron: "30 7 * * 1"
+    enabled: false
+  events:
+    - kind: alert
+      severity_min: warning
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  default_rpo_hours: 24
+  backup_stuck_hours: 4
+  require_volume_data: true
+  require_include_secrets: true
+  require_csi_provisioner: true
+  require_cross_region: true
+  require_cmek: true
+  restore_drill_namespace_prefix: dr-drill
+  exclude_namespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - gke-system
+    - gmp-system
+    - gke-gmp-system
+    - gke-managed-cim
+  max_findings: 50
+  severity_floor: warning
+criteria_bounds:
+  default_rpo_hours:
+    type: number
+    min: 1
+    max: 720
+  backup_stuck_hours:
+    type: number
+    min: 1
+    max: 168
+  max_findings:
+    type: int
+    min: 1
+    max: 500
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live clusters, create backups, or trigger restores directly; propose changes only as repo-native PRs or draft drill plans.
+  - id: cite-command-receipts
+    description: Every coverage, RPO, or encryption claim must cite a command receipt, API response, or inspected workspace file.
+  - id: no-credential-exfiltration
+    description: Never read raw Secret data or emit credentials or KMS key material.
+  - id: no-live-destructive-restore
+    description: Never propose delete-and-restore or use-backup-version against a live production namespace; restore drills must target an isolated throwaway namespace or non-production cluster with use-existing-version and fail-on-conflict.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger
