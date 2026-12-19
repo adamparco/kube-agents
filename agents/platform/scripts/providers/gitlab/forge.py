@@ -1174,12 +1174,20 @@ class GitLabForge(Forge):
 
     def commit_status_set(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         revision = validate_revision(payload.get("revision"), "revision")
-        state = validate_status_state(payload.get("state"))
+        raw_state = str(payload.get("state") or "").strip().lower()
+        if raw_state == "canceled" or (raw_state == STATUS_PENDING and payload.get("nonBlocking")):
+            # GitLab counts `pending` external statuses as a running pipeline,
+            # blocking human merges under "Pipelines must succeed". `canceled`
+            # revokes eligibility without leaving a perpetually pending pipeline.
+            state = "canceled"
+            gitlab_state = "canceled"
+        else:
+            state = validate_status_state(payload.get("state"))
+            gitlab_state = "failed" if state == "failure" else state
         context = validate_status_context(payload.get("context"))
         description = validate_text(payload.get("description"), "description", required=False)[
             :MAX_STATUS_DESCRIPTION
         ]
-        gitlab_state = "failed" if state == "failure" else state
         api(
             "POST",
             f"{self._project(repo)}/statuses/{revision}",

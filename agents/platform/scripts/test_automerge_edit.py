@@ -406,8 +406,17 @@ class Registry(unittest.TestCase):
         )
         self.assertEqual(recipe.edit_path_list(), (("spec", "template", "spec", "containers", 0, "image"),))
 
-    def test_no_shipped_recipe_opts_in_yet(self):
-        self.assertEqual([r.kind for r in registry.recipes() if r.verify == "edit-manifest"], [])
+    def test_shipped_edit_manifest_recipes(self):
+        self.assertEqual(
+            [r.kind for r in registry.recipes() if r.verify == "edit-manifest"],
+            [
+                "blocking-pdb",
+                "fsgroup-on-root-mismatch",
+                "hpa-floors-at-one",
+                "unbound-sa-automount",
+                "workload-rightsizing",
+            ],
+        )
         self.assertEqual(registry.recipe("no-pdb").verify, "add-manifest")
 
 

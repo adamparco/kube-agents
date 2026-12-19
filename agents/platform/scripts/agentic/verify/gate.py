@@ -1,0 +1,334 @@
+"""Universal verification gate combining render, invariants, risk, and preflight output."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from . import invariants as inv_engine
+from . import render as renderer
+from .contract import (
+    DISRUPTION_DRAIN,
+    DISRUPTION_FORCES_NEW,
+    DISRUPTION_IN_PLACE,
+    DISRUPTION_NODE_RECREATE,
+    DISRUPTION_UNKNOWN,
+    MODE_PRE_PR,
+    MODE_PREFLIGHT,
+    RISK_CRITICAL,
+    RISK_HIGH,
+    RISK_LOW,
+    RISK_MEDIUM,
+    RISK_UNKNOWN,
+    VERDICT_FAIL,
+    VERDICT_PASS,
+    VERDICT_UNKNOWN,
+    AssertionResult,
+    RiskSummary,
+    VerifyResult,
+    combine_disruption,
+    compute_verdict,
+    load_contract,
+    normalize_contract,
+)
+
+RISK_ORDER = {
+    RISK_LOW: 0,
+    RISK_MEDIUM: 1,
+    RISK_UNKNOWN: 2,
+    RISK_HIGH: 3,
+    RISK_CRITICAL: 4,
+}
+DISRUPTION_TO_RISK = {
+    DISRUPTION_IN_PLACE: RISK_LOW,
+    DISRUPTION_DRAIN: RISK_MEDIUM,
+    DISRUPTION_NODE_RECREATE: RISK_HIGH,
+    DISRUPTION_FORCES_NEW: RISK_CRITICAL,
+    DISRUPTION_UNKNOWN: RISK_UNKNOWN,
+}
+DEFAULT_PREFLIGHT_INVARIANTS: tuple[dict[str, Any], ...] = (
+    {"type": inv_engine.CHECK_NO_CRED_VALUES_NAME},
+    {"type": "no_privileged"},
+    {"type": "system_namespaces_excluded"},
+    {"type": "pdb_allows_disruption"},
+)
+MAX_REASONS_IN_SUMMARY = 20
+STATUS_LABELS = {
+    VERDICT_PASS: "PASS",
+    VERDICT_FAIL: "FAIL",
+    VERDICT_UNKNOWN: "UNKNOWN",
+}
+PROD_PATH_MARKERS = ("/prod/", "/production/", "prod/", "production/")
+
+
+def _max_risk(first: str, second: str) -> str:
+    return second if RISK_ORDER.get(second, RISK_ORDER[RISK_UNKNOWN]) > RISK_ORDER.get(first, RISK_ORDER[RISK_UNKNOWN]) else first
+
+
+def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = None) -> RiskSummary:
+    """Grade risk and disruption using `risk_classifier` plus rendered TF/KCC facts."""
+    from risk_classifier.classifier import classify_changes
+    from risk_classifier.types import CHANGE_ADDED, CHANGE_DELETED, CHANGE_MODIFIED, FileChange
+
+    disruption = str(rendered.get("disruption") or DISRUPTION_IN_PLACE)
+    reasons: list[str] = []
+    errors = [str(e) for e in (rendered.get("errors") or [])]
+    reasons.extend(errors)
+
+    file_changes: list[FileChange] = []
+    seen_paths: set[str] = set()
+    for entry in rendered.get("rendered_files") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        path = str(entry.get("path") or "rendered.yaml")
+        fmt = str(entry.get("format") or "")
+        before_text = str(entry.get("before") or "")
+        after_text = str(entry.get("after") or "")
+        if before_text and after_text:
+            ctype = CHANGE_MODIFIED
+        elif after_text:
+            ctype = CHANGE_ADDED
+        else:
+            ctype = CHANGE_DELETED
+        file_changes.append(
+            FileChange(
+                path=path,
+                change_type=ctype,
+                before=before_text.encode("utf-8") if before_text else None,
+                after=after_text.encode("utf-8") if after_text else None,
+                rendered=fmt in (renderer.FORMAT_HELM, renderer.FORMAT_KUSTOMIZE),
+            )
+        )
+        seen_paths.add(path)
+
+    for rel, pair in sorted((rendered.get("raw_files") or {}).items()):
+        if not isinstance(pair, Mapping) or rel in seen_paths:
+            continue
+        low = str(rel).lower()
+        if low.endswith(renderer.TF_ALL_SUFFIXES):
+            before_text = pair.get("before")
+            after_text = pair.get("after")
+            ctype = CHANGE_MODIFIED if (before_text is not None and after_text is not None) else (
+                CHANGE_ADDED if after_text is not None else CHANGE_DELETED
+            )
+            file_changes.append(
+                FileChange(
+                    path=str(rel),
+                    change_type=ctype,
+                    before=before_text.encode("utf-8") if isinstance(before_text, str) else None,
+                    after=after_text.encode("utf-8") if isinstance(after_text, str) else None,
+                )
+            )
+            seen_paths.add(str(rel))
+
+    level = RISK_LOW
+    supported = not errors and not bool(rendered.get("has_unknown"))
+    if file_changes:
+        classified = classify_changes(file_changes)
+        level = classified.risk_level
+        supported = supported and classified.supported
+        for reason in classified.reasons[:MAX_REASONS_IN_SUMMARY]:
+            reasons.append(f"{reason.code}: {reason.message}")
+        if classified.disruptiveness == "destructive":
+            disruption = combine_disruption(disruption, DISRUPTION_FORCES_NEW)
+        elif classified.disruptiveness == "disruptive":
+            disruption = combine_disruption(disruption, DISRUPTION_DRAIN)
+        elif classified.disruptiveness == "unknown" and not (rendered.get("attribute_changes") or []):
+            disruption = combine_disruption(disruption, DISRUPTION_UNKNOWN)
+    elif rendered.get("attribute_changes"):
+        for ch in rendered.get("attribute_changes") or []:
+            if isinstance(ch, Mapping):
+                reasons.append(f"{ch.get('resource')}.{ch.get('field')}: {ch.get('disruption')}")
+        level = DISRUPTION_TO_RISK.get(disruption, RISK_UNKNOWN)
+    elif rendered.get("has_unknown") or errors:
+        level = RISK_UNKNOWN
+        supported = False
+
+    if repo_dir is not None and any(any(m in str(p).lower() for m in PROD_PATH_MARKERS) for p in (rendered.get("changed_files") or [])):
+        if level == RISK_LOW and rendered.get("changed_files"):
+            level = RISK_MEDIUM
+
+    attr_risk = DISRUPTION_TO_RISK.get(disruption, RISK_UNKNOWN)
+    if rendered.get("attribute_changes"):
+        level = _max_risk(level, attr_risk)
+    if level == RISK_UNKNOWN:
+        supported = False
+
+    deduped_reasons = tuple(dict.fromkeys(reasons))[:MAX_REASONS_IN_SUMMARY]
+    return RiskSummary(level=level, supported=supported, disruption=disruption, reasons=deduped_reasons)
+
+
+def _compute_blockers(
+    assertions: Sequence[AssertionResult],
+    risk: RiskSummary,
+    rendered: Mapping[str, Any],
+    context: Mapping[str, Any],
+    contract: Mapping[str, Any],
+) -> tuple[list[str], bool]:
+    blockers: list[str] = []
+    for err in rendered.get("errors") or []:
+        blockers.append(f"render: {err}")
+    for item in assertions:
+        if item.status == VERDICT_FAIL:
+            blockers.append(f"assertion failed ({item.name}): {item.detail}")
+        elif item.status == VERDICT_UNKNOWN:
+            blockers.append(f"assertion unknown ({item.name}): {item.detail}")
+    if not risk.supported:
+        blockers.append(f"risk is unsupported (level={risk.level})")
+    if risk.disruption in (DISRUPTION_NODE_RECREATE, DISRUPTION_FORCES_NEW, DISRUPTION_UNKNOWN):
+        blockers.append(f"disruption classification is {risk.disruption}")
+    if context.get("autonomy_paused") is True:
+        blockers.append("autonomy is paused")
+    max_risk = str(contract.get("max_risk") or RISK_LOW)
+    eligible = (
+        not blockers
+        and bool(contract.get("automerge_opt_in"))
+        and RISK_ORDER.get(risk.level, RISK_ORDER[RISK_UNKNOWN]) <= RISK_ORDER[max_risk]
+        and risk.disruption == DISRUPTION_IN_PLACE
+    )
+    return blockers, eligible
+
+
+def _load_json_optional(value: Mapping[str, Any] | str | Path | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return dict(value)
+    data = json.loads(Path(value).read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"expected JSON object in {value}")
+    return dict(data)
+
+
+def run_check(
+    contract: Mapping[str, Any] | str | Path,
+    *,
+    repo_dir: str | Path | None = None,
+    base_ref: str | None = None,
+    head_ref: str | None = None,
+    diff_text: str | None = None,
+    rendered_data: Mapping[str, Any] | None = None,
+    receipts: Sequence[Mapping[str, Any]] = (),
+    context: Mapping[str, Any] | None = None,
+    mode: str | None = None,
+    plan_json: Mapping[str, Any] | str | Path | None = None,
+    provider_schema: Mapping[str, Any] | str | Path | None = None,
+    no_hooks: bool = False,
+) -> VerifyResult:
+    """Run rendering, invariant evaluation, and risk grading for a contract."""
+    norm_contract = normalize_contract(contract) if isinstance(contract, Mapping) else load_contract(contract)
+    ctx = dict(context or {})
+    if rendered_data is not None:
+        rendered = dict(rendered_data)
+    else:
+        rendered = renderer.render_changes(
+            repo_dir=repo_dir,
+            base_ref=base_ref,
+            head_ref=head_ref,
+            diff_text=diff_text,
+            plan_json=_load_json_optional(plan_json),
+            provider_schema=_load_json_optional(provider_schema),
+            no_hooks=no_hooks,
+        )
+    inv_list = list(norm_contract["invariants"])
+    if norm_contract.get("require_receipts") and not any(
+        (isinstance(i, str) and i == "command_receipts_present")
+        or (isinstance(i, Mapping) and (i.get("type") or i.get("kind")) == "command_receipts_present")
+        for i in inv_list
+    ):
+        inv_list.insert(0, {"type": "command_receipts_present"})
+
+    assertions = inv_engine.evaluate_all(inv_list, rendered, receipts=receipts, context=ctx)
+    rendered_unknown = bool(rendered.get("has_unknown") or rendered.get("errors"))
+    verdict = compute_verdict(
+        assertions,
+        allow_empty=bool(norm_contract.get("allow_empty")),
+        rendered_unknown=rendered_unknown,
+    )
+    risk = _assess_risk(rendered, repo_dir=repo_dir)
+    blockers, automerge_eligible = _compute_blockers(assertions, risk, rendered, ctx, norm_contract)
+    if verdict != VERDICT_PASS:
+        automerge_eligible = False
+
+    return VerifyResult(
+        mode=mode or norm_contract["mode"] or MODE_PRE_PR,
+        verdict=verdict,
+        risk=risk,
+        rendered_formats=tuple(str(f) for f in (rendered.get("rendered_formats") or [])),
+        assertions=tuple(assertions),
+        automerge_eligible=automerge_eligible,
+        blockers=tuple(blockers),
+    )
+
+
+def default_preflight_contract() -> dict[str, Any]:
+    """Return the built-in default PR preflight contract."""
+    return {
+        "name": "default-preflight",
+        "mode": MODE_PREFLIGHT,
+        "allow_empty": True,
+        "require_receipts": False,
+        "invariants": list(DEFAULT_PREFLIGHT_INVARIANTS),
+    }
+
+
+def format_preflight_markdown(result: VerifyResult) -> str:
+    """Render a `kube-agents.verify/v1` result as Markdown for PR comments."""
+    formats = ", ".join(result.rendered_formats) if result.rendered_formats else "none"
+    lines = [
+        f"## Verification Preflight: {STATUS_LABELS[result.verdict]}",
+        "",
+        f"- **Risk level:** `{result.risk.level}` (supported: `{str(result.risk.supported).lower()}`)",
+        f"- **Disruption:** `{result.risk.disruption}`",
+        f"- **Rendered formats:** {formats}",
+        f"- **Auto-merge eligible:** `{str(result.automerge_eligible).lower()}`",
+        "",
+        "### Assertions",
+        "",
+        "| Name | Status | Detail |",
+        "| --- | --- | --- |",
+    ]
+    for item in result.assertions:
+        safe_detail = item.detail.replace("|", "\\|")
+        lines.append(f"| `{item.name}` | `{STATUS_LABELS[item.status]}` | {safe_detail} |")
+    if result.risk.reasons:
+        lines.extend(["", "### Risk Reasons", ""])
+        for reason in result.risk.reasons:
+            lines.append(f"- {reason}")
+    if result.blockers:
+        lines.extend(["", "### Blockers", ""])
+        for blocker in result.blockers:
+            lines.append(f"- {blocker}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_preflight(
+    *,
+    repo_dir: str | Path,
+    base_ref: str | None = None,
+    head_ref: str | None = None,
+    diff_text: str | None = None,
+    contract: Mapping[str, Any] | str | Path | None = None,
+    context: Mapping[str, Any] | None = None,
+    plan_json: Mapping[str, Any] | str | Path | None = None,
+    provider_schema: Mapping[str, Any] | str | Path | None = None,
+    no_hooks: bool = False,
+) -> tuple[VerifyResult, str]:
+    """Run PR preflight and return `(VerifyResult, markdown_summary)`."""
+    effective_contract = contract if contract is not None else default_preflight_contract()
+    result = run_check(
+        effective_contract,
+        repo_dir=repo_dir,
+        base_ref=base_ref,
+        head_ref=head_ref,
+        diff_text=diff_text,
+        context=context,
+        mode=MODE_PREFLIGHT,
+        plan_json=plan_json,
+        provider_schema=provider_schema,
+        no_hooks=no_hooks,
+    )
+    return result, format_preflight_markdown(result)

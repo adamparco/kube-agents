@@ -304,25 +304,73 @@ CHECK_NEEDS: dict[str, frozenset[str]] = {
     "no-pdb": WORKLOAD_KINDS | {"poddisruptionbudgets"},
 }
 
+#: Optional attribute names a recipe's `checks.py` may define to declare its own
+#: re-check read requirements and cluster-check narrowing without editing `recheck.py`.
+RECHECK_NEEDS_ATTR = "RECHECK_NEEDS"
+RECHECK_NARROWING_ATTR = "RECHECK_NARROWING"
+CHECK_KIND_CLUSTER = "cluster"
+
+
+def _recipe_checks_attr(kind: str, attr: str):
+    """Return `getattr(checks_module(kind), attr, None)` or None when absent/unknown."""
+    try:
+        module = registry.checks_module(kind)
+    except registry.RecipeError:
+        return None
+    return getattr(module, attr, None) if module is not None else None
+
+
+def needs_for(recipe: registry.Recipe) -> frozenset[str]:
+    """The resource kinds required to re-check `recipe`, from `CHECK_NEEDS` or its `checks.py`."""
+    if recipe.kind in CHECK_NEEDS:
+        return CHECK_NEEDS[recipe.kind]
+    declared = _recipe_checks_attr(recipe.kind, RECHECK_NEEDS_ATTR)
+    if declared is not None:
+        return frozenset(str(k).split(".", 1)[0] for k in declared)
+    raise KeyError(recipe.kind)
+
+
+def narrowing_for(slug: str) -> tuple[Step, str, frozenset[str]]:
+    """The `(select_step, context_key, required_kinds)` tuple for cluster check `slug`."""
+    if slug in SIBLING_NARROWING:
+        return SIBLING_NARROWING[slug]
+    declared = _recipe_checks_attr(slug, RECHECK_NARROWING_ATTR)
+    if declared is not None:
+        return declared
+    raise KeyError(slug)
+
 
 def recheck_for(recipe: registry.Recipe) -> Recheck:
-    """A workload-scoped recipe's re-check: find the target, run its own check, then each sibling narrowed."""
+    """A recipe's re-check: find the target, run its own check, then each sibling narrowed."""
     # `poddisruptionbudgets.policy` reads the same kind as `poddisruptionbudgets`.
     read = {kind.split(".", 1)[0] for kind in recipe.recheck_kinds.split(",")}
-    needs = CHECK_NEEDS[recipe.kind]
+    needs = needs_for(recipe)
     if not needs <= read:
         raise ValueError(f"{recipe.kind} needs {', '.join(sorted(needs - read))} in recheck_kinds")
-    steps: list[Step] = [in_scope_workload, workload_check(recipe.kind)]
+    spec = _spec(recipe.kind)
+    if spec.kind == CHECK_KIND_CLUSTER:
+        select, context_key, narrow_needs = narrowing_for(recipe.kind)
+        if not narrow_needs <= read:
+            raise ValueError(f"{recipe.kind} needs {', '.join(sorted(narrow_needs - read))} in recheck_kinds")
+        steps: list[Step] = [in_scope_workload, select, narrowed_cluster_check(recipe.kind, context_key)]
+    else:
+        steps = [in_scope_workload, workload_check(recipe.kind)]
     for sibling in recipe.siblings():
-        select, context_key, needs = SIBLING_NARROWING[sibling]
+        select, context_key, needs = narrowing_for(sibling)
         if not needs <= read:
             raise ValueError(f"{recipe.kind}: {sibling} needs {', '.join(sorted(needs - read))} in recheck_kinds")
         steps += [select, narrowed_cluster_check(sibling, context_key)]
     return Recheck(recipe.recheck_kinds, tuple(steps))
 
 
+def build_rechecks(recipes_list: tuple[registry.Recipe, ...] | None = None) -> dict[str, Recheck]:
+    """Build the `{kind: Recheck}` table from registry recipes that declare `recheck_kinds`."""
+    items = registry.recipes() if recipes_list is None else recipes_list
+    return {r.kind: recheck_for(r) for r in items if r.recheck_kinds}
+
+
 #: One re-check per recipe that declares one (`fix_recipes/<kind>/recipe.yaml`).
-RECHECKS: dict[str, Recheck] = {r.kind: recheck_for(r) for r in registry.recipes() if r.recheck_kinds}
+RECHECKS: dict[str, Recheck] = build_rechecks()
 
 
 def judge(spec: Recheck, target: Target, dump: dict) -> tuple[Verdict, dict]:

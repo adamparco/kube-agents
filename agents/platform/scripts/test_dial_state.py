@@ -115,8 +115,11 @@ class DialCase(unittest.TestCase):
             return done([{"repo": REPO, "number": number, "state": self.check_answer}])
         return done(self.answer)
 
+    def kind_row(self, kind="no-pdb"):
+        return next(entry for entry in self.section()["kinds"] if entry["kind"] == kind)
+
     def row(self):
-        return self.section()["kinds"][0]["repos"][0]
+        return self.kind_row("no-pdb")["repos"][0]
 
     def act(self, action, user=ADMIN, **payload):
         return dial_state.handle(action, {"action": action, "user": user, **payload})
@@ -136,19 +139,23 @@ class SnapshotTest(DialCase):
     def test_the_section_has_the_agreed_shape(self):
         section = self.section()
         self.assertEqual(
-            section,
+            {k: v for k, v in section.items() if k != "kinds"},
             {
                 "enabled": True,
                 "level": "propose",
                 "set_by": "",
                 "set_at": 0,
                 "admins": [ADMIN],
-                "kinds": [{
-                    "kind": "no-pdb", "title": "Disruption budgets", "environment": "dev",
-                    "repos": [{
-                        "repo": "org/infra", "repo_key": KEY, "clean": 0, "needed": 5, "days": 0,
-                        "days_needed": 2, "ready": False, "state": "off",
-                    }],
+            },
+        )
+        no_pdb = next(entry for entry in section["kinds"] if entry["kind"] == "no-pdb")
+        self.assertEqual(
+            no_pdb,
+            {
+                "kind": "no-pdb", "title": "Disruption budgets", "environment": "dev",
+                "repos": [{
+                    "repo": "org/infra", "repo_key": KEY, "clean": 0, "needed": 5, "days": 0,
+                    "days_needed": 2, "ready": False, "state": "off",
                 }],
             },
         )
@@ -160,7 +167,7 @@ class SnapshotTest(DialCase):
         )
         for day in ("2026-11-14T10:00:00Z", "2026-11-15T10:00:00Z", "2026-11-15T11:00:00Z"):
             self.db.execute("INSERT INTO post_merge_records VALUES (?, 'no-pdb', 'dev', 'verified_fixed', ?, 0, NULL)", (REPO, day))
-        row = self.section()["kinds"][0]["repos"][0]
+        row = self.row()
         self.assertEqual((row["clean"], row["days"], row["ready"]), (3, 2, False))
 
     def step_down_records(self, *rows):

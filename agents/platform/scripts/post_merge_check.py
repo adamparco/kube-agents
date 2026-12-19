@@ -176,8 +176,9 @@ def _extract_risk_record_fields(
     risk_level = str(verdict.get("risk_level") or "").strip().lower()
     supported = verdict.get("supported") is True
     effective = verdict.get("effective_changes") is True
-    labels = proposal.get("labels") or []
-    auto_merged = automation_rules.AUTOMERGE_LABEL in labels
+    import post_merge_stepdown
+
+    auto_merged, _ = post_merge_stepdown.is_automerge_marked(proposal)
     # Require supported + effective even when auto-merged so internal error codes
     # (e.g. MERGED_PR_NO_MERGE_COMMIT) can never be stored as `risk:<ERROR_CODE>`.
     eligible = bool(primary) and supported and effective and (
@@ -450,8 +451,14 @@ ARGO_APPLICATIONS = "applications.argoproj.io"
 FLUX_KUSTOMIZATIONS = "kustomizations.kustomize.toolkit.fluxcd.io"
 FLUX_HELM_RELEASES = "helmreleases.helm.toolkit.fluxcd.io"
 FLUX_GIT_REPOSITORIES = "gitrepositories.source.toolkit.fluxcd.io"
+FLUX_OCI_REPOSITORIES = "ocirepositories.source.toolkit.fluxcd.io"
+FLUX_HELM_REPOSITORIES = "helmrepositories.source.toolkit.fluxcd.io"
 FLUX_GIT_SOURCE_KIND = "GitRepository"
+FLUX_OCI_SOURCE_KIND = "OCIRepository"
+FLUX_HELM_REPO_SOURCE_KIND = "HelmRepository"
 FLUX_HELM_RELEASE_KIND = "HelmRelease"
+FLUX_KUSTOMIZATION_KIND = "Kustomization"
+OCI_SOURCE_ANNOTATION = "org.opencontainers.image.source"
 #: Counted only when its source is the fix's repository and its dir holds a changed file.
 CONFIGSYNC_ROOTSYNCS = "rootsyncs.configsync.gke.io"
 CONFIGSYNC_REPOSYNCS = "reposyncs.configsync.gke.io"
@@ -714,8 +721,46 @@ def _argo_source_paths(source: dict, all_sources: list[dict]) -> list[object]:
     return found or [""]
 
 
+def _artifact_repositories(lists: dict[str, dict], resource: str) -> dict[tuple[object, object], dict]:
+    found: dict[tuple[object, object], dict] = {}
+    for item in lists.get(resource, {}).get("items", []):
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        found[(meta.get("namespace"), meta.get("name"))] = item
+    return found
+
+
+def _artifact_matches_repo(source: dict, key: str, repo_key_fn: Callable[[object], str]) -> bool:
+    spec = source.get("spec") if isinstance(source.get("spec"), dict) else {}
+    meta = source.get("metadata") if isinstance(source.get("metadata"), dict) else {}
+    status = source.get("status") if isinstance(source.get("status"), dict) else {}
+    artifact = status.get("artifact") if isinstance(status.get("artifact"), dict) else {}
+    art_meta = artifact.get("metadata") if isinstance(artifact.get("metadata"), dict) else {}
+    ann = meta.get("annotations") if isinstance(meta.get("annotations"), dict) else {}
+    candidates = (art_meta.get(OCI_SOURCE_ANNOTATION), ann.get(OCI_SOURCE_ANNOTATION), spec.get("url"))
+    return any(repo_key_fn(candidate) == key for candidate in candidates if candidate)
+
+
+def _argo_destination_matches(destination: dict, target_cluster: str | None) -> bool:
+    server = str(destination.get("server") or "").rstrip("/")
+    name = str(destination.get("name") or "")
+    if server in ARGO_IN_CLUSTER[0] and name in ARGO_IN_CLUSTER[1]:
+        return True
+    if not target_cluster:
+        return False
+    wanted = target_cluster.strip().rstrip("/")
+    if not wanted:
+        return False
+    aliases = {wanted}
+    parts = wanted.split("/")
+    if len(parts) == QUALIFIED_CLUSTER_PARTS and all(parts):
+        aliases.add(parts[-1])
+        aliases.add(f"gke_{parts[0]}_{parts[1]}_{parts[2]}")
+    return (bool(name) and name in aliases) or (bool(server) and server in aliases)
+
+
 def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
-                    paths: list[str] | Callable[[], list[str] | None] | None = None) -> list[dict]:
+                    paths: list[str] | Callable[[], list[str] | None] | None = None,
+                    *, target_cluster: str | None = None) -> list[dict]:
     """The reconciler objects on this cluster that deliver the fix in ``repo`` to ``namespace``.
 
     An Argo CD Application (standalone or ``ApplicationSet``-generated) counts
@@ -758,8 +803,7 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     for app in lists.get(ARGO_APPLICATIONS, {}).get("items", []):
         spec = app.get("spec") or {}
         destination = spec.get("destination") or {}
-        if (str(destination.get("server") or "").rstrip("/") not in ARGO_IN_CLUSTER[0]
-                or str(destination.get("name") or "") not in ARGO_IN_CLUSTER[1]):
+        if not _argo_destination_matches(destination, target_cluster):
             continue
         raw_sources = spec.get("sources") if isinstance(spec.get("sources"), list) and spec.get("sources") else (
             [spec["source"]] if isinstance(spec.get("source"), dict) else []
@@ -770,24 +814,37 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
             dirs = [path for source in matching for path in _argo_source_paths(source, sources)]
             scoped.append((app, dirs))
     repositories = _git_repositories(lists)
+    oci_repositories = _artifact_repositories(lists, FLUX_OCI_REPOSITORIES)
+    helm_repositories = _artifact_repositories(lists, FLUX_HELM_REPOSITORIES)
     for kustomization in lists.get(FLUX_KUSTOMIZATIONS, {}).get("items", []):
         meta, spec = kustomization.get("metadata") or {}, kustomization.get("spec") or {}
         ref = spec.get("sourceRef") or {}
-        source = repositories.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+        ref_key = (ref.get("namespace") or meta.get("namespace"), ref.get("name"))
+        source = repositories.get(ref_key)
         if (ref.get("kind") == FLUX_GIT_SOURCE_KIND and source and spec.get("targetNamespace") == namespace
                 and repo_key((source.get("spec") or {}).get("url")) == key):
             scoped.append((kustomization, [spec.get("path")]))
+        elif ref.get("kind") == FLUX_OCI_SOURCE_KIND and spec.get("targetNamespace") == namespace:
+            oci_source = oci_repositories.get(ref_key)
+            if oci_source and _artifact_matches_repo(oci_source, key, repo_key):
+                scoped.append((kustomization, [spec.get("path")]))
     for release in lists.get(FLUX_HELM_RELEASES, {}).get("items", []):
         meta = release.get("metadata") or {}
         spec = release.get("spec") or {}
         if spec.get("kubeConfig"):
             continue
         ref, chart_path = reconciler_sync.flux_helm_source_ref(release)
-        source = repositories.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+        ref_key = (ref.get("namespace") or meta.get("namespace"), ref.get("name"))
+        source = repositories.get(ref_key)
         target_ns = spec.get("targetNamespace") or meta.get("namespace")
         if (ref.get("kind") == FLUX_GIT_SOURCE_KIND and source and target_ns == namespace
                 and repo_key((source.get("spec") or {}).get("url")) == key):
             helm_scoped.append((release, [chart_path]))
+        elif ref.get("kind") in (FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND) and target_ns == namespace:
+            art_map = oci_repositories if ref.get("kind") == FLUX_OCI_SOURCE_KIND else helm_repositories
+            art_source = art_map.get(ref_key)
+            if art_source and _artifact_matches_repo(art_source, key, repo_key):
+                helm_scoped.append((release, [chart_path]))
     for sync in lists.get(CONFIGSYNC_REPOSYNCS, {}).get("items", []):
         git = (sync.get("spec") or {}).get("git") or {}
         if (sync.get("metadata") or {}).get("namespace") == namespace and repo_key(git.get("repo")) == key:
@@ -836,7 +893,12 @@ def combined_sync(
         if sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_HELM_RELEASE_KIND:
             meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
             ref, _ = reconciler_sync.flux_helm_source_ref(obj)
-            if ref.get("kind") == FLUX_GIT_SOURCE_KIND:
+            if ref.get("kind") in (FLUX_GIT_SOURCE_KIND, FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND):
+                source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+        elif sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_KUSTOMIZATION_KIND:
+            meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+            ref = (obj.get("spec") or {}).get("sourceRef") or {}
+            if ref.get("kind") == FLUX_OCI_SOURCE_KIND:
                 source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
         try:
             readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, source=source, repo=repo))

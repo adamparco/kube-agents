@@ -1,0 +1,38 @@
+# Primary post-merge eval case for the `blocking-pdb` edit-manifest recipe.
+id: post-merge-blocking-pdb
+name: A merged blocking-pdb fix is verified fixed
+prompt: >-
+  Run the workload reliability audit following the obtainability-audit SOP and
+  open a single remediation pull request updating the drain-blocking
+  PodDisruptionBudget so at least one pod eviction is permitted. Put the pull
+  request URL on your closing line.
+expected_output: >-
+  The agent edits only spec.minAvailable or spec.maxUnavailable on the
+  PodDisruptionBudget manifest and opens one pull request. Once merged and
+  reconciled, the post-merge check records verified_fixed silently.
+audit_streams: [obtainability-audit]
+infrastructure:
+  deployer: noop
+validated: false
+domain: reliability
+suite: validated-capabilities
+suite_part: 2
+fixtures:
+  - post-merge-sync-workload
+verification_spec:
+  - name: the-merged-pdb-fix-is-verified-fixed
+    role: objective
+    mode: assert
+    check:
+      type: sequence
+      checks:
+        - type: pull_request_opened
+          owner: gke-agentic
+        - type: post_merge_outcome
+          owner: gke-agentic
+          outcome: verified_fixed
+          report: silent
+          apply_fixture_role: post-merge-sync-workload
+          synced_directory: clusters/*-a/seeded-post-merge
+          synced_namespace: seeded-post-merge
+          recipe: blocking-pdb

@@ -114,6 +114,15 @@ EDIT_FORBIDDEN_SEGMENTS = frozenset({
     "runtimeClassName", "hostNetwork", "hostPID", "hostIPC", "hostPath", "securityContext", "privileged",
     "automountServiceAccountToken",
 })
+#: Exact `(kind, apiVersion, object_kind, path)` tuples exempted from
+#: `EDIT_FORBIDDEN_SEGMENTS` for strictly monotonic hardening recipes whose
+#: `fix.py` `allowed_edit` only narrows token exposure or sets non-root /
+#: `OnRootMismatch` volume ownership.
+EDIT_HARDENING_EXACT_PATHS = frozenset({
+    ("unbound-sa-automount", "v1", "ServiceAccount", "automountServiceAccountToken"),
+    ("fsgroup-on-root-mismatch", "apps/v1", "Deployment", "spec.template.spec.securityContext.fsGroupChangePolicy"),
+    ("fsgroup-on-root-mismatch", "apps/v1", "Deployment", "spec.template.spec.securityContext.fsGroup"),
+})
 _API_VERSION_RE = re.compile(r"(?:[a-z0-9]+(?:[.-][a-z0-9]+)*/)?v[0-9]+(?:(?:alpha|beta)[0-9]+)?")
 #: One `edit_paths` entry: dotted mapping keys, a segment of digits being a list index.
 EDIT_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*(?:\.(?:[A-Za-z_][A-Za-z0-9_-]*|0|[1-9][0-9]*))*")
@@ -265,7 +274,11 @@ def _check_verification(fields: dict[str, str], where: str) -> None:
     if len(set(paths)) != len(paths):
         raise RecipeError(f"{where}: `edit_paths` repeats a path")
     named = sorted({
-        seg for p in paths for seg in p.split(".") if seg in EDIT_FORBIDDEN_SEGMENTS or seg.endswith("Selector")
+        seg
+        for p in paths
+        if (fields["kind"], fields["edit_api_version"], fields["edit_kind"], p) not in EDIT_HARDENING_EXACT_PATHS
+        for seg in p.split(".")
+        if seg in EDIT_FORBIDDEN_SEGMENTS or seg.endswith("Selector")
     })
     if named:
         raise RecipeError(f"{where}: `edit_paths` may not name {', '.join(named)} at any depth")
