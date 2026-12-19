@@ -106,6 +106,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         head_ref=args.head,
         diff_text=_read_text(args.diff),
         contract=args.contract,
+        receipts=_read_receipts(args.receipts),
         context=_read_context(args.context_json),
         plan_json=args.plan_json,
         provider_schema=args.provider_schema,
@@ -199,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--head", default=None, help="Head git ref.")
     p_pre.add_argument("--diff", default=None, help="Path to a unified diff file.")
     p_pre.add_argument("--contract", default=None, help="Optional verification contract YAML.")
+    p_pre.add_argument("--receipts", default=None, help="Optional JSON file containing command receipts.")
     p_pre.add_argument("--context-json", default=None, help="Inline JSON object or path to context file.")
     p_pre.add_argument("--plan-json", default=None, help="Path to `tofu`/`terraform show -json` output.")
     p_pre.add_argument("--provider-schema", default=None, help="Path to `providers schema -json` cache.")
