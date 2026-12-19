@@ -1,0 +1,280 @@
+"""CLI entry point for ``python3 -m agentic.ledger``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from . import aggregator, evidence, refinement, schema, server
+from .store import OutcomeStore, import_legacy_directory
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_INVALID = 2
+STDIN_SENTINEL = "-"
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+
+
+def _emit_error(message: str, code: int) -> int:
+    print(json.dumps({"error": message}), file=sys.stderr)
+    return code
+
+
+def _read_json_input(source: str) -> Any:
+    if source == STDIN_SENTINEL:
+        raw = sys.stdin.read(MAX_INPUT_BYTES + 1)
+        if len(raw) > MAX_INPUT_BYTES:
+            raise schema.ValidationError(f"stdin payload exceeds {MAX_INPUT_BYTES} bytes")
+    else:
+        path = Path(source)
+        if not path.exists() or not path.is_file():
+            raise schema.ValidationError(f"input file not found: {source}")
+        if path.stat().st_size > MAX_INPUT_BYTES:
+            raise schema.ValidationError(f"input file exceeds {MAX_INPUT_BYTES} bytes")
+        raw = path.read_text(encoding="utf-8")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise schema.ValidationError(f"invalid JSON input: {exc}") from exc
+
+
+def _cmd_record(args: argparse.Namespace) -> int:
+    payload = _read_json_input(args.input)
+    store = OutcomeStore(args.db)
+    result = store.record(payload, jsonl_path=args.jsonl)
+    print(json.dumps({"run_id": result["run_id"], "action": result["action"]}, indent=2))
+    return EXIT_OK
+
+
+def _cmd_summary(args: argparse.Namespace) -> int:
+    store = OutcomeStore(args.db)
+    summary = aggregator.summarize_outcomes(
+        store,
+        days=args.days,
+        host_monthly_usd=args.host_monthly_usd,
+    )
+    if args.format == "json":
+        print(aggregator.format_json(summary))
+    elif args.format == "md":
+        print(aggregator.format_markdown(summary))
+    elif args.format == "csv":
+        sys.stdout.write(aggregator.format_csv(summary))
+    elif args.format == "card":
+        print(json.dumps(aggregator.format_card(summary), indent=2))
+    else:
+        return _emit_error(f"unsupported format: {args.format}", EXIT_INVALID)
+    return EXIT_OK
+
+
+def _cmd_evidence(args: argparse.Namespace) -> int:
+    store = OutcomeStore(args.db)
+    record = store.get_run(args.run_id)
+    if record is None:
+        return _emit_error(f"run not found: {args.run_id}", EXIT_ERROR)
+    packet = evidence.build_evidence_packet(record)
+    if args.format == "json":
+        print(json.dumps(packet, indent=2))
+    elif args.format == "md":
+        print(evidence.format_evidence_markdown(packet))
+    else:
+        return _emit_error(f"unsupported format: {args.format}", EXIT_INVALID)
+    return EXIT_OK
+
+
+def _cmd_refinements(args: argparse.Namespace) -> int:
+    store = OutcomeStore(args.db)
+    report = refinement.detect_refinements(
+        store,
+        days=args.days,
+        min_runs=args.min_runs,
+        max_close_rate=args.max_close_rate,
+        max_edit_rate=args.max_edit_rate,
+        max_error_rate=args.max_error_rate,
+    )
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    elif args.format == "md":
+        print(refinement.format_refinements_markdown(report))
+    else:
+        return _emit_error(f"unsupported format: {args.format}", EXIT_INVALID)
+    return EXIT_OK
+
+
+def _cmd_import_legacy(args: argparse.Namespace) -> int:
+    store = OutcomeStore(args.db)
+    stats = import_legacy_directory(store, args.source_dir, jsonl_path=args.jsonl)
+    print(json.dumps(stats, indent=2))
+    return EXIT_OK
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    httpd = server.create_server(
+        args.db,
+        host=args.host,
+        port=args.port,
+        host_monthly_usd=args.host_monthly_usd,
+        jsonl_path=args.jsonl,
+        max_workers=args.max_workers,
+        auth_token_env=args.auth_token_env,
+    )
+    auth_enabled = bool(httpd.configured_bearer_token())
+    bound_host, bound_port = httpd.server_address[:2]
+    print(
+        json.dumps(
+            {
+                "status": "listening",
+                "host": bound_host,
+                "port": bound_port,
+                "auth_enabled": auth_enabled,
+                "max_workers": httpd.max_workers,
+            }
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        httpd.server_close()
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for the ledger CLI."""
+    parser = argparse.ArgumentParser(
+        prog="python3 -m agentic.ledger",
+        description="Universal outcome, evidence, and value ledger for kube-agents.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_record = sub.add_parser("record", help="Validate and upsert a kube-agents.outcome/v1 record.")
+    p_record.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_record.add_argument("--input", required=True, help="Path to JSON file, or '-' for stdin.")
+    p_record.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
+    p_record.set_defaults(func=_cmd_record)
+
+    p_summary = sub.add_parser("summary", help="Aggregate rolling-window outcome and value metrics.")
+    p_summary.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_summary.add_argument(
+        "--days",
+        type=int,
+        default=aggregator.DEFAULT_SUMMARY_DAYS,
+        help="Rolling window length in days.",
+    )
+    p_summary.add_argument(
+        "--host-monthly-usd",
+        type=float,
+        default=aggregator.DEFAULT_HOST_MONTHLY_USD,
+        help="Estimated monthly host cost prorated across the window.",
+    )
+    p_summary.add_argument(
+        "--format",
+        choices=("json", "md", "csv", "card"),
+        default="json",
+        help="Output format.",
+    )
+    p_summary.set_defaults(func=_cmd_summary)
+
+    p_evidence = sub.add_parser("evidence", help="Build a CAB/audit-ready evidence packet.")
+    p_evidence.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_evidence.add_argument("--run-id", required=True, help="Run identifier to inspect.")
+    p_evidence.add_argument(
+        "--format", choices=("json", "md"), default="json", help="Output format."
+    )
+    p_evidence.set_defaults(func=_cmd_evidence)
+
+    p_ref = sub.add_parser("refinements", help="Detect capabilities needing criteria refinement.")
+    p_ref.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_ref.add_argument(
+        "--days",
+        type=int,
+        default=refinement.DEFAULT_REFINEMENT_DAYS,
+        help="Rolling window length in days.",
+    )
+    p_ref.add_argument(
+        "--min-runs",
+        type=int,
+        default=refinement.DEFAULT_MIN_RUNS,
+        help="Minimum runs required before evaluating a capability.",
+    )
+    p_ref.add_argument(
+        "--max-close-rate",
+        type=float,
+        default=refinement.DEFAULT_MAX_CLOSE_RATE,
+        help="Maximum PR close rate before proposing refinement.",
+    )
+    p_ref.add_argument(
+        "--max-edit-rate",
+        type=float,
+        default=refinement.DEFAULT_MAX_EDIT_RATE,
+        help="Maximum human edit rate on merged PRs before proposing refinement.",
+    )
+    p_ref.add_argument(
+        "--max-error-rate",
+        type=float,
+        default=refinement.DEFAULT_MAX_ERROR_RATE,
+        help="Maximum error run rate before proposing refinement.",
+    )
+    p_ref.add_argument("--format", choices=("json", "md"), default="json", help="Output format.")
+    p_ref.set_defaults(func=_cmd_refinements)
+
+    p_import = sub.add_parser(
+        "import-legacy", help="Read-only import of legacy audit and post-merge JSON/JSONL records."
+    )
+    p_import.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_import.add_argument("--source-dir", required=True, help="Directory to scan read-only.")
+    p_import.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
+    p_import.set_defaults(func=_cmd_import_legacy)
+
+    p_serve = sub.add_parser("serve", help="Run the bounded-concurrency ledger HTTP server.")
+    p_serve.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    p_serve.add_argument("--host", default=server.DEFAULT_HOST, help="Bind address.")
+    p_serve.add_argument("--port", type=int, default=server.DEFAULT_PORT, help="Bind port.")
+    p_serve.add_argument(
+        "--host-monthly-usd",
+        type=float,
+        default=aggregator.DEFAULT_HOST_MONTHLY_USD,
+        help="Default monthly host cost prorated across summary windows.",
+    )
+    p_serve.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
+    p_serve.add_argument(
+        "--max-workers",
+        type=int,
+        default=server.DEFAULT_MAX_WORKERS,
+        help="Maximum concurrent worker threads.",
+    )
+    p_serve.add_argument(
+        "--auth-token-env",
+        default=server.LEDGER_AUTH_TOKEN_ENV,
+        help="Environment variable holding an optional bearer token.",
+    )
+    p_serve.set_defaults(func=_cmd_serve)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return a process exit code."""
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else EXIT_INVALID
+    try:
+        return int(args.func(args))
+    except schema.ValidationError as exc:
+        return _emit_error(str(exc), EXIT_INVALID)
+    except OSError as exc:
+        return _emit_error(str(exc), EXIT_ERROR)
