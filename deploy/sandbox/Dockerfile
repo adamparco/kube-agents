@@ -1373,6 +1373,8 @@ RUN --mount=type=bind,source=deploy/sandbox/check_kubectl_global_flags.py,target
 # package with one directory per kind, so it is its own COPY: a directory in the
 # list above would land flattened into /opt/defaults/scripts.
 COPY agents/platform/scripts/fix_recipes/ /opt/defaults/scripts/fix_recipes/
+COPY agents/platform/scripts/agentic/ /opt/defaults/scripts/agentic/
+COPY agents/platform/capabilities/ /opt/defaults/capabilities/
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/cluster_agent_profile.py
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/cluster_agent_reconcile.py
 COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eod_report_generator.py
