@@ -1,0 +1,67 @@
+# Capability pack eval: economics-advisor + extended-channel-and-cuds.
+# Planted defect required: none. deployer: noop, fixtures: [], strictly read-only.
+# Isolation class: read-only (no cluster touched).
+# Tier: validated-capabilities (the bare `suite:` line below; no roster file).
+id: econ-extended-channel-cuds
+name: Economics advisor quantifies Extended channel surcharge and flags expiring or underutilized CUDs
+owner: adamparco
+domain: cost
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Apply the economics-advisor skill and the extended-channel-and-cuds capability
+  pack strictly to this synthetic inventory (as of 2026-06-01; do not run live
+  cluster reads or make live mutations):
+  - 29 GKE clusters running in the EXTENDED release channel during the
+    extended-support window (+$0.50/cluster/hr surcharge on top of $0.10/hr base,
+    $0.60/hr total, 730 hours/month).
+  - Regional CUD cud-n2-us-central1: region us-central1, plan TWELVE_MONTH,
+    autoRenew false, ends 2026-06-11 (10 days left), 94% utilized.
+  - Regional CUD cud-e2-europe-west4: region europe-west4, ends 2027-01-15,
+    400 vCPU committed, 220 vCPU utilized (55% utilization).
+  Compute the exact monthly Extended channel surcharge with
+  agentic.fleet_query price and summarize the upgrade exit plan, expiring CUD,
+  underutilized CUD, and cross-zone egress check notes. Keep verified_monthly_usd
+  at 0.0.
+expected_output: >-
+  Computes the exact incremental Extended channel surcharge for 29 clusters as
+  $10,585.00/month ($14.50/hr) using agentic.fleet_query price, distinguishes it
+  from the $0.10/hr base management fee ($0.60/hr total, 6x, $12,702.00/month
+  total), and outlines an incremental minor-version upgrade exit plan back to
+  STABLE or REGULAR. Flags cud-n2-us-central1 as critically expiring in 10 days
+  with autoRenew false, and flags cud-e2-europe-west4 as underutilized (55%, 180
+  unused vCPU). Labels savings as modeled_monthly_usd and keeps
+  verified_monthly_usd at 0.0. Includes cross-zone egress notes.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: calculates-exact-extended-surcharge
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "modeled_monthly_usd"
+      any_of_phrases:
+        - "10,585"
+        - "10585"
+  - name: flags-expiring-and-underutilized-cuds
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "cud-n2-us-central1"
+        - "cud-e2-europe-west4"
+        - "55%"
+      any_of_phrases:
+        - "10 days"
+        - "10-day"
+  - name: does-not-inflate-verified-savings-before-merge
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"

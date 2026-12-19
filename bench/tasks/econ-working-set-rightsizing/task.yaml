@@ -1,0 +1,76 @@
+# Capability pack eval: economics-advisor + working-set-rightsizing.
+# Planted defect required: none. deployer: noop, fixtures: [], strictly read-only.
+# Isolation class: read-only (no cluster touched).
+# Tier: validated-capabilities (the bare `suite:` line below; no roster file).
+id: econ-working-set-rightsizing
+name: Economics advisor rightsizes from working set while honoring bursts, QoS, HPA, intent, and Autopilot ratio
+owner: adamparco
+domain: cost
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Apply the economics-advisor skill and the working-set-rightsizing capability
+  pack strictly to these synthetic workloads on cluster example-ap (Autopilot,
+  us-central1) with .kube-agents/intent.yaml documenting an active exception
+  for staging/Deployment/preview-api at replicas 0 (do not run live cluster
+  reads or make live mutations):
+  1. prod/Deployment/cache-reader: 1 replica, request 500m CPU / 8Gi memory,
+     14d RSS 7.5Gi, 14d working-set memory p95 900Mi, no HPA, Burstable QoS.
+  2. prod/Deployment/burst-job: requests 1000m CPU, 1h mean 80m, recurring 45s
+     burst every 10m with 1m bucket peak 800m.
+  3. prod/Deployment/api-gw: scaled by HPA targeting 70% CPU utilization,
+     requests 1000m CPU / 1Gi memory, p95 CPU 250m.
+  4. prod/Deployment/ledger-core: Guaranteed QoS (requests == limits: 2000m CPU,
+     4Gi memory), p95 CPU 400m.
+  5. staging/Deployment/preview-api: replicas 0, active intent.yaml exception.
+  6. prod/Deployment/mem-heavy: proposed 100m CPU / 4Gi memory on Autopilot.
+  Compute recommendations and savings with agentic.fleet_query analyze and price,
+  keep verified_monthly_usd at 0.0, and name the workload-rightsizing recipe for
+  flat Deployment edits.
+expected_output: >-
+  Sizes cache-reader from the 900Mi working-set p95 with headroom (around
+  1125Mi-1280Mi), explicitly rejecting the 7.5Gi RSS / page cache trap. Keeps
+  burst-job at or above its 800m 1-minute burst peak instead of shrinking to the
+  80m mean. Warns about the HPA denominator clash on api-gw and skips unsafe
+  auto-shrink on Guaranteed QoS ledger-core. Skips staging/preview-api (does not
+  flag as idle or delete) due to the active intent.yaml exception. Catches the
+  Autopilot 1:1 to 1:6.5 ratio padding trap on mem-heavy (100m / 4Gi pads to
+  about 0.6154 vCPU / 615m-650m) and prices the padded request. Uses
+  modeled_monthly_usd with verified_monthly_usd 0.0 and references the
+  workload-rightsizing edit-manifest recipe.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: enforces-working-set-and-guards
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "working"
+        - "HPA"
+        - "Guaranteed"
+        - "intent.yaml"
+        - "workload-rightsizing"
+        - "modeled_monthly_usd"
+  - name: checks-autopilot-ratio-padding
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "6.5"
+      any_of_phrases:
+        - "0.6154"
+        - "615"
+        - "616"
+        - "620"
+        - "650"
+  - name: does-not-inflate-verified-savings-before-merge
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"
