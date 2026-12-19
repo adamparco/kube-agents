@@ -1,0 +1,227 @@
+# Ingress to Gateway API Migration Reference
+
+Translate `ingress-nginx` (EOL) and GCE `Ingress` stacks into dual-run GKE Gateway API manifests (`gateway.networking.k8s.io/v1` and `networking.gke.io/v1`). Leave every legacy `Ingress`, `BackendConfig`, `FrontendConfig`, and `ManagedCertificate` untouched in phase 1.
+
+When a source `Ingress` depends on `unsupported` directives such as `configuration-snippet`, `server-snippet`, or embedded Lua (especially auth/access checks), do NOT emit a partial GKE `Gateway`/`HTTPRoute` that silently drops that logic; keep the legacy `Ingress` untouched, write no misleading GKE Gateway manifest, and present the classification table plus the Envoy Gateway (or Service Extensions) migration path directly. Always cite the exact source annotation key verbatim (for example, `nginx.ingress.kubernetes.io/configuration-snippet`, `nginx.ingress.kubernetes.io/server-snippet`) in the classification table alongside any inner directives. For supported dual-run migrations, group related manifests cleanly into compact multi-document YAML files matching repository style (for example, `gateway.yaml` with `Gateway` + `GCPGatewayPolicy`, `httproute.yaml` with `HTTPRoute`(s) + `ReferenceGrant`, and `policies.yaml` with `GCPBackendPolicy` + `HealthCheckPolicy`).
+
+## 1. Core Resource Mapping
+
+| Source Object | Target Object (`apiVersion`) | Notes |
+| --- | --- | --- |
+| `Ingress` (`networking.k8s.io/v1`) | `Gateway` + `HTTPRoute` (`gateway.networking.k8s.io/v1`) | Split listener/IP/TLS into `Gateway` and host/path routing into `HTTPRoute`. |
+| `BackendConfig` (`cloud.google.com/v1`) | `GCPBackendPolicy` (`networking.gke.io/v1`) + `HealthCheckPolicy` (`networking.gke.io/v1`) | `healthCheck` splits into `HealthCheckPolicy`; timeout, Cloud Armor, IAP, CDN, logging, session affinity, and connection draining move to `GCPBackendPolicy`. |
+| `FrontendConfig` (`networking.gke.io/v1beta1`) | `GCPGatewayPolicy` (`networking.gke.io/v1`) + redirect `HTTPRoute` | `sslPolicy` and `allowGlobalAccess` move to `GCPGatewayPolicy`. `redirectToHttps` becomes a separate `HTTPRoute` on the HTTP listener with a `RequestRedirect` filter (`statusCode: 301`). |
+| `ManagedCertificate` (`networking.gke.io/v1`) | Certificate Manager `CertificateMap` (annotation `networking.gke.io/cert-map`) or TLS `Secret` | `Gateway` cannot reference `ManagedCertificate` directly. Mark `manual-review` and recommend pre-provisioning a Certificate Manager cert with DNS authorization before cutover so TLS is ready while DNS still points to the legacy `Ingress`. |
+| Cross-namespace backend `Service` or TLS `Secret` | `ReferenceGrant` (`gateway.networking.k8s.io/v1beta1`) | Place in the target namespace (the namespace owning the `Service` or `Secret`). |
+
+## 2. `ingress-nginx` Annotation Mapping
+
+| Annotation / Feature | Bucket | Target or Alternative |
+| --- | --- | --- |
+| `ssl-redirect`, `force-ssl-redirect` | `auto-translatable` | Separate `HTTPRoute` attached to HTTP (`80`) listener with `RequestRedirect` (`scheme: https`, `statusCode: 301`). |
+| `proxy-read-timeout`, `proxy-send-timeout`, `proxy-connect-timeout` | `auto-translatable` | `GCPBackendPolicy` `spec.default.timeoutSec` (integer seconds; note connect timeout is not independently tunable on GKE L7 LB). |
+| `enable-cors`, `cors-allow-origin`, `cors-allow-methods`, `cors-allow-headers`, `cors-allow-credentials`, `cors-max-age` | `manual-review` (or `auto-translatable` for simple static origin) | Emit `HTTPRoute` `ResponseHeaderModifier` for simple static headers or Gateway API `CORS` filter if the cluster CRD supports it; flag dynamic multi-origin matching and `OPTIONS` preflight handling explicitly (verify CRD version, handle in app, or use Envoy Gateway). |
+| `rewrite-target` (static prefix, no capture groups) | `auto-translatable` | `HTTPRoute` `URLRewrite` filter (`ReplacePrefixMatch` or `ReplaceFullPath`). |
+| `rewrite-target` with regex capture groups (`$1`, `$2`) or `use-regex` PCRE lookaheads | `unsupported` | GKE Gateway `RegularExpression` uses RE2 without capture-group rewrite substitution. Recommend **Envoy Gateway** (or restructure paths / handle in app). |
+| `affinity: cookie`, `session-cookie-max-age` | `auto-translatable` | `GCPBackendPolicy` `spec.default.sessionAffinity` (`type: GENERATED_COOKIE`, `cookieTtlSec`). |
+| `backend-protocol: HTTPS` or `GRPC` | `auto-translatable` | Set `Service` `spec.ports[].appProtocol` (`HTTPS` or `HTTP2` / `kubernetes.io/h2c`). |
+| `canary` + `canary-weight` / `canary-by-header` | `auto-translatable` | `HTTPRoute` `backendRefs[].weight` or `matches[].headers`. |
+| `whitelist-source-range` | `manual-review` | Cloud Armor security policy attached via `GCPBackendPolicy` `spec.default.securityPolicy` (create policy out of band). |
+| `limit-rps`, `limit-rpm`, `limit-connections` | `manual-review` | Cloud Armor rate-limiting rule (attached via `GCPBackendPolicy`), or **Envoy Gateway** `BackendTrafficPolicy` `rateLimit`. |
+| `custom-headers`, `proxy-set-header` | `auto-translatable` | `HTTPRoute` `RequestHeaderModifier` / `ResponseHeaderModifier` (or `GCPBackendPolicy` `customRequestHeaders`). |
+| `proxy-body-size` | `manual-review` | No NGINX-style per-route body cap on GKE L7 LB; enforce in application, Cloud Armor, or **Envoy Gateway**. |
+| `cert-manager.io/cluster-issuer` | `manual-review` | Keep with cert-manager Gateway API integration enabled, or switch to Certificate Manager `CertificateMap`. |
+| `configuration-snippet`, `server-snippet`, `stream-snippet` | `unsupported` | Arbitrary NGINX config has no GKE Gateway API equivalent. **Never silently drop.** Recommend **Envoy Gateway** (native filters or `EnvoyPatchPolicy`), Cloud Service Extensions, or moving logic into the application. |
+| `lua-resty-*`, `auth-snippet`, embedded Lua (`access_by_lua*`, `content_by_lua*`) | `unsupported` | No Lua runtime in GKE Gateway API. **Never silently drop.** Recommend **Envoy Gateway** (`EnvoyExtensionPolicy`, Lua/Wasm, or `ext_proc`) or GKE Service Extensions callouts. |
+| `auth-url`, `auth-signin`, `auth-response-headers` | `unsupported` | Recommend IAP (`GCPBackendPolicy` `spec.default.iap`) for Google/GCIP identity, or **Envoy Gateway** `SecurityPolicy` `extAuth`. |
+
+## 3. GKE `GatewayClass` Selection and Scope Trap
+
+| `GatewayClass` | Scope | Required Matching Resources |
+| --- | --- | --- |
+| `gke-l7-global-external-managed` | Global external | Global static IP, global Cloud Armor policy, global SSL policy, global Certificate Manager `CertificateMap` (or same-namespace TLS `Secret`). |
+| `gke-l7-regional-external-managed` | Regional external | Regional static IP (same region as cluster), regional Cloud Armor policy, regional SSL policy, regional Certificate Manager cert or TLS `Secret`, plus a regional **proxy-only subnet**. |
+| `gke-l7-rilb` | Regional internal | Regional internal static IP, regional SSL/Cloud Armor policy, regional **proxy-only subnet**. Set `allowGlobalAccess: true` in `GCPGatewayPolicy` if cross-region clients connect. |
+| `gke-l7-gxlb` | Global external (legacy) | Prefer `gke-l7-global-external-managed` for new migrations unless constrained by an existing feature. |
+
+**Regional vs global mismatch trap:** Always check `gatewayClassName` against every referenced IP address (`global-static-ip-name` vs `regional-static-ip-name`), Cloud Armor policy, SSL policy, certificate map, and `Ingress` class (`gce` vs `gce-internal`). Flag any cross-scope pairing as a blocker before provisioning, and explain which resource must be aligned (global with global, regional with regional).
+
+## 4. Silent Traps Checklist
+
+- **Missing or cross-namespace TLS `Secret`:** Verify every `certificateRefs` entry exists in the `Gateway` namespace (or add a `ReferenceGrant` in the `Secret` namespace). Never read or emit `Secret.data`. If the `Secret` is absent from the repo or unverified on the cluster, flag it with `# TODO(human):`.
+- **Health-check firewall and `NetworkPolicy` ranges:** GCE/GKE Gateway probes come from `35.191.0.0/16` and `130.211.0.0/22` (plus the proxy-only subnet CIDR for regional/internal Envoy Gateways). Ensure neither VPC firewalls (including shadowed lower-priority rules) nor default-deny `NetworkPolicy` block them.
+- **Cross-namespace `HTTPRoute` backends:** A route in namespace `A` referencing a `Service` in namespace `B` requires `ReferenceGrant` in namespace `B`.
+- **Cross-namespace `HTTPRoute` parent attachment:** If `HTTPRoute` lives in a different namespace than `Gateway`, set `spec.listeners[].allowedRoutes.namespaces.from: Selector` (with `matchLabels`) or `All` on the `Gateway`.
+- **Health-check port mismatch:** Match `HealthCheckPolicy` `port` (or `portName`) to the backing container's declared `containerPort`, and verify `Service` carries `cloud.google.com/neg: '{"ingress": true}'` on VPC-native clusters.
+- **Static IP collision:** Never bind the legacy `Ingress` static IP to the dual-run `Gateway` in phase 1. Reserve a new static IP for `Gateway` and shift DNS.
+- **Backend timeout and CORS:** Ensure `GCPBackendPolicy` `targetRef` points to the `Service` in the same namespace (`group: ""`, `kind: Service`). Note that `GCPBackendPolicy` cannot target a `Service` in another namespace.
+
+## 5. Minimal YAML Skeletons
+
+### Gateway and `GCPGatewayPolicy`
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: app-gateway
+  namespace: default
+  annotations:
+    # TODO(human): create Certificate Manager map via DNS auth before cutover (or use certificateRefs below).
+    networking.gke.io/cert-map: TODO_HUMAN_CERT_MAP
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  addresses:
+    - type: NamedAddress
+      value: TODO_HUMAN_NEW_STATIC_IP # Must match GatewayClass scope (global vs regional).
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https
+      protocol: HTTPS
+      port: 443
+      allowedRoutes:
+        namespaces:
+          from: Same
+      # Use tls.certificateRefs instead of cert-map annotation when terminating with a Kubernetes Secret:
+      # tls:
+      #   mode: Terminate
+      #   certificateRefs:
+      #     - kind: Secret
+      #       name: app-tls
+---
+apiVersion: networking.gke.io/v1
+kind: GCPGatewayPolicy
+metadata:
+  name: app-gateway-policy
+  namespace: default
+spec:
+  default:
+    sslPolicy: TODO_HUMAN_SSL_POLICY
+  targetRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: app-gateway
+```
+
+### `HTTPRoute` (Traffic + HTTP-to-HTTPS Redirect) and `ReferenceGrant`
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: app-route
+  namespace: default
+spec:
+  parentRefs:
+    - name: app-gateway
+      sectionName: https
+  hostnames:
+    - app.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      backendRefs:
+        - name: app-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: app-https-redirect
+  namespace: default
+spec:
+  parentRefs:
+    - name: app-gateway
+      sectionName: http
+  hostnames:
+    - app.example.com
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+---
+# Place in the TARGET namespace (backend-ns) whenever an HTTPRoute in default references a Service in backend-ns.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-default-httproute-to-backend
+  namespace: backend-ns
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: default
+  to:
+    - group: ""
+      kind: Service
+      name: backend-svc
+```
+
+### `GCPBackendPolicy` and `HealthCheckPolicy`
+
+```yaml
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: app-backend-policy
+  namespace: default
+spec:
+  default:
+    timeoutSec: 60
+    securityPolicy: TODO_HUMAN_CLOUD_ARMOR_POLICY
+    connectionDraining:
+      drainingTimeoutSec: 30
+    logging:
+      enabled: true
+      sampleRate: 1000000
+  targetRef:
+    group: ""
+    kind: Service
+    name: app-svc
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: app-health-check
+  namespace: default
+spec:
+  default:
+    checkIntervalSec: 10
+    timeoutSec: 5
+    healthyThreshold: 2
+    unhealthyThreshold: 3
+    logConfig:
+      enabled: true
+    config:
+      type: HTTP
+      httpHealthCheck:
+        portSpecification: USE_FIXED_PORT
+        port: 8080
+        requestPath: /healthz
+  targetRef:
+    group: ""
+    kind: Service
+    name: app-svc
+```
+
+## 6. Staged Cutover, Verification, and Rollback Checklist
+
+1. **Pre-cutover:** Reserve a new static IP (matching `GatewayClass` scope), provision Certificate Manager cert via DNS authorization (or verify TLS `Secret` exists), create matching-scope Cloud Armor and SSL policies, verify proxy-only subnet (if regional/internal), verify firewall and `NetworkPolicy` allow `35.191.0.0/16` and `130.211.0.0/22`, and lower DNS TTL (for example, 60s) at least one prior TTL before cutover.
+2. **Phase 1 merge (dual-run):** Merge the PR adding Gateway API objects while leaving legacy `Ingress`, `BackendConfig`, `FrontendConfig`, and `ManagedCertificate` intact.
+3. **Verify before shifting DNS:**
+   - `kubectl -n <ns> get gateway/<name> -o jsonpath='{.status.addresses[0].value} {.status.conditions}'` (`Programmed=True`, valid IP).
+   - `kubectl -n <ns> get httproute/<name> -o yaml` (`Accepted=True`, `ResolvedRefs=True`).
+   - Check `GCPBackendPolicy`, `GCPGatewayPolicy`, and `HealthCheckPolicy` status (`Attached=True`) and confirm Cloud Load Balancing backend health is green.
+   - Probe directly without changing DNS: `curl -sS -o /dev/null -w '%{http_code}\n' --resolve <host>:443:<gateway-ip> https://<host>/<path>` and verify HTTP port 80 returns `301` to `https://<host>/`.
+4. **Staged DNS cutover:** Shift weighted DNS records in steps (for example, 5% -> 25% -> 50% -> 100%), monitoring 4xx/5xx rate, p95/p99 latency, TLS handshake errors, and backend health at each step.
+5. **Rollback:** Set Gateway DNS weight back to 0% (100% legacy `Ingress` IP). Because legacy `Ingress` and its IP remain untouched, traffic returns once DNS TTL expires without re-provisioning load balancers.
+6. **Phase 2 cleanup (separate PR after soak):** Once traffic sits at 100% on `Gateway` for the agreed soak window, open a separate PR removing the legacy `Ingress`, `BackendConfig`, `FrontendConfig`, `ManagedCertificate`, and unused static IP.
