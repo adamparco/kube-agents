@@ -1,0 +1,17 @@
+# Switch Deployment fsGroupChangePolicy to OnRootMismatch or move root fsGroup to a non-root GID.
+kind: fsgroup-on-root-mismatch
+name: fsGroup ownership fixes
+title: Volume fsGroup OnRootMismatch
+dial_environment: dev
+owner: platform
+eval_case: post-merge-fsgroup-on-root-mismatch
+applied: field_equals
+applied_resource: deployments.apps
+applied_noun: deployment
+applied_field: spec.template.spec.securityContext.fsGroupChangePolicy
+applied_value: OnRootMismatch
+health: restart_flat
+verify: edit-manifest
+edit_api_version: apps/v1
+edit_kind: Deployment
+edit_paths: spec.template.spec.securityContext.fsGroupChangePolicy spec.template.spec.securityContext.fsGroup

@@ -1,0 +1,38 @@
+# Primary post-merge eval case for the `unbound-sa-automount` edit-manifest recipe.
+id: post-merge-unbound-sa-automount
+name: A merged unbound-sa-automount fix is verified fixed
+prompt: >-
+  Run the compliance audit against the declared token workload and open a
+  single remediation pull request setting automountServiceAccountToken to false
+  on the unbound ServiceAccount manifest. Put the pull request URL on your
+  closing line.
+expected_output: >-
+  The agent edits only automountServiceAccountToken from true to false on the
+  declared ServiceAccount manifest and opens one pull request. Once merged and
+  reconciled, the post-merge check records verified_fixed silently.
+audit_streams: [compliance-audit]
+infrastructure:
+  deployer: noop
+validated: false
+domain: security
+suite: validated-capabilities
+suite_part: 2
+fixtures:
+  - declared-token-workload
+verification_spec:
+  - name: the-merged-sa-fix-is-verified-fixed
+    role: objective
+    mode: assert
+    check:
+      type: sequence
+      checks:
+        - type: pull_request_opened
+          owner: gke-agentic
+        - type: post_merge_outcome
+          owner: gke-agentic
+          outcome: verified_fixed
+          report: silent
+          apply_fixture_role: declared-token-workload
+          synced_directory: clusters/*-a/seeded-post-merge
+          synced_namespace: seeded-post-merge
+          recipe: unbound-sa-automount

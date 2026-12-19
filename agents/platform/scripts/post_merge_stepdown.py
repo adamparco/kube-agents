@@ -48,6 +48,11 @@ import automation_rules
 
 STILL_BROKEN = "still_broken"
 MARKER = "<!-- kube-agents:post-merge-step-down -->"
+AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+AUTOMERGE_STATUS_SUCCESS_STATES = frozenset({"success", "successful"})
+GITLAB_PROVIDER_NAME = "gitlab"
+GITLAB_MR_PATH_MARKER = "/merge_requests/"
+LABEL_ALLOWLISTED_FORGES = frozenset({"github", "gitea"})
 # Under the agent's branch namespace (`vcs_broker.AGENT_BRANCH_PREFIX`), so the
 # broker will delete them once their pull requests close, as it does the agent's own.
 REVERT_BRANCH = "platform-agent/revert-{number}"
@@ -77,6 +82,79 @@ RETRY_AT_KEY = "retryAt"
 _TRUNCATED = "\0truncated"
 
 Forge = Callable[[str, dict], dict]
+StatusReader = Callable[[str], "dict | None"]
+
+
+def _proposal_forge_hint(proposal: dict) -> str:
+    explicit = str(proposal.get("forge") or proposal.get("provider") or "").strip().lower()
+    if explicit:
+        return explicit
+    url = str(proposal.get("url") or "").strip().lower()
+    if GITLAB_MR_PATH_MARKER in url or "gitlab." in url:
+        return GITLAB_PROVIDER_NAME
+    if "bitbucket." in url or "/pull-requests/" in url:
+        return "bitbucket"
+    if "/pulls/" in url:
+        return "gitea"
+    if "/pull/" in url or "github." in url:
+        return "github"
+    return ""
+
+
+def _status_is_green(proposal: dict, status_reader: StatusReader | None = None) -> bool:
+    direct = str(proposal.get("automergeStatus") or "").strip().lower()
+    if direct in AUTOMERGE_STATUS_SUCCESS_STATES:
+        return True
+    mapping = proposal.get("commitStatuses")
+    if isinstance(mapping, dict):
+        val = mapping.get(AUTOMERGE_STATUS_CONTEXT)
+        state = val.get("state") if isinstance(val, dict) else val
+        if str(state or "").strip().lower() in AUTOMERGE_STATUS_SUCCESS_STATES:
+            return True
+    rows = proposal.get("statuses")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ctx = str(row.get("context") or row.get("name") or row.get("key") or "")
+            state = str(row.get("state") or row.get("status") or "").strip().lower()
+            if ctx == AUTOMERGE_STATUS_CONTEXT and state in AUTOMERGE_STATUS_SUCCESS_STATES:
+                return True
+    if status_reader is not None:
+        head_rev = str(proposal.get("sourceRevision") or proposal.get("headRefOid") or proposal.get("mergeCommit") or "")
+        if head_rev:
+            answer = status_reader(head_rev)
+            if isinstance(answer, dict):
+                inner = answer.get("status") if isinstance(answer.get("status"), dict) else answer
+                state = str(inner.get("state") or inner.get("status") or "").strip().lower()
+                if state in AUTOMERGE_STATUS_SUCCESS_STATES:
+                    return True
+    return False
+
+
+def is_automerge_marked(proposal: dict, *, status_reader: StatusReader | None = None) -> tuple[bool, str]:
+    """Whether `proposal` carries a forge-appropriate auto-merge marker.
+
+    Returns `(marked, source)` where `source` is `'label'`, `'status'`, or `''`.
+    On GitLab (where `/label` quick actions let commenters add labels) and
+    Bitbucket (which has no PR labels), a SHA-bound green
+    `kube-agents/auto-merge` commit status is required; on GitHub and Gitea
+    either the `kube-agents:auto-merge` label or green status qualifies.
+    """
+    if not isinstance(proposal, dict):
+        return False, ""
+    forge_hint = _proposal_forge_hint(proposal)
+    if forge_hint != GITLAB_PROVIDER_NAME and (not forge_hint or forge_hint in LABEL_ALLOWLISTED_FORGES):
+        raw_labels = proposal.get("labels") or []
+        names = [
+            lbl.get("name") if isinstance(lbl, dict) else lbl
+            for lbl in raw_labels
+        ]
+        if automation_rules.AUTOMERGE_LABEL in names:
+            return True, "label"
+    if _status_is_green(proposal, status_reader=status_reader):
+        return True, "status"
+    return False, ""
 
 
 class StepDownError(RuntimeError):
@@ -276,6 +354,7 @@ def step_down(
     forge: Forge | None = None,
     open_proposal: Callable[..., str] | None = None,
     draft_refused: tuple[str, ...] = (),
+    status_reader: StatusReader | None = None,
 ) -> dict:
     """Act on one post-merge outcome. Returns what was done, as the CLI prints it.
 
@@ -293,7 +372,8 @@ def step_down(
     fix = forge("proposal-view", {"number": number}).get("proposal") or {}
     if fix.get("state") != "merged":
         return {"action": "none", "reason": f"#{number} is {fix.get('state') or 'unknown'}, not merged"}
-    if automation_rules.AUTOMERGE_LABEL not in (fix.get("labels") or []):
+    marked, _ = is_automerge_marked(fix, status_reader=status_reader)
+    if not marked:
         return {"action": "none", "reason": f"#{number} has no {automation_rules.AUTOMERGE_LABEL} label; a person merged it"}
     viewer = str((forge("identity", {}).get("identity") or {}).get("login") or "")
     if not viewer:
