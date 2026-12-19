@@ -656,6 +656,13 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("container", "node-pools", "describe"),
         ("container", "node-pools", "list"),
         ("container", "operations", "list"),
+        # Service-account IAM policy read (for example verifying
+        # roles/iam.workloadIdentityUser bindings for GKE Workload Identity).
+        # Returns bindings only, no keys or tokens; `iam.googleapis.com` stays
+        # in api_policy.REFUSED_HOSTS, and all sibling verbs (`set-iam-policy`,
+        # `add-iam-policy-binding`, `remove-iam-policy-binding`, `keys`,
+        # `sign-blob`, `sign-jwt`, `create`, `delete`) stay refused.
+        ("iam", "service-accounts", "get-iam-policy"),
         ("info",),
         ("logging", "read"),
         ("projects", "describe"),
