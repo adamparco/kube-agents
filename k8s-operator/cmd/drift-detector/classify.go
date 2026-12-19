@@ -592,15 +592,16 @@ func newDriftFilter(classifier *Classifier, next recordHandler, logDropped bool)
 // in, so that the per-tier counts it prints include the record it is counting.
 // Printed first, the line reports handled=10000 beside tiers summing to 9999
 // and cannot be used to check itself.
-func (d *driftFilter) Handle(ctx context.Context, record AuditRecord) {
+func (d *driftFilter) Handle(ctx context.Context, record AuditRecord) error {
 	d.handled++
-	d.tally(ctx, record)
+	err := d.tally(ctx, record)
 	if d.countsLogDue() {
 		// The principal names go out with the counts, not only at shutdown.
 		// They are the half of the report an operator can act on, and a
 		// SIGKILLed pod never reaches the shutdown line.
 		logCountsProgress(d.handled, d.counts, d.unattributed.Sorted())
 	}
+	return err
 }
 
 // countsLogDue reports whether the progress line is owed, on either half of
@@ -628,7 +629,7 @@ func (d *driftFilter) countsLogDue() bool {
 // rather than passing it to a helper that discards it. Over 99% of the stream
 // is dropped, so formatting a reason nobody reads is an allocation per record
 // on the hot path.
-func (d *driftFilter) tally(ctx context.Context, record AuditRecord) {
+func (d *driftFilter) tally(ctx context.Context, record AuditRecord) error {
 	tier := d.classifier.Classify(record.Principal)
 	d.counts.ByTier[tier]++
 
@@ -643,14 +644,14 @@ func (d *driftFilter) tally(ctx context.Context, record AuditRecord) {
 		if d.logDropped {
 			logDroppedRecord(record, tier, fmt.Sprintf("call failed (status %d: %s)", record.StatusCode, record.StatusMessage))
 		}
-		return
+		return nil
 	}
 
 	if tier != TierHuman {
 		if d.logDropped {
 			logDroppedRecord(record, tier, fmt.Sprintf("principal is %s", tier))
 		}
-		return
+		return nil
 	}
 
 	// Non-declarative filters (subresources and coordination objects) run last,
@@ -662,7 +663,7 @@ func (d *driftFilter) tally(ctx context.Context, record AuditRecord) {
 		if d.logDropped {
 			logDroppedRecord(record, tier, fmt.Sprintf("subresource %q changes no declarative state", record.Resource.Subresource))
 		}
-		return
+		return nil
 	}
 
 	if isCoordinationResource(record.Resource) {
@@ -670,11 +671,11 @@ func (d *driftFilter) tally(ctx context.Context, record AuditRecord) {
 		if d.logDropped {
 			logDroppedRecord(record, tier, fmt.Sprintf("resource %q is a coordination object that changes no declarative state", record.Resource.String()))
 		}
-		return
+		return nil
 	}
 
 	d.counts.Actionable++
-	d.next(ctx, record)
+	return d.next(ctx, record)
 }
 
 // Counts reports the tally so far.

@@ -233,8 +233,10 @@ func TestJoinOutcomes(t *testing.T) {
 			}
 
 			var forwarded []DriftEvent
-			j := newJoiner(joinSet(tc.getter), nil, nil, nil, func(_ context.Context, e DriftEvent) {
+			j := newJoiner(joinSet(tc.getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error {
 				forwarded = append(forwarded, e)
+
+				return nil
 			})
 			j.Handle(context.Background(), record)
 
@@ -260,7 +262,7 @@ func TestJoinOutcomes(t *testing.T) {
 func TestJoinForwardsTheLookupError(t *testing.T) {
 	wantErr := errors.New("deployments.apps is forbidden")
 	var got DriftEvent
-	j := newJoiner(joinSet(&stubGetter{err: wantErr}), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(&stubGetter{err: wantErr}), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.Handle(context.Background(), joinRecord())
 
 	if !errors.Is(got.LookupError, wantErr) {
@@ -273,7 +275,7 @@ func TestJoinPassesTheAuditResourceStraightThrough(t *testing.T) {
 	// so that no RESTMapper is needed here. If that ever changes, this is the
 	// test that says what depended on it.
 	stub := &stubGetter{obj: &unstructured.Unstructured{}}
-	j := newJoiner(joinSet(stub), nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(stub), nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 	record := joinRecord()
 	j.Handle(context.Background(), record)
 
@@ -286,7 +288,7 @@ func TestJoinPassesTheAuditResourceStraightThrough(t *testing.T) {
 }
 
 func TestJoinCountsEveryOutcome(t *testing.T) {
-	j := newJoiner(joinSet(&stubGetter{err: notFound()}), nil, knownScope(), nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(&stubGetter{err: notFound()}), nil, knownScope(), nil, func(context.Context, DriftEvent) error { return nil })
 
 	j.Handle(context.Background(), joinRecord()) // gone
 
@@ -339,8 +341,10 @@ func knownScope() stubScope {
 // the flag changes is downstream.
 func TestJoinMarksAnUnreachableRecordOutOfScopeWhenNoProfileNamesItsCluster(t *testing.T) {
 	var got []DriftEvent
-	j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, knownScope(), nil, func(_ context.Context, e DriftEvent) {
+	j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, knownScope(), nil, func(_ context.Context, e DriftEvent) error {
 		got = append(got, e)
+
+		return nil
 	})
 
 	elsewhere := joinRecord()
@@ -374,8 +378,10 @@ func TestJoinMarksAnUnreachableRecordOutOfScopeWhenNoProfileNamesItsCluster(t *t
 func TestJoinDoesNotMarkARedeliveredRecordAlreadyInjected(t *testing.T) {
 	var got []DriftEvent
 	sent := map[string]bool{"redelivered-1": true}
-	j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, knownScope(), func(id string) bool { return sent[id] }, func(_ context.Context, e DriftEvent) {
+	j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, knownScope(), func(id string) bool { return sent[id] }, func(_ context.Context, e DriftEvent) error {
 		got = append(got, e)
+
+		return nil
 	})
 
 	elsewhere := joinRecord()
@@ -456,8 +462,10 @@ func TestJoinDoesNotMarkOutOfScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []DriftEvent
-			j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, tc.scope, nil, func(_ context.Context, e DriftEvent) {
+			j := newJoiner(joinSet(&stubGetter{obj: &unstructured.Unstructured{}}), nil, tc.scope, nil, func(_ context.Context, e DriftEvent) error {
 				got = append(got, e)
+
+				return nil
 			})
 
 			j.Handle(context.Background(), tc.record())
@@ -518,7 +526,7 @@ func TestJoinBoundsTheLookup(t *testing.T) {
 	defer close(blocked)
 
 	var got DriftEvent
-	j := newJoiner(joinSet(&stubGetter{block: blocked}), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(&stubGetter{block: blocked}), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.timeout = time.Millisecond
 
 	done := make(chan struct{})
@@ -632,7 +640,7 @@ func TestReconciledBy(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			j := newJoiner(joinSet(nil), tc.managers, nil, nil, func(context.Context, DriftEvent) {})
+			j := newJoiner(joinSet(nil), tc.managers, nil, nil, func(context.Context, DriftEvent) error { return nil })
 			claim, manager := j.reconciledBy(tc.owners, changedAt)
 
 			if claim != tc.wantClaim {
@@ -665,7 +673,7 @@ func TestReconciledByIgnoresAStatusWriteAnsweringASpecChange(t *testing.T) {
 	suspendedAt := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
 	statusWrittenAt := suspendedAt.Add(4 * time.Second)
 
-	j := newJoiner(joinSet(nil), map[string]bool{manager: true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{manager: true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	claim, claimed := j.reconciledBy([]fieldOwner{
 		{Manager: "flux-cli", UpdatedAt: suspendedAt, Paths: []string{"spec.suspend"}},
@@ -689,7 +697,7 @@ func TestReconciledByDoesNotInventAClaimFromTwoMissingTimes(t *testing.T) {
 	// field is a plain time.Time, so an absent or null `timestamp` decodes to
 	// the zero value without error. A genuinely malformed one fails
 	// json.Unmarshal and is nacked before it reaches here.
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	claim, manager := j.reconciledBy([]fieldOwner{{Manager: "argocd-controller"}}, time.Time{})
 	if claim {
@@ -711,7 +719,7 @@ func TestReconciledByDoesNotClaimAgainstAChangeWithNoTimestamp(t *testing.T) {
 	// covered both.
 	wroteLongBefore := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	claim, manager := j.reconciledBy(
 		[]fieldOwner{{Manager: "argocd-controller", UpdatedAt: wroteLongBefore}},
@@ -734,7 +742,7 @@ func TestReconciledByDeclinesAWriteInTheChangesOwnSecond(t *testing.T) {
 	changedAt := time.Date(2026, 9, 16, 12, 0, 0, 600_000_000, time.UTC)
 	sameSecond := changedAt.Truncate(time.Second) // what the API server returns
 
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	if claim, manager := j.reconciledBy([]fieldOwner{{Manager: "argocd-controller", UpdatedAt: sameSecond}}, changedAt); claim {
 		t.Errorf("Reconciled = true by %q, want no claim: the write in the change's own second may be the change", manager)
@@ -751,7 +759,7 @@ func TestReconciledByClaimsAWriteFromTheNextSecond(t *testing.T) {
 	changedAt := time.Date(2026, 9, 16, 12, 0, 0, 600_000_000, time.UTC)
 	reconciledAt := changedAt.Truncate(time.Second).Add(time.Second)
 
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	claim, manager := j.reconciledBy([]fieldOwner{{Manager: "argocd-controller", UpdatedAt: reconciledAt}}, changedAt)
 	if !claim {
@@ -773,7 +781,7 @@ func TestReconciledByFloorsTheManagerSideToo(t *testing.T) {
 	changedAt := time.Date(2026, 9, 16, 12, 0, 0, 200_000_000, time.UTC)
 	sameSecond := changedAt.Add(700 * time.Millisecond)
 
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	if claim, manager := j.reconciledBy([]fieldOwner{{Manager: "argocd-controller", UpdatedAt: sameSecond}}, changedAt); claim {
 		t.Errorf("Reconciled = true by %q, want no claim: %v and %v are the same second", manager, sameSecond, changedAt)
@@ -789,7 +797,7 @@ func TestReconciledByDoesNotLetAnApplyReconcileItself(t *testing.T) {
 	const manager = "kustomize-controller"
 	changedAt := time.Date(2026, 9, 17, 9, 30, 12, 250_000_000, time.UTC)
 
-	j := newJoiner(joinSet(nil), map[string]bool{manager: true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{manager: true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	claim, claimed := j.reconciledBy([]fieldOwner{
 		{Manager: manager, Operation: "Apply", UpdatedAt: changedAt.Truncate(time.Second), Paths: []string{"spec.replicas"}},
@@ -806,7 +814,7 @@ func TestReconciledByStillDeclinesAWriteFromAnEarlierSecond(t *testing.T) {
 	changedAt := time.Date(2026, 9, 16, 12, 0, 1, 600_000_000, time.UTC)
 	earlier := time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC)
 
-	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(nil), map[string]bool{"argocd-controller": true}, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	if claim, manager := j.reconciledBy([]fieldOwner{{Manager: "argocd-controller", UpdatedAt: earlier}}, changedAt); claim {
 		t.Errorf("Reconciled = true by %q, want no claim for a write from the previous second", manager)
@@ -823,7 +831,7 @@ func TestJoinSetsReconciledFromTheLiveObject(t *testing.T) {
 
 	var got DriftEvent
 	j := newJoiner(joinSet(&stubGetter{obj: obj}), parseGitopsManagers("argocd-controller"), nil, nil,
-		func(_ context.Context, e DriftEvent) { got = e })
+		func(_ context.Context, e DriftEvent) error { got = e; return nil })
 
 	record := joinRecord()
 	record.Timestamp = changedAt
@@ -1125,7 +1133,7 @@ func TestJoinSkipsTheLookupForABacklogRecordOnlyWhenTold(t *testing.T) {
 
 	getter := &stubGetter{obj: &unstructured.Unstructured{Object: map[string]any{}}}
 	var got DriftEvent
-	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.skipBacklog = true
 	j.Handle(context.Background(), record)
 	if got.Outcome != joinSkippedBacklog || len(getter.refs) != 0 {
@@ -1139,7 +1147,7 @@ func TestJoinSkipsTheLookupForABacklogRecordOnlyWhenTold(t *testing.T) {
 	}
 
 	getter = &stubGetter{obj: &unstructured.Unstructured{Object: map[string]any{}}}
-	j = newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j = newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.Handle(context.Background(), record)
 	if got.Outcome != joinEnriched || len(getter.refs) != 1 {
 		t.Errorf("without skipBacklog: outcome=%s lookups=%d, want %s and one", got.Outcome, len(getter.refs), joinEnriched)
@@ -1157,7 +1165,7 @@ func TestJoinStillHoldsAnOutOfScopeBacklogRecord(t *testing.T) {
 	record.Cluster = "prod-b"
 
 	var got DriftEvent
-	j := newJoiner(joinSet(&stubGetter{}), nil, knownScope(), nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(&stubGetter{}), nil, knownScope(), nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.skipBacklog = true
 	j.Handle(context.Background(), record)
 	if got.Outcome != joinUnreachable || !got.OutOfScope || got.Digest {
@@ -1170,7 +1178,7 @@ func TestJoinStillHoldsAnOutOfScopeBacklogRecord(t *testing.T) {
 func TestJoinStillLooksUpALiveRecordWithTheDigestRouteOn(t *testing.T) {
 	getter := &stubGetter{obj: &unstructured.Unstructured{Object: map[string]any{}}}
 	var got DriftEvent
-	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.skipBacklog = true
 	j.Handle(context.Background(), joinRecord())
 	if got.Outcome != joinEnriched || len(getter.refs) != 1 || got.Digest {
@@ -1188,7 +1196,7 @@ func TestJoinCardsALateKubectlRecord(t *testing.T) {
 
 	getter := &stubGetter{obj: &unstructured.Unstructured{Object: map[string]any{}}}
 	var got DriftEvent
-	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.skipBacklog = true
 	j.Handle(context.Background(), record)
 	if got.Outcome != joinEnriched || len(getter.refs) != 1 || got.Digest {
@@ -1219,7 +1227,7 @@ func slowFleet(t *testing.T) (j *joiner, slow, fast *stubGetter, events *[]Drift
 	fast = &stubGetter{obj: &unstructured.Unstructured{}}
 	events = &[]DriftEvent{}
 	j = newJoiner(map[clusterIdentity]objectGetter{joinCluster(): slow, fastCluster(): fast}, nil, nil, nil,
-		func(_ context.Context, e DriftEvent) { *events = append(*events, e) })
+		func(_ context.Context, e DriftEvent) error { *events = append(*events, e); return nil })
 	j.timeout = 50 * time.Millisecond
 	j.slowLookup = 20 * time.Millisecond
 	j.cooldown = time.Hour
@@ -1373,7 +1381,7 @@ func TestJoinNeverBenchesTheOnlyCluster(t *testing.T) {
 	blocked := make(chan struct{})
 	defer close(blocked)
 	slow := &stubGetter{block: blocked}
-	j := newJoiner(joinSet(slow), nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(slow), nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 	j.timeout = 50 * time.Millisecond
 	j.slowLookup = 20 * time.Millisecond
 	j.cooldown = time.Hour
@@ -1500,7 +1508,7 @@ func TestLogDriftEventLookupDuration(t *testing.T) {
 
 func TestJoinRecordsTheLookupDuration(t *testing.T) {
 	var got DriftEvent
-	j := newJoiner(joinSet(&slowAnswerGetter{delay: 20 * time.Millisecond}), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(&slowAnswerGetter{delay: 20 * time.Millisecond}), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.Handle(context.Background(), joinRecord())
 	if got.LookupDuration < 20*time.Millisecond {
 		t.Errorf("LookupDuration = %s, want at least the getter's 20ms", got.LookupDuration)

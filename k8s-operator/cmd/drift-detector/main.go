@@ -78,6 +78,12 @@ const (
 	// platformagent_manifests.go). An explicit GOMEMLIMIT takes precedence
 	// (internal/memlimit).
 	memoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
+
+	// Environment variable defaults for --automation-principals, --human-domains,
+	// and --burst-window. An explicit CLI flag overrides the environment value.
+	automationPrincipalsEnv = "DRIFT_DETECTOR_AUTOMATION_PRINCIPALS"
+	humanDomainsEnv         = "DRIFT_DETECTOR_HUMAN_DOMAINS"
+	burstWindowEnv          = "DRIFT_DETECTOR_BURST_WINDOW"
 	// memoryLimitFraction is the detector's share of that limit as its Go
 	// soft limit. The container also runs the event watcher, which takes 0.5
 	// (cmd/k8s-event-watcher/main.go), and the Python API authenticator and,
@@ -155,11 +161,9 @@ type flags struct {
 	maxMessages  int64
 
 	// automationPrincipals and humanDomains configure the tier classifier.
-	// They are flags so the allowlist changes without a rebuild (CUJ 3 T2).
-	// No deployment sets them yet: deploy/shared/start-services.sh passes
-	// neither and no CR field or environment variable reaches them, so a
-	// deployed detector runs with both empty and only a hand run sets them
-	// (NewClassifier; the README's flag table).
+	// Both default from DRIFT_DETECTOR_AUTOMATION_PRINCIPALS and
+	// DRIFT_DETECTOR_HUMAN_DOMAINS and can be overridden on the command line
+	// (and are forwarded by deploy/shared/start-services.sh when set).
 	automationPrincipals string
 	humanDomains         string
 
@@ -235,6 +239,10 @@ type flags struct {
 	// firstPullDeadline bounds how long the detector runs without one pull
 	// succeeding (#1936). Zero turns the bound off.
 	firstPullDeadline time.Duration
+
+	// burstWindow coalesces rapid drift events sharing a burst key inside one
+	// pull batch. Zero disables coalescing.
+	burstWindow time.Duration
 }
 
 // parseFlags reads argv, leaving validation to realMain so that a usage error
@@ -247,10 +255,21 @@ func parseFlags(args []string) (*flags, error) {
 		"GCP project holding the drift audit subscription. Required. With --in-cluster or --kubeconfig this must be the project ID and not the project number: a Pub/Sub path accepts either, but the join matches this against each record's project_id for the directly reached cluster, so a number would match nothing. On --profiles-dir alone it names only the subscription, and either form works.")
 	fs.StringVar(&f.subscription, "subscription", defaultSubscriptionName, "Pub/Sub subscription to pull audit records from.")
 	fs.Int64Var(&f.maxMessages, "max-messages", defaultMaxMessages, "Most messages requested per pull; the window halves after the broker refuses an answer as oversize and returns here once the backlog drains.")
-	fs.StringVar(&f.automationPrincipals, "automation-principals", "",
-		"Comma-separated principals to classify as automation rather than human, in addition to every *"+gcpServiceAccountSuffix+" service account. Applies to every cluster the subscription carries; changes without a rebuild.")
-	fs.StringVar(&f.humanDomains, "human-domains", "",
-		"Comma-separated domains whose accounts count as human. Empty means any principal carrying a domain.")
+	defaultBurst := defaultBurstWindow
+	if rawBurst := strings.TrimSpace(os.Getenv(burstWindowEnv)); rawBurst != "" {
+		parsedBurst, err := time.ParseDuration(rawBurst)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s=%q: %w", burstWindowEnv, rawBurst, err)
+		}
+		defaultBurst = parsedBurst
+	}
+
+	fs.StringVar(&f.automationPrincipals, "automation-principals", os.Getenv(automationPrincipalsEnv),
+		"Comma-separated principals to classify as automation rather than human, in addition to every *"+gcpServiceAccountSuffix+" service account. Defaults to $"+automationPrincipalsEnv+". Applies to every cluster the subscription carries; changes without a rebuild.")
+	fs.StringVar(&f.humanDomains, "human-domains", os.Getenv(humanDomainsEnv),
+		"Comma-separated domains whose accounts count as human. Defaults to $"+humanDomainsEnv+". Empty means any principal carrying a domain.")
+	fs.DurationVar(&f.burstWindow, "burst-window", defaultBurst,
+		"Window within which rapid drift events from the same actor and target scope (or drain/batch-apply bursts) coalesce into one event per pull batch. Defaults to $"+burstWindowEnv+" or "+defaultBurstWindow.String()+". 0 turns coalescing off.")
 	fs.BoolVar(&f.logDropped, "log-dropped", false,
 		"Log every filtered record. Verbose: the drop rate exceeds 99% on a live cluster.")
 	fs.StringVar(&f.daemonURL, "daemon-url", "",
@@ -480,6 +499,9 @@ func realMain(argv []string) error {
 	if f.firstPullDeadline < 0 {
 		return fmt.Errorf("--first-pull-deadline must not be negative, got %s (0 turns it off)", f.firstPullDeadline)
 	}
+	if f.burstWindow < 0 || f.burstWindow > burstWindowCeiling {
+		return fmt.Errorf("--burst-window must be between 0 and %s, got %s", burstWindowCeiling, f.burstWindow)
+	}
 	if f.inCluster && f.kubeconfig != "" {
 		return errors.New("--in-cluster and --kubeconfig are mutually exclusive: both name the one cluster the join reads")
 	}
@@ -629,7 +651,8 @@ func realMain(argv []string) error {
 	}
 
 	injectHandler := newDriftInjectHandler(inject)
-	filter, join := newFilterFromFlags(f, clusters, injectHandler.Handle, injectHandler.AlreadyInjected, injectHandler.routes())
+	coalescer := newBurstCoalescer(f.burstWindow, defaultBurstMaxSize, injectHandler.Handle, injectHandler.AlreadyInjected)
+	filter, join := newFilterFromFlags(f, clusters, coalescer.Handle, injectHandler.AlreadyInjected, injectHandler.routes())
 
 	// Said at startup, because the difference between the two modes is nearly
 	// invisible in every later line: a run with the inject off emits the DRIFT
@@ -709,6 +732,7 @@ func realMain(argv []string) error {
 	// which of the two this run resolved to.
 	sub := newSubscriber(source, filter.Handle, f.maxMessages, f.batchJoinBudget)
 	sub.firstPullDeadline = f.firstPullDeadline
+	sub.flushBatch = coalescer.Flush
 	log.Printf("%s: pulling %s (max-messages=%d batch-join-budget=%s first-pull-deadline=%s)", commandName, source.subscription, f.maxMessages, f.batchJoinBudget, f.firstPullDeadline)
 
 	// --batch-join-budget is validated against Pub/Sub's own maximum deadline,

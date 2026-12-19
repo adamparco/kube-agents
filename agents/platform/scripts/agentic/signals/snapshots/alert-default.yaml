@@ -1,0 +1,49 @@
+schema: kube-agents.snapshot-spec/v1
+name: alert-default
+description: Bounded read-only snapshot of namespace pods, paginated events, or node status.
+timeout_seconds: 20
+max_output_bytes: 65536
+
+commands:
+  - name: namespace-pods
+    require:
+      - namespace
+    argv:
+      - kubectl
+      - get
+      - pods
+      - -n
+      - "{{namespace}}"
+      - -o
+      - wide
+
+  - name: namespace-events
+    require:
+      - namespace
+    parse_json: true
+    argv:
+      - kubectl
+      - get
+      - --raw
+      - "/api/v1/namespaces/{{namespace}}/events?limit=25"
+
+  - name: node-object
+    require:
+      - node
+    parse_json: true
+    argv:
+      - kubectl
+      - get
+      - "node/{{node}}"
+      - -o
+      - json
+
+  - name: cluster-nodes
+    require_absent:
+      - namespace
+      - node
+    argv:
+      - kubectl
+      - get
+      - --raw
+      - "/api/v1/nodes?limit=20"

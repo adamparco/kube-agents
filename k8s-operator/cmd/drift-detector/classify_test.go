@@ -190,7 +190,7 @@ func TestClassifyCapturedFixtures(t *testing.T) {
 			}
 
 			var forwarded []AuditRecord
-			filter := newDriftFilter(classifier, func(_ context.Context, r AuditRecord) { forwarded = append(forwarded, r) }, false)
+			filter := newDriftFilter(classifier, func(_ context.Context, r AuditRecord) error { forwarded = append(forwarded, r); return nil }, false)
 			filter.Handle(context.Background(), record)
 			if gotActioned := len(forwarded) == 1; gotActioned != tc.wantActioned {
 				t.Errorf("forwarded = %v, want %v -- %s", gotActioned, tc.wantActioned, tc.why)
@@ -334,7 +334,7 @@ func TestDriftFilterCounts(t *testing.T) {
 	}
 
 	var forwarded []AuditRecord
-	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) { forwarded = append(forwarded, r) }, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) error { forwarded = append(forwarded, r); return nil }, false)
 	for _, r := range records {
 		filter.Handle(context.Background(), r)
 	}
@@ -362,8 +362,10 @@ func TestDriftFilterCounts(t *testing.T) {
 // counted as human traffic and not forwarded. A cluster where every human
 // change is being denied must not look like a cluster with no human changes.
 func TestDriftFilterCountsFailedHumanInItsTier(t *testing.T) {
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error {
 		t.Error("a failed call must not be forwarded")
+
+		return nil
 	}, false)
 	filter.Handle(context.Background(), AuditRecord{Principal: "ada@example.com", StatusCode: 7, StatusMessage: "PERMISSION_DENIED"})
 
@@ -382,7 +384,7 @@ func TestDriftFilterCountsFailedHumanInItsTier(t *testing.T) {
 // TestUnattributedPrincipalsSorted checks the operator-facing half: the names
 // come back most-frequent-first, because that is the order you write rules in.
 func TestUnattributedPrincipalsSorted(t *testing.T) {
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, false)
 	for i := 0; i < 3; i++ {
 		filter.Handle(context.Background(), AuditRecord{Principal: "kubelet-nodepool-bootstrap"})
 	}
@@ -406,7 +408,7 @@ func TestUnattributedPrincipalsSorted(t *testing.T) {
 // common entry in this list on a live cluster. Without the substitution the
 // shutdown line reads "=120", which names nothing an operator can act on.
 func TestUnattributedPrincipalsLabelsTheEmptyPrincipal(t *testing.T) {
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, false)
 	for i := 0; i < 2; i++ {
 		filter.Handle(context.Background(), AuditRecord{Principal: ""})
 	}
@@ -426,7 +428,7 @@ func TestUnattributedPrincipalsLabelsTheEmptyPrincipal(t *testing.T) {
 // principal already named keeps its own tally, and only new names collapse
 // into the overflow bucket.
 func TestUnattributedPrincipalsCapsTheNameSet(t *testing.T) {
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, false)
 
 	// Fill the set, then re-sight the first principal so it outranks the rest.
 	for i := 0; i < maxUnattributedPrincipals; i++ {
@@ -496,7 +498,7 @@ func TestDriftFilterDropsNonDeclarativeSubresources(t *testing.T) {
 	}
 
 	var forwarded []AuditRecord
-	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) { forwarded = append(forwarded, r) }, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) error { forwarded = append(forwarded, r); return nil }, false)
 	for _, sub := range []string{"exec", "attach", "portforward", "proxy", "ephemeralcontainers"} {
 		filter.Handle(context.Background(), pod(sub))
 	}
@@ -604,7 +606,7 @@ func TestDriftFilterDropsCoordinationResources(t *testing.T) {
 	}
 
 	var forwarded []AuditRecord
-	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) { forwarded = append(forwarded, r) }, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(_ context.Context, r AuditRecord) error { forwarded = append(forwarded, r); return nil }, false)
 
 	for _, r := range dropped {
 		filter.Handle(context.Background(), r)
@@ -653,7 +655,7 @@ func TestDriftFilterDropsGoogleManagedServiceAccountLeaseWrites(t *testing.T) {
 	}
 
 	forwarded := 0
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) { forwarded++ }, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { forwarded++; return nil }, false)
 	for _, r := range records {
 		filter.Handle(context.Background(), r)
 	}
@@ -729,7 +731,7 @@ func TestDriftFilterLogDroppedDoesNotPanic(t *testing.T) {
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(prev) })
 
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, true)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, true)
 	records := []AuditRecord{
 		{Principal: "system:kube-scheduler"},
 		{Principal: "bob@example.com", StatusCode: 7, StatusMessage: "PERMISSION_DENIED"},
@@ -761,7 +763,7 @@ func TestDriftFilterProgressLineIsTimeBounded(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(prev) })
 
 	now := time.Now()
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, false)
 	filter.now = func() time.Time { return now }
 	filter.lastCountsLog = now
 
@@ -801,7 +803,7 @@ func TestDriftFilterProgressLineStillFiresOnRecordCount(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(prev) })
 
 	now := time.Now()
-	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) {}, false)
+	filter := newDriftFilter(NewClassifier("", ""), func(context.Context, AuditRecord) error { return nil }, false)
 	filter.now = func() time.Time { return now }
 	filter.lastCountsLog = now
 

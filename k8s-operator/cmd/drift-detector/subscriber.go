@@ -436,7 +436,17 @@ func (p *pubsubSource) Nack(ctx context.Context, ackIDs []string) error {
 // whole batch, so the last record of a slow batch can be handed a context that
 // is already close to expiry. A handler that treats a deadline as a bug rather
 // than as the ordinary end of its turn will be wrong most of the time it fires.
-type recordHandler func(context.Context, AuditRecord)
+// errDeferred tells processBatch that a handler buffered the record for burst
+// coalescing and will settle its AckID through subscriber.flushBatch rather
+// than immediately on return.
+var errDeferred = errors.New("record buffered for burst coalescing")
+
+// batchFlusher drains any records buffered during a batch and returns the
+// AckIDs that were delivered (acked) and those that failed or were aborted
+// (nacked).
+type batchFlusher func(ctx context.Context, aborted bool) (acked []string, nacked []string)
+
+type recordHandler func(context.Context, AuditRecord) error
 
 // subscriberCounts is what the loop has done since it started. Exported
 // through the log on shutdown, and the shape a metrics exporter will read.
@@ -514,6 +524,10 @@ type subscriber struct {
 	// firstPullDeadline is how long Run keeps retrying before its first
 	// successful pull; past it, Run returns a *noPullError. Zero turns it off.
 	firstPullDeadline time.Duration
+
+	// flushBatch, when set, settles messages for which handle returned
+	// errDeferred after the batch loop exits.
+	flushBatch batchFlusher
 }
 
 // noPullError is Run's answer when no pull succeeded within the first-pull
@@ -731,8 +745,16 @@ func (s *subscriber) processBatch(ctx context.Context, messages []receivedMessag
 			s.counts.Parsed++
 			record.PublishTime = msg.PublishTime
 			record.Backlog = s.backlog(msg.PublishTime)
-			s.handle(handleCtx, record)
-			ackIDs = append(ackIDs, msg.AckID)
+			record.AckID = msg.AckID
+			handleErr := s.handle(handleCtx, record)
+			switch {
+			case handleErr == nil:
+				ackIDs = append(ackIDs, msg.AckID)
+			case errors.Is(handleErr, errDeferred):
+				// Settled by s.flushBatch once the burst flushes.
+			default:
+				nackIDs = append(nackIDs, msg.AckID)
+			}
 
 		case errors.Is(err, errNotKubernetesAudit), errors.Is(err, errNoResourceName):
 			// Understood and not actionable. Acking is the point: leaving these
@@ -751,6 +773,12 @@ func (s *subscriber) processBatch(ctx context.Context, messages []receivedMessag
 			log.Printf("drift-detector: parse failed, message returned to the subscription: %v", err)
 			nackIDs = append(nackIDs, msg.AckID)
 		}
+	}
+
+	if s.flushBatch != nil {
+		flushedAck, flushedNack := s.flushBatch(handleCtx, ctx.Err() != nil)
+		ackIDs = append(ackIDs, flushedAck...)
+		nackIDs = append(nackIDs, flushedNack...)
 	}
 
 	// One line per batch rather than one per message: a misconfigured sink can

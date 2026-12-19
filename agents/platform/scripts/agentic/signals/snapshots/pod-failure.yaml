@@ -1,0 +1,90 @@
+schema: kube-agents.snapshot-spec/v1
+name: pod-failure
+description: Bounded read-only snapshot of a failing pod, its events, and recent log tails.
+timeout_seconds: 20
+max_output_bytes: 65536
+
+commands:
+  - name: pod-object
+    require:
+      - namespace
+      - name
+    parse_json: true
+    argv:
+      - kubectl
+      - get
+      - -n
+      - "{{namespace}}"
+      - "pod/{{name}}"
+      - -o
+      - json
+
+  - name: pod-describe
+    require:
+      - namespace
+      - name
+    argv:
+      - kubectl
+      - describe
+      - -n
+      - "{{namespace}}"
+      - "pod/{{name}}"
+
+  - name: pod-events
+    require:
+      - namespace
+      - name
+    argv:
+      - kubectl
+      - get
+      - events
+      - -n
+      - "{{namespace}}"
+      - "--field-selector=involvedObject.name={{name}}"
+      - --sort-by=.lastTimestamp
+      - -o
+      - custom-columns=LAST:.lastTimestamp,TYPE:.type,REASON:.reason,COUNT:.count,MESSAGE:.message
+
+  - name: pod-logs-tail
+    require:
+      - namespace
+      - name
+    argv:
+      - kubectl
+      - logs
+      - -n
+      - "{{namespace}}"
+      - "{{name}}"
+      - --all-containers=true
+      - --tail=50
+      - --ignore-errors=true
+
+  - name: pod-logs-previous
+    require:
+      - namespace
+      - name
+    argv:
+      - kubectl
+      - logs
+      - -n
+      - "{{namespace}}"
+      - "{{name}}"
+      - --all-containers=true
+      - --previous=true
+      - --tail=50
+      - --ignore-errors=true
+
+  - name: namespace-events
+    require:
+      - namespace
+    require_absent:
+      - name
+    argv:
+      - kubectl
+      - get
+      - events
+      - -n
+      - "{{namespace}}"
+      - --sort-by=.lastTimestamp
+      - -o
+      - custom-columns=LAST:.lastTimestamp,TYPE:.type,KIND:.involvedObject.kind,NAME:.involvedObject.name,REASON:.reason,COUNT:.count,MESSAGE:.message
