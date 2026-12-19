@@ -1,0 +1,67 @@
+schema: kube-agents.capability/v1
+name: standard-to-autopilot-migration
+version: 1
+kind: transformer
+title: GKE Standard to Autopilot Migration
+description: >-
+  Evaluate GKE Standard workloads for Autopilot compatibility using the
+  read-only migration scanner, adjust resource ratios and safe fields into
+  staged manifests, flag hard blockers, and output a dual-pool or dual-cluster
+  migration and rollback plan.
+skill: declarative-transformer
+references:
+  - references/standard-to-autopilot.md
+triggers:
+  chat: true
+  events: []
+  pr: false
+scope:
+  default: cluster
+  allow_override: true
+criteria:
+  min_memory_per_cpu_gib: 1.0
+  max_memory_per_cpu_gib: 6.5
+  target_bursting: true
+  cpu_min_millicores_bursting: 50
+  cpu_rounding_step_millicores_bursting: 50
+  cpu_min_millicores_non_bursting: 250
+  cpu_rounding_step_millicores_non_bursting: 250
+  preserve_legacy_workloads: true
+  include_rollback_plan: true
+criteria_bounds:
+  min_memory_per_cpu_gib:
+    type: number
+    min: 0.5
+    max: 6.5
+  max_memory_per_cpu_gib:
+    type: number
+    min: 1.0
+    max: 16.0
+  preserve_legacy_workloads:
+    type: bool
+    locked: true
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live cluster resources; propose changes only as Git PRs.
+  - id: no-silent-blocker-rewrite
+    description: Never strip privileged, hostNetwork, hostPID, hostIPC, unsafe sysctls, or required hostPath mounts from a workload that depends on them; flag it as a hard blocker honestly.
+  - id: preserve-legacy-phase-1
+    description: Never delete or drain legacy Standard node pools or clusters in a phase 1 migration PR.
+  - id: no-secret-exfiltration
+    description: Never emit raw Secret data values or plaintext credentials.
+  - id: cite-command-receipts
+    description: Cite exact scanner output, workspace paths, and verification verdicts for every readiness claim.
+verification:
+  mode: pre-pr
+  require_receipts: true
+  invariants:
+    - no_secret_values
+    - no_privileged
+    - pdb_allows_disruption
+    - type: autopilot_ratio
+      min_ratio: 1.0
+      max_ratio: 6.5
+risk_tier: medium
+tools_required:
+  - fleet_query
+  - verify

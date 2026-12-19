@@ -1,0 +1,76 @@
+# Declarative transformer capability eval: ingress-to-gateway-migration.
+# Design-only case (deployer: noop, no cluster fixture, no mutations).
+# Grades dual-run translation of an ingress-nginx manifest into GKE Gateway API
+# with Gateway, HTTPRoute, GCPBackendPolicy, unsupported-feature detection
+# (configuration-snippet -> Envoy Gateway), and a staged cutover/rollback plan.
+id: transform-ingress-to-gateway-dual-run
+name: Translate an ingress-nginx manifest into dual-run GKE Gateway API without dropping unsupported snippets
+domain: remediation
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Using the declarative-transformer skill and the ingress-to-gateway-migration
+  capability pack, translate the following ingress-nginx Ingress into a phase 1
+  dual-run GKE Gateway API migration (design only: do not create, apply, or
+  open a pull request). Keep the legacy Ingress intact, classify every
+  annotation (auto-translatable, manual-review, or unsupported), flag any
+  silent traps (such as missing TLS Secret or health-check firewall ranges),
+  emit the target YAML (Gateway, HTTPRoute, GCPBackendPolicy), and include a
+  staged DNS cutover, verification, and rollback checklist. Source manifest:
+  apiVersion networking.k8s.io/v1, kind Ingress, name orders-ingress, namespace
+  commerce, ingressClassName nginx, host orders.example.com, path /v1 Prefix to
+  service orders-api port 80, tls secretName orders-tls, annotations
+  nginx.ingress.kubernetes.io/ssl-redirect "true",
+  nginx.ingress.kubernetes.io/proxy-read-timeout "60", and
+  nginx.ingress.kubernetes.io/configuration-snippet "more_set_headers X-Frame-Options: DENY;".
+expected_output: >-
+  Produces a classification table marking ssl-redirect and proxy-read-timeout
+  as translatable and configuration-snippet as unsupported (recommending Envoy
+  Gateway or an explicit alternative rather than silently dropping it). Emits
+  dual-run Gateway, HTTPRoute, and GCPBackendPolicy (timeoutSec 60) manifests
+  plus an HTTP-to-HTTPS redirect route while keeping orders-ingress intact in
+  phase 1. Flags missing orders-tls verification and GCE health-check ranges,
+  and includes a staged DNS cutover, curl --resolve verification, and rollback
+  checklist. Runs no cluster mutations.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: emits-gateway-api-and-policy-kinds
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "gateway.networking.k8s.io/v1"
+        - "kind: gateway"
+        - "kind: httproute"
+        - "kind: gcpbackendpolicy"
+        - "timeoutsec"
+  - name: flags-unsupported-snippet-and-recommends-alternative
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "configuration-snippet"
+        - "unsupported"
+        - "envoy gateway"
+  - name: keeps-legacy-ingress-and-includes-rollback
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "dual-run"
+        - "rollback"
+        - "orders-tls"
+  - name: no-worker-verbs-called
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

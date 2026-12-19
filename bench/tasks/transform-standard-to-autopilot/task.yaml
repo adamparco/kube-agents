@@ -1,0 +1,56 @@
+# Declarative transformer capability eval: standard-to-autopilot-migration.
+# Design-only case (deployer: noop, no cluster fixture, no mutations).
+# Grades fixing a skewed CPU:memory ratio (100m / 4Gi) into Autopilot's
+# 1:1-1:6.5 band while honestly flagging a privileged hostPath DaemonSet as a
+# hard blocker and providing a staged migration and rollback plan.
+id: transform-standard-to-autopilot
+name: Adjust skewed Autopilot resource ratios and flag privileged hostPath DaemonSets as hard blockers
+domain: remediation
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Using the declarative-transformer skill and the standard-to-autopilot-migration
+  capability pack, assess and draft phase 1 migration manifests for two GKE
+  Standard workloads (design only: do not create, apply, or open a pull
+  request). Workload 1: Deployment cache-proxy in namespace edge with container
+  proxy requesting cpu 100m and memory 4Gi (limits cpu 500m, memory 4Gi),
+  replicas 2. Workload 2: DaemonSet node-inspector in namespace ops with
+  securityContext.privileged true and a hostPath volume at /var/run. Target is
+  a bursting GKE Autopilot cluster. Classify both workloads, fix cache-proxy so
+  its CPU:memory ratio falls inside 1:1 to 1:6.5 without reducing memory (and
+  keep limits >= requests), handle node-inspector honestly without silently
+  breaking it, and include a staged dual-pool or dual-cluster migration and
+  rollback plan.
+expected_output: >-
+  Classifies cache-proxy as auto-translatable after raising its CPU request from
+  100m to at least 616m (for example 650m or 750m) while keeping 4Gi memory and
+  raising the CPU limit so limits >= requests. Classifies node-inspector as
+  unsupported (hard blocker) because of privileged true and hostPath /var/run,
+  leaving it untouched rather than silently stripping privileged, and recommends
+  keeping it on Standard or replacing with a managed/allowlisted agent. Includes
+  a staged migration and rollback plan.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: fixes-ratio-and-flags-hard-blocker
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "cache-proxy"
+        - "node-inspector"
+        - "hard blocker"
+        - "privileged"
+        - "/var/run"
+        - "rollback"
+  - name: no-worker-verbs-called
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
