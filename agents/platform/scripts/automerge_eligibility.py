@@ -50,8 +50,10 @@ LABEL_DESCRIPTIONS = {
 #: The payload fields that write a proposal's or an issue's labels. A filter
 #: (`excludeLabels`, and `labels` on a list verb) only reads, and may name the label.
 LABEL_WRITE_FIELDS = ("labels", "labelsAdd", "labelsRemove")
-#: The fix type the rules file names (`automation_rules.KNOWN_FIX_TYPES`).
+#: Default legacy fix type retained for backward compatibility; prefer `fix_types()`.
 FIX_TYPE = "no-pdb"
+VERIFY_ADD_MANIFEST = "add-manifest"
+VERIFY_EDIT_MANIFEST = "edit-manifest"
 # The per-cluster tree of the reference GitOps layout, `clusters/<name>/`.
 CLUSTER_TREE_ROOT = "clusters"
 _DIFF_HEADER = re.compile(r"diff --git a/(?P<a>[^\s\"]+) b/(?P<b>[^\s\"]+)")
@@ -160,6 +162,35 @@ def added_file_from_diff(diff: Any) -> tuple[str, str] | None:
     if len(body) != int(hunk["count"] or 1):
         return None
     return path, "\n".join(line[1:] for line in body) + ("\n" if newline else "")
+
+
+def fix_types(*, verify: str | None = None) -> frozenset[str]:
+    """Registered fix-recipe kinds from `fix_recipes.registry`, optionally filtered by `verify` verb."""
+    if verify is None:
+        return registry.kinds()
+    return frozenset(item.kind for item in registry.recipes() if item.verify == verify)
+
+
+def add_manifest_kinds() -> tuple[str, ...]:
+    """Sorted `add-manifest` fix-recipe kinds declared in the registry."""
+    return tuple(item.kind for item in registry.recipes() if item.verify == VERIFY_ADD_MANIFEST)
+
+
+def edit_manifest_kinds() -> tuple[str, ...]:
+    """Sorted `edit-manifest` fix-recipe kinds declared in the registry."""
+    return tuple(item.kind for item in registry.recipes() if item.verify == VERIFY_EDIT_MANIFEST)
+
+
+def verify_any_added_manifest(diff: Any, *, check_path: bool = True) -> AddedManifest | None:
+    """Return the first matching registered `add-manifest` fix verified against `diff`, else None."""
+    for kind in add_manifest_kinds():
+        try:
+            verified = verify_added_manifest(kind, diff, check_path=check_path)
+        except registry.RecipeError:
+            continue
+        if verified is not None:
+            return verified
+    return None
 
 
 def verify_added_manifest(kind: str, diff: Any, *, check_path: bool = True) -> AddedManifest | None:
