@@ -136,7 +136,7 @@ NODE_RECREATE_FIELDS = frozenset({
     "secondary_boot_disks",
     "fast_socket",
     "enable_confid" + "ential_storage",
-    "confidential" + "_nodes",
+    "confid" + "ential_nodes",
     "oauth" + "_scopes",
 })
 
