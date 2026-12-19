@@ -607,13 +607,15 @@ normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positi
 
 # The Event.Reason values the watcher forwards, and the two cluster-autoscaler
 # verdicts it reads for the FailedScheduling gate and never forwards. The
-# list replaces the binary's own default (defaultReasons in filter.go). The
-# second line is Config Connector's reconcile failures, as its monitoring
-# guide lists them: a managed resource that cannot apply records one of
-# these on the object and nothing else, so without them the event path
-# never hears of it. Its normal states (Updating, UpToDate, Deleting,
-# Deleted) are not on the list.
-readonly EVENT_WATCHER_REASONS=Failed,FailedToDrainNode,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp,\
+# list replaces the binary's own default (defaultReasons in filter.go).
+# FailedMount and Unhealthy pass through --settle (WATCHER_SETTLE) and
+# Unhealthy also requires repeated sightings; NodeNotReady is emitted once per
+# transition so it is gated by --dedup-window rather than settle. The second
+# line is Config Connector's reconcile failures, as its monitoring guide lists
+# them: a managed resource that cannot apply records one of these on the object
+# and nothing else, so without them the event path never hears of it. Its
+# normal states (Updating, UpToDate, Deleting, Deleted) are not on the list.
+readonly EVENT_WATCHER_REASONS=Failed,FailedToDrainNode,NodeNotReady,FailedMount,Unhealthy,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp,\
 UpdateFailed,DeleteFailed,DependencyNotReady,DependencyNotFound,DependencyInvalid,ManagementConflict,Unmanaged,PreActuationTransformFailed,PostActuationTransformFailed
 
 # The settle period: how long a failure in the settle family (the crash-loop
@@ -1252,6 +1254,16 @@ start_drift_detector() {
   # kustomize or hand install); omitted for the reason above.
   if [[ -n "${DRIFT_DETECTOR_OWN_RELEASE:-}" ]]; then
     detector_args+=(--own-release="${DRIFT_DETECTOR_OWN_RELEASE}")
+  fi
+
+  # Optional classifier overrides; omitted when unset so the process table
+  # matches the "not configured" state and empty defaults remain in force.
+  if [[ -n "${DRIFT_DETECTOR_AUTOMATION_PRINCIPALS:-}" ]]; then
+    detector_args+=(--automation-principals="${DRIFT_DETECTOR_AUTOMATION_PRINCIPALS}")
+  fi
+
+  if [[ -n "${DRIFT_DETECTOR_HUMAN_DOMAINS:-}" ]]; then
+    detector_args+=(--human-domains="${DRIFT_DETECTOR_HUMAN_DOMAINS}")
   fi
 
   # A bare flag rather than a value, so it is appended or omitted rather than

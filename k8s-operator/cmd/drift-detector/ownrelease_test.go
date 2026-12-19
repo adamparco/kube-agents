@@ -100,7 +100,7 @@ func with(record AuditRecord, changes ...func(*AuditRecord)) AuditRecord {
 func handleOwnRelease(t *testing.T, getter objectGetter, record AuditRecord) (DriftEvent, *joiner) {
 	t.Helper()
 	var got DriftEvent
-	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) { got = e })
+	j := newJoiner(joinSet(getter), nil, nil, nil, func(_ context.Context, e DriftEvent) error { got = e; return nil })
 	j.skipBacklog = true
 	j.own = testOwnRelease()
 	j.Handle(context.Background(), record)
@@ -242,7 +242,7 @@ func TestOwnReleaseRuleNeedsADaemonThatReadsTheMarksAndARelease(t *testing.T) {
 			for _, record := range []AuditRecord{namespacedRecord(testReleaseNamespace), crdRecord("tiers.kubeagents.x-k8s.io"), revisionRecord("12")} {
 				var got DriftEvent
 				filter, _ := newFilterFromFlags(f, buildClusterSet(plainObject(), directClusterIdentity(f), nil),
-					func(_ context.Context, e DriftEvent) { got = e }, nil, tt.routes)
+					func(_ context.Context, e DriftEvent) error { got = e; return nil }, nil, tt.routes)
 				record.StatusCode = statusCodeOK
 				filter.Handle(context.Background(), record)
 				if (got.OwnRelease != ownReleaseNone) != tt.marked || got.Digest != tt.marked {
@@ -296,7 +296,7 @@ func TestOwnReleaseRuleMarksALateRecordAsBoth(t *testing.T) {
 	logs := captureLog(t)
 	var got DriftEvent
 	getter := unreadable()
-	j := newJoiner(joinSet(getter), nil, nil, nil, func(ctx context.Context, e DriftEvent) { got = e; logDriftEvent(ctx, e) })
+	j := newJoiner(joinSet(getter), nil, nil, nil, func(ctx context.Context, e DriftEvent) error { got = e; logDriftEvent(ctx, e); return nil })
 	j.skipBacklog = true
 	j.own = testOwnRelease()
 	j.Handle(context.Background(), with(namespacedRecord(testReleaseNamespace), func(r *AuditRecord) { r.Backlog = true }))
@@ -358,7 +358,7 @@ func TestReleaseRevisionMarksTheStartAndTheEndOfAnUpgrade(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := captureLog(t)
 			var got DriftEvent
-			j := newJoiner(joinSet(unreadable()), nil, nil, nil, func(ctx context.Context, e DriftEvent) { got = e; logDriftEvent(ctx, e) })
+			j := newJoiner(joinSet(unreadable()), nil, nil, nil, func(ctx context.Context, e DriftEvent) error { got = e; logDriftEvent(ctx, e); return nil })
 			j.skipBacklog = true
 			j.own = testOwnRelease()
 			j.Handle(context.Background(), tt.record)
@@ -409,7 +409,7 @@ func TestNewFilterFromFlagsWiresTheOwnRelease(t *testing.T) {
 	}
 	var got DriftEvent
 	filter, _ := newFilterFromFlags(f, buildClusterSet(unreadable(), directClusterIdentity(f), nil),
-		func(_ context.Context, e DriftEvent) { got = e }, nil, digestRoutes{backlog: true, ownRelease: true})
+		func(_ context.Context, e DriftEvent) error { got = e; return nil }, nil, digestRoutes{backlog: true, ownRelease: true})
 
 	record := namespacedRecord(testReleaseNamespace)
 	record.StatusCode = statusCodeOK

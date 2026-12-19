@@ -114,7 +114,7 @@ const (
 func TestProcessBatchSettlesEachOutcome(t *testing.T) {
 	source := &fakeSource{}
 	var handled []AuditRecord
-	sub := newSubscriber(source, func(_ context.Context, r AuditRecord) { handled = append(handled, r) }, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(_ context.Context, r AuditRecord) error { handled = append(handled, r); return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 
 	sub.processBatch(context.Background(), []receivedMessage{
 		{AckID: "ack-parsed", Data: []byte(humanPatchEntry)},
@@ -148,7 +148,7 @@ func TestProcessBatchSettlesEachOutcome(t *testing.T) {
 // nack like any other unparseable payload rather than being acked away.
 func TestProcessBatchNacksUndecodableMessage(t *testing.T) {
 	source := &fakeSource{}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 
 	sub.processBatch(context.Background(), []receivedMessage{{AckID: "ack-nil"}})
 
@@ -170,7 +170,7 @@ func TestProcessBatchNacksUndecodableMessage(t *testing.T) {
 // non-graceful restart, which the in-memory insertId set cannot suppress.
 func TestProcessBatchSettlesAfterContextCancelled(t *testing.T) {
 	source := &fakeSource{recordCtxErr: true}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -211,10 +211,12 @@ func TestProcessBatchReturnsTheRestOfTheBatchOnShutdown(t *testing.T) {
 	source := &fakeSource{recordCtxErr: true}
 
 	handled := 0
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error {
 		handled++
 		// SIGTERM lands while the first record is in flight.
 		cancel()
+
+		return nil
 	}, defaultMaxMessages, defaultBatchJoinBudget)
 	defer cancel()
 
@@ -260,8 +262,10 @@ func TestProcessBatchBoundsHandlingWithABudget(t *testing.T) {
 	source := &fakeSource{}
 	var deadline time.Time
 	var ok bool
-	sub := newSubscriber(source, func(ctx context.Context, _ AuditRecord) {
+	sub := newSubscriber(source, func(ctx context.Context, _ AuditRecord) error {
 		deadline, ok = ctx.Deadline()
+
+		return nil
 	}, defaultMaxMessages, defaultBatchJoinBudget)
 
 	start := time.Now()
@@ -310,13 +314,15 @@ func TestProcessBatchBudgetStillHonoursShutdown(t *testing.T) {
 	defer cancel()
 
 	var handlerErr error
-	sub := newSubscriber(source, func(handleCtx context.Context, _ AuditRecord) {
+	sub := newSubscriber(source, func(handleCtx context.Context, _ AuditRecord) error {
 		cancel()
 		select {
 		case <-handleCtx.Done():
 			handlerErr = handleCtx.Err()
 		case <-time.After(cancelPropagation):
 		}
+
+		return nil
 	}, defaultMaxMessages, defaultBatchJoinBudget)
 
 	sub.processBatch(ctx, []receivedMessage{{AckID: "ack-parsed", Data: []byte(humanPatchEntry)}})
@@ -342,8 +348,10 @@ func TestProcessBatchForwardsRecordsTheBudgetRanOutOn(t *testing.T) {
 	// being routed nowhere as another cluster's.
 	identity := clusterIdentity{Project: "example-project", Location: "us-central1", Cluster: "prod-1"}
 	var forwarded []DriftEvent
-	join := newJoiner(map[clusterIdentity]objectGetter{identity: getter}, nil, nil, nil, func(_ context.Context, e DriftEvent) {
+	join := newJoiner(map[clusterIdentity]objectGetter{identity: getter}, nil, nil, nil, func(_ context.Context, e DriftEvent) error {
 		forwarded = append(forwarded, e)
+
+		return nil
 	})
 	// The joiner's own per-request timeout has to be the slower of the two, or
 	// it, and not the budget, is what ends the blocked lookup -- the batch would
@@ -391,7 +399,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	source := &fakeSource{batches: [][]receivedMessage{
 		{{AckID: "ack-1", Data: []byte(humanPatchEntry)}},
 	}}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.idleWait = time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -423,7 +431,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 // cancellable while it waits.
 func TestRunBacksOffOnPullError(t *testing.T) {
 	source := &fakeSource{pullErr: errors.New("subscription unavailable")}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -452,7 +460,7 @@ func TestRunReportsAnIdleSubscription(t *testing.T) {
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(prev) })
 
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.idleWait = time.Millisecond
 
 	// A clock that jumps a whole interval per reading, so the branch is reached
@@ -498,7 +506,7 @@ func TestRunDoesNotReportIdleBeforeTheInterval(t *testing.T) {
 	log.SetOutput(&buf)
 	t.Cleanup(func() { log.SetOutput(prev) })
 
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.idleWait = time.Millisecond
 
 	// A clock that never advances: the loop polls repeatedly and no interval
@@ -540,7 +548,7 @@ func TestRunIdleIntervalRestartsAfterADelivery(t *testing.T) {
 	// run on the loop's goroutine, so the flag needs no lock.
 	base := time.Unix(0, 0)
 	delivered := false
-	sub := newSubscriber(source, func(context.Context, AuditRecord) { delivered = true }, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { delivered = true; return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.idleWait = time.Millisecond
 	sub.now = func() time.Time {
 		if delivered {
@@ -895,7 +903,7 @@ func TestNewPubsubSourceRefusesHalfABroker(t *testing.T) {
 }
 
 func TestNewSubscriberDefaultsMaxMessages(t *testing.T) {
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, 0, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, 0, defaultBatchJoinBudget)
 	if sub.maxMessages != defaultMaxMessages {
 		t.Errorf("maxMessages = %d, want %d", sub.maxMessages, defaultMaxMessages)
 	}
@@ -1025,7 +1033,7 @@ func runCapped(t *testing.T, ctx context.Context, source *cappedSource, hold tim
 	log.SetOutput(&buf)
 	defer log.SetOutput(prev)
 
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.idleWait = time.Millisecond
 	sub.now = source.clock
 	sub.refusalHold = hold
@@ -1141,7 +1149,7 @@ func TestRunHoldsTheWindowThroughArrivalsDuringTheLease(t *testing.T) {
 // The floor: a refusal at a window of one leaves it at one, because a single
 // message always fits under the relay's cap and no smaller pull exists.
 func TestShrinkWindowFloorsAtOne(t *testing.T) {
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, 4, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, 4, defaultBatchJoinBudget)
 	for _, want := range []int64{2, 1, 1, 1} {
 		sub.shrinkWindow(oversizeRefusal(), time.Now())
 		if sub.window != want {
@@ -1154,7 +1162,7 @@ func TestShrinkWindowFloorsAtOne(t *testing.T) {
 // transport failure, any other status, and a 502 that does not carry the
 // broker's over-cap code leave it where it was.
 func TestShrinkWindowIgnoresOtherErrors(t *testing.T) {
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	for _, err := range []error{
 		errors.New("permission denied"),
 		&googleapi.Error{Code: http.StatusServiceUnavailable, Body: `{"code":"UPSTREAM_UNRELAYABLE"}`},
@@ -1179,7 +1187,7 @@ func TestShrinkWindowIgnoresOtherErrors(t *testing.T) {
 // retry backoff, whatever the pulls in between delivered.
 func TestRestoreWindowHoldsUntilTheRefusedBatchCanBeBack(t *testing.T) {
 	refused := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.refusalHold = fixtureHold
 	sub.shrinkWindow(oversizeRefusal(), refused)
 	for _, early := range []time.Duration{0, time.Second, fixtureHold - time.Second} {
@@ -1199,7 +1207,7 @@ func TestRestoreWindowHoldsUntilTheRefusedBatchCanBeBack(t *testing.T) {
 // not: a shorter hold than the real redelivery time is the loop this exists
 // to prevent, a longer one costs a few smaller pulls.
 func TestSetAckDeadlineSizesTheHold(t *testing.T) {
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	if sub.refusalHold != pubsubMaxAckDeadline+pubsubMaxRetryBackoff {
 		t.Errorf("default hold = %s, want %s", sub.refusalHold, pubsubMaxAckDeadline+pubsubMaxRetryBackoff)
 	}
@@ -1232,10 +1240,11 @@ type recordCollector struct {
 	records []AuditRecord
 }
 
-func (c *recordCollector) handle(_ context.Context, r AuditRecord) {
+func (c *recordCollector) handle(_ context.Context, r AuditRecord) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.records = append(c.records, r)
+	return nil
 }
 
 func (c *recordCollector) runUntil(t *testing.T, sub *subscriber, want int) []AuditRecord {
@@ -1346,7 +1355,7 @@ func (f *failingThenSource) Pull(ctx context.Context, maxMessages int64) ([]rece
 // backlogAge is backlog, and one that waited less is not.
 func TestBacklogMarksAMessageThatWaitedPastTheMaxWait(t *testing.T) {
 	firstPull := time.Date(2026, 10, 16, 20, 48, 0, 0, time.UTC)
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.firstPullAt = firstPull
 	sub.pulledAt = firstPull.Add(2 * time.Hour)
 	if sub.backlogAge != backlogMaxWait {
@@ -1372,7 +1381,7 @@ func TestBacklogMarksAMessageThatWaitedPastTheMaxWait(t *testing.T) {
 // Before any pull has succeeded nothing is backlog, so a test or caller that
 // drives processBatch directly sees records exactly as before.
 func TestBacklogIsFalseBeforeTheFirstPull(t *testing.T) {
-	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	if sub.backlog(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Error("backlog before the first pull")
 	}
@@ -1499,7 +1508,7 @@ func TestProcessBatchSlowClusterDoesNotStarveTheFleet(t *testing.T) {
 		identity("prod-3"): &stubGetter{obj: &unstructured.Unstructured{}},
 	}
 	var forwarded []DriftEvent
-	join := newJoiner(clusters, nil, nil, nil, func(_ context.Context, e DriftEvent) { forwarded = append(forwarded, e) })
+	join := newJoiner(clusters, nil, nil, nil, func(_ context.Context, e DriftEvent) error { forwarded = append(forwarded, e); return nil })
 	join.timeout = 200 * time.Millisecond
 	join.slowLookup = 100 * time.Millisecond
 
@@ -1559,7 +1568,7 @@ func TestProcessBatchSlowAnswersDoNotStarveTheFleet(t *testing.T) {
 		identity("prod-3"): &stubGetter{obj: &unstructured.Unstructured{}},
 	}
 	var forwarded []DriftEvent
-	join := newJoiner(clusters, nil, nil, nil, func(_ context.Context, e DriftEvent) { forwarded = append(forwarded, e) })
+	join := newJoiner(clusters, nil, nil, nil, func(_ context.Context, e DriftEvent) error { forwarded = append(forwarded, e); return nil })
 	join.timeout = time.Second
 	join.slowLookup = 100 * time.Millisecond
 
@@ -1598,7 +1607,7 @@ func TestRunGivesUpWhenNoPullSucceedsWithinTheDeadline(t *testing.T) {
 	var mu sync.Mutex
 	notFound := errors.New("pull projects/p/subscriptions/s: NotFound")
 	source := &fakeSource{pullErr: notFound}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.firstPullDeadline = 10 * time.Minute
 	// Each reading of the clock moves it on three minutes, so the deadline
 	// passes after a few pulls rather than ten real minutes.
@@ -1632,7 +1641,7 @@ func TestRunKeepsRetryingAfterTheFirstSuccessfulPull(t *testing.T) {
 	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
 	source := &succeedingThenFailingSource{}
-	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(source, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.firstPullDeadline = time.Minute
 	sub.idleWait = 0
 	sub.now = func() time.Time {
@@ -1657,7 +1666,7 @@ func TestRunKeepsRetryingAfterTheFirstSuccessfulPull(t *testing.T) {
 func TestRunWithoutADeadlineRetriesUntilCancelled(t *testing.T) {
 	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 	var mu sync.Mutex
-	sub := newSubscriber(&fakeSource{pullErr: errors.New("PermissionDenied")}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub := newSubscriber(&fakeSource{pullErr: errors.New("PermissionDenied")}, func(context.Context, AuditRecord) error { return nil }, defaultMaxMessages, defaultBatchJoinBudget)
 	sub.now = func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()

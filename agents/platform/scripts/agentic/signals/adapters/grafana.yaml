@@ -1,0 +1,158 @@
+schema: kube-agents.signal-adapter/v1
+name: grafana
+description: Grafana Unified Alerting webhook payload with alerts[] fan-out or grouping.
+default_kind: alert
+default_state: firing
+default_severity: unknown
+default_snapshot_spec: alert-default
+
+fan_out:
+  path: alerts
+  mode: fan_out
+  max_items: 100
+  fallback_to_root: true
+  group_dedupe_id:
+    - groupKey
+    - receiver
+
+auth:
+  mode: hmac-sha256
+  header: X-Grafana-Signature
+  prefix: "sha256="
+
+state_map:
+  firing: firing
+  alerting: firing
+  nodata: firing
+  error: firing
+  pending: info
+  resolved: resolved
+  ok: resolved
+
+severity_map:
+  critical: critical
+  p1: critical
+  error: critical
+  high: critical
+  warning: warning
+  warn: warning
+  p2: warning
+  medium: warning
+  info: info
+  low: info
+  ok: info
+
+snapshot_rules:
+  - field: target.kind
+    equals: Node
+    spec: node-failure
+  - field: target.namespace
+    regex: ".+"
+    spec: pod-failure
+
+fields:
+  kind:
+    literal: alert
+  state:
+    - status
+    - $root.status
+    - $root.state
+  severity:
+    - labels.severity
+    - $root.commonLabels.severity
+  dedupe_id:
+    - fingerprint
+    - $root.groupKey
+    - labels.alertname
+  title:
+    - annotations.summary
+    - labels.alertname
+    - $root.title
+    - $root.commonLabels.alertname
+  summary:
+    - annotations.description
+    - annotations.message
+    - annotations.summary
+    - valueString
+    - $root.message
+  reason:
+    - labels.alertname
+    - $root.commonLabels.alertname
+  started_at:
+    - startsAt
+  untrusted_excerpt:
+    - valueString
+    - annotations.description
+    - $root.message
+  target:
+    project:
+      - labels.project
+      - labels.project_id
+      - $root.commonLabels.project
+    location:
+      - labels.location
+      - labels.region
+      - labels.zone
+      - $root.commonLabels.location
+    cluster:
+      - labels.cluster
+      - labels.cluster_name
+      - $root.commonLabels.cluster
+    namespace:
+      - labels.namespace
+      - $root.commonLabels.namespace
+    kind:
+      - labels.kind
+      - path: labels.pod
+        regex:
+          pattern: "^.+$"
+          group: 0
+        regex_replace:
+          pattern: "^.+$"
+          repl: Pod
+      - path: labels.node
+        regex:
+          pattern: "^.+$"
+          group: 0
+        regex_replace:
+          pattern: "^.+$"
+          repl: Node
+    name:
+      - labels.pod
+      - labels.node
+      - labels.instance
+    workload:
+      - labels.workload
+      - labels.deployment
+      - labels.statefulset
+      - labels.daemonset
+      - labels.service
+      - labels.app
+      - labels.pod
+    node:
+      - labels.node
+  labels:
+    merge:
+      - $root.commonLabels
+      - labels
+  annotations:
+    merge:
+      - $root.commonAnnotations
+      - annotations
+    extra:
+      receiver: $root.receiver
+      org_id: $root.orgId
+      dashboard_url: dashboardURL
+      panel_url: panelURL
+  external:
+    url:
+      - panelURL
+      - dashboardURL
+      - generatorURL
+      - $root.externalURL
+    incident_id:
+      - fingerprint
+      - $root.groupKey
+    monitor_id:
+      - labels.grafana_folder
+      - labels.alertname
