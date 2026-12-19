@@ -1,0 +1,64 @@
+schema: kube-agents.capability/v1
+name: ingress-to-gateway-migration
+version: 1
+kind: transformer
+title: Ingress to Gateway API Dual-Run Migration
+description: >-
+  Translate ingress-nginx and GKE Ingress manifests (including BackendConfig,
+  FrontendConfig, and ManagedCertificate) into staged, dual-run GKE Gateway API
+  manifests with cutover, verification, and rollback checklists.
+skill: declarative-transformer
+references:
+  - references/ingress-to-gateway.md
+triggers:
+  chat: true
+  events: []
+  pr: false
+scope:
+  default: namespace
+  allow_override: true
+criteria:
+  dual_run_only: true
+  preserve_legacy_ingress: true
+  default_gateway_class: gke-l7-global-external-managed
+  recommend_envoy_gateway_on_unsupported: true
+  include_cutover_checklist: true
+  max_findings: 100
+criteria_bounds:
+  dual_run_only:
+    type: bool
+    locked: true
+    description: Phase 1 migration PRs must run Gateway API alongside legacy Ingress.
+  preserve_legacy_ingress:
+    type: bool
+    locked: true
+    description: Legacy Ingress and policy objects must stay intact in phase 1.
+  default_gateway_class:
+    type: str
+    enum:
+      - gke-l7-global-external-managed
+      - gke-l7-regional-external-managed
+      - gke-l7-rilb
+      - gke-l7-gxlb
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live cluster resources; propose changes only as Git PRs.
+  - id: preserve-legacy-phase-1
+    description: Never delete or destructively edit existing Ingress, BackendConfig, FrontendConfig, or ManagedCertificate objects in a phase 1 migration PR.
+  - id: no-silent-feature-drop
+    description: Never silently drop unsupported annotations, Lua blocks, or configuration snippets; classify them explicitly and recommend an alternative.
+  - id: no-secret-exfiltration
+    description: Never emit raw TLS private keys, Secret data values, or plaintext credentials.
+  - id: cite-command-receipts
+    description: Cite exact workspace paths, command receipts, and verification verdicts for every claim.
+verification:
+  mode: pre-pr
+  require_receipts: true
+  invariants:
+    - no_secret_values
+    - no_privileged
+    - system_namespaces_excluded
+risk_tier: medium
+tools_required:
+  - fleet_query
+  - verify
