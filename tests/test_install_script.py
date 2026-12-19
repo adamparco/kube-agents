@@ -7552,6 +7552,40 @@ class LitellmBudgetPersistsThroughInstallEnvTest(unittest.TestCase):
             out = self._read_back(dest, "bash -c 'echo \"USD=[$LITELLM_BUDGET_USD] PERIOD=[$LITELLM_BUDGET_PERIOD]\"'")
             self.assertIn("USD=[] PERIOD=[]", out)
 
+    def test_main_warns_without_blocking_when_budget_is_zero(self):
+        text = _INSTALL_SH.read_text()
+        main_start = text.index("\nmain() {")
+        start = text.index('  local warn_budget_tip="false"\n', main_start)
+        end = text.index('  warn_litellm_budget_unset_from_env "$warn_budget_tip"\n', start) + len(
+            '  warn_litellm_budget_unset_from_env "$warn_budget_tip"\n'
+        )
+        snippet = text[start:end]
+        for budget, non_interactive, dry_run, gen_only, tty_rc, expect_warn, expect_tip in (
+            ("0", "true", "false", "false", 0, True, False),
+            ("0", "false", "false", "false", 0, True, True),
+            ("0", "false", "true", "false", 0, True, False),
+            ("0", "false", "false", "true", 0, True, False),
+            ("0", "false", "false", "false", 1, True, False),
+            ("25", "false", "false", "false", 0, False, False),
+        ):
+            with self.subTest(budget=budget, non_interactive=non_interactive, dry_run=dry_run, gen_only=gen_only, tty_rc=tty_rc):
+                env = self._env({"LITELLM_BUDGET_USD": budget})
+                body = (
+                    "set -euo pipefail\n"
+                    f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                    'source scripts/installer/installer_common.sh\n'
+                    'print_warning() { echo "WARN: $*"; }\n'
+                    'print_info() { echo "INFO: $*"; }\n'
+                    f"has_controlling_tty() {{ return {tty_rc}; }}\n"
+                    f"PARAM_NON_INTERACTIVE={non_interactive} PARAM_DRY_RUN={dry_run} PARAM_GENERATE_ONLY={gen_only}\n"
+                    f"_check() {{\n{snippet}}}\n"
+                    "_check\n"
+                )
+                proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True, env=env, cwd=str(_REPO_ROOT))
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertEqual("WARN:" in proc.stdout, expect_warn, proc.stdout)
+                self.assertEqual("INFO: Tip:" in proc.stdout, expect_tip, proc.stdout)
+
 
 class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
     """The same walk for the LITELLM_REDACTION_* keys: the first run records

@@ -9361,6 +9361,14 @@ main() {
   # warning, never a refusal, repeated at the end of the run.
   warn_gateway_home_channel_unset_from_env flags
   print_success "Terraform input saved to: $tfvars_file"
+  # Spend ceiling is off by default (0): warn here so an uncapped install is
+  # visible before the summary and confirmation prompt, without blocking or
+  # warning during uninstall.sh teardown (which blanks LITELLM_BUDGET_USD).
+  local warn_budget_tip="false"
+  if [ "$PARAM_NON_INTERACTIVE" != "true" ] && [ "$PARAM_DRY_RUN" != "true" ] && [ "$PARAM_GENERATE_ONLY" != "true" ] && has_controlling_tty; then
+    warn_budget_tip="true"
+  fi
+  warn_litellm_budget_unset_from_env "$warn_budget_tip"
 
   # Before the summary, the confirmation and the dry-run exit alike: a
   # service account the apply would 409 on is something to know before

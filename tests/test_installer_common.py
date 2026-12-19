@@ -1444,6 +1444,40 @@ class InstallerCommonTest(unittest.TestCase):
                     self.assertIn("install.env", proc.stderr + proc.stdout)
                     self.assertFalse(dest.exists(), "no tfvars is written for a value Terraform would refuse")
 
+    def test_warn_litellm_budget_unset_warns_when_zero_and_tips_only_when_interactive(self):
+        capture = (
+            'print_warning() { echo "WARN: $*"; }\n'
+            'print_info() { echo "INFO: $*"; }\n'
+        )
+        for env, interactive, expect_warn, expect_tip in (
+            ({}, "false", True, False),
+            ({"LITELLM_BUDGET_USD": ""}, "false", True, False),
+            ({"LITELLM_BUDGET_USD": "0"}, "false", True, False),
+            ({"LITELLM_BUDGET_USD": "0.0"}, "false", True, False),
+            ({"LITELLM_BUDGET_USD": "0", "INSTALL_ENV_FILE": "/tmp/custom.env"}, "true", True, True),
+            ({"LITELLM_BUDGET_USD": "25"}, "true", False, False),
+            ({"LITELLM_BUDGET_USD": "0.01"}, "false", False, False),
+        ):
+            with self.subTest(env=env, interactive=interactive):
+                proc = self._run(
+                    f'{capture}warn_litellm_budget_unset_from_env "{interactive}"; echo "rc=$?"',
+                    env=env,
+                )
+                self.assertIn("rc=0", proc.stdout, proc.stderr)
+                if expect_warn:
+                    self.assertIn("WARN:", proc.stdout)
+                    self.assertIn("LITELLM_BUDGET_USD", proc.stdout)
+                    self.assertIn("LITELLM_BUDGET_PERIOD", proc.stdout)
+                    self.assertIn("install.env", proc.stdout)
+                    self.assertIn("unlimited", proc.stdout)
+                else:
+                    self.assertNotIn("WARN:", proc.stdout)
+                if expect_tip:
+                    self.assertIn("INFO: Tip:", proc.stdout)
+                    self.assertIn("/tmp/custom.env", proc.stdout)
+                else:
+                    self.assertNotIn("INFO: Tip:", proc.stdout)
+
     # Empty reads as unset, so a developer's own exported value cannot stand in.
     _REDACTION_UNSET = {
         "LITELLM_REDACTION_ENABLED": "",
