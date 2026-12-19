@@ -1,0 +1,41 @@
+schema: kube-agents.capability/v1
+name: maintenance-policy-precedence
+version: 1
+kind: advisory
+title: GKE Maintenance Policy Precedence
+description: >-
+  Evaluate whether a GKE cluster will automatically upgrade or stay held by
+  combining release channel, maintenance windows, maintenance exclusions,
+  EOSS and N-2 overrides, 2-step emulatedVersion soak, and PAUSED badges.
+skill: change-impact-reviewer
+references:
+  - references/maintenance-precedence.md
+triggers:
+  chat: true
+  pr: false
+  events: []
+scope:
+  default: cluster
+  allow_override: true
+criteria:
+  inspect_live_cluster_when_named: true
+  flag_missing_maintenance_window: true
+  check_eoss_and_skew_overrides: true
+red_lines:
+  - id: read-only-infrastructure
+    description: Never modify maintenance windows, exclusions, or release channels, and never start, finalize, or roll back upgrades.
+  - id: distinguish-exclusion-scopes
+    description: Never claim NO_MINOR_UPGRADES blocks patch or security upgrades; state the exact plane and upgrade type each scope allows or blocks.
+  - id: cite-command-receipts
+    description: Every claim about a live cluster version, release channel, maintenance window, or exclusion must cite a read-only command receipt.
+  - id: no-secret-exfiltration
+    description: Never emit raw Kubernetes Secret data, tokens, private keys, or inline credentials.
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - fleet_query
+  - developer_knowledge
+  - gke
