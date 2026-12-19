@@ -13,6 +13,8 @@ from typing import Any
 from . import schema
 
 PACKET_DIGEST_KEY = "packet_sha256"
+CONTENT_DIGEST_KEY = "run_content_sha256"
+GENERATED_AT_KEY = "generated_at"
 MODELED_NOTE = "Pre-verification estimate; never merged with verified savings."
 VERIFIED_NOTE = "Post-verification realized impact; never merged with modeled savings."
 
@@ -20,6 +22,13 @@ VERIFIED_NOTE = "Post-verification realized impact; never merged with modeled sa
 def compute_packet_sha256(packet: dict[str, Any]) -> str:
     """Compute the canonical SHA-256 hex digest of an evidence packet body."""
     body = {key: value for key, value in packet.items() if key != PACKET_DIGEST_KEY}
+    return schema.sha256_hex(schema.canonical_json(body))
+
+
+def compute_content_sha256(packet: dict[str, Any]) -> str:
+    """Compute a stable SHA-256 digest of the run content, excluding ``generated_at``."""
+    excluded = {PACKET_DIGEST_KEY, CONTENT_DIGEST_KEY, GENERATED_AT_KEY}
+    body = {key: value for key, value in packet.items() if key not in excluded}
     return schema.sha256_hex(schema.canonical_json(body))
 
 
@@ -96,6 +105,7 @@ def build_evidence_packet(
     }
     if "finding_ids" in normalized:
         packet["finding_ids"] = list(normalized["finding_ids"])
+    packet[CONTENT_DIGEST_KEY] = compute_content_sha256(packet)
     packet[PACKET_DIGEST_KEY] = compute_packet_sha256(packet)
     return packet
 

@@ -235,6 +235,7 @@ FORBIDDEN_ATTRS: frozenset[str] = frozenset(
 
 _CHILD_RUNNER_SCRIPT = textwrap.dedent(
     """
+    import _strptime  # noqa: F401 - pre-load before removing __import__ from builtins
     import ast
     import collections
     import contextlib
@@ -249,7 +250,11 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
     import resource
     import statistics
     import sys
+    import time as _time  # noqa: F401 - pre-load before removing __import__ from builtins
     import types
+
+    # Warm datetime C/Python lazy hooks (strftime/strptime) while builtins are intact.
+    datetime.datetime.strptime("2020-01-01", "%Y-%m-%d").strftime("%Y-%m-%dT%H:%M:%SZ")
 
     ALLOWED_NODES = __ALLOWED_NODES__
     FORBIDDEN_NAMES = __FORBIDDEN_NAMES__
@@ -396,7 +401,17 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
                 ast.fix_missing_locations(tree)
 
         compiled = compile(tree, "<analysis>", "exec")
+        # CPython's datetime.strftime/strptime look up __builtins__["__import__"]
+        # at call time for already-loaded time/_strptime. AST still forbids all
+        # user import statements and __import__ references, and this stub returns
+        # only those two preloaded modules without touching importlib.
+        preloaded_internal = {"time": _time, "_strptime": _strptime}
+        def _internal_import(name, _globals=None, _locals=None, _fromlist=(), _level=0):
+            if _level == 0 and name in preloaded_internal:
+                return preloaded_internal[name]
+            raise ImportError(f"import disabled: {name!r}")
         safe_builtins = {
+            "__import__": _internal_import,
             "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
             "divmod": divmod, "enumerate": enumerate, "filter": filter,
             "float": float, "frozenset": frozenset, "int": int,
