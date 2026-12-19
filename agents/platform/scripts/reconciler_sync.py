@@ -120,6 +120,11 @@ FLUX_IN_PROGRESS_REASONS = frozenset({"Progressing", "DependencyNotReady", "Prog
 # failed its health check: applied, with health left to the next check.
 FLUX_HEALTH_CHECK_FAILED = "HealthCheckFailed"
 FLUX_GIT_SOURCE_KIND = "GitRepository"
+FLUX_OCI_SOURCE_KIND = "OCIRepository"
+FLUX_HELM_REPO_SOURCE_KIND = "HelmRepository"
+FLUX_ARTIFACT_SOURCE_KINDS = frozenset({FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND})
+OCI_REVISION_ANNOTATION = "org.opencontainers.image.revision"
+QUALIFIED_CLUSTER_PARTS = 3
 
 CONFIGSYNC_GIT_SOURCE = "git"
 # Config Sync's transient error code: a render still in progress, retried by
@@ -333,6 +338,69 @@ def _argo_op_revisions(
     return [single] if single else []
 
 
+def _artifact_git_commit(source: Mapping, *, allow_revision_suffix: bool = True) -> str:
+    """Extract a verified Git commit from an `OCIRepository` or `HelmRepository` artifact."""
+    status = _dict(source.get("status"))
+    if not status:
+        return ""
+    artifact = _dict(status.get("artifact"))
+    art_meta = _dict(artifact.get("metadata"))
+    for candidate in (
+        art_meta.get(OCI_REVISION_ANNOTATION),
+        _dict(_dict(source.get("metadata")).get("annotations")).get(OCI_REVISION_ANNOTATION),
+        status.get("observedSourceArtifactRevision"),
+    ):
+        commit = _commit(candidate) or _flux_commit(candidate, from_repository=True)
+        if commit:
+            return commit
+    if allow_revision_suffix:
+        rev = str(artifact.get("revision") or "")
+        return _flux_helm_chart_commit(rev)
+    return ""
+
+
+def _argo_artifact_commit(obj: Mapping, raw_revisions: list[str]) -> str:
+    """Extract an explicit OCI/Helm Git commit link from an Argo CD Application when present."""
+    annotations = _dict(_dict(obj.get("metadata")).get("annotations"))
+    ann_commit = _commit(annotations.get(OCI_REVISION_ANNOTATION))
+    if ann_commit:
+        return ann_commit
+    for raw in raw_revisions:
+        suffix = _flux_helm_chart_commit(raw)
+        if suffix:
+            return suffix
+    return ""
+
+
+def read_remote_argo_sync(
+    obj: Mapping,
+    merge_commit: str,
+    target_cluster: str,
+    is_ancestor: IsAncestor | None = None,
+    repo: str | None = None,
+) -> SyncReading:
+    """Read an Argo CD `Application` targeting a remote spoke cluster `target_cluster`."""
+    dest = _dict(_dict(obj.get("spec")).get("destination"))
+    wanted = str(target_cluster or "").strip().rstrip("/")
+    aliases = {wanted}
+    parts = wanted.split("/")
+    if len(parts) == QUALIFIED_CLUSTER_PARTS and all(parts):
+        aliases.add(parts[-1])
+        aliases.add(f"gke_{parts[0]}_{parts[1]}_{parts[2]}")
+    dest_name = str(dest.get("name") or "")
+    dest_server = str(dest.get("server") or "").rstrip("/")
+    if wanted and (dest_name in aliases or dest_server in aliases):
+        return read_sync(obj, merge_commit, is_ancestor=is_ancestor, repo=repo)
+    health = str(_dict(_dict(obj.get("status")).get("health")).get("status") or "")
+    return SyncReading(
+        UNKNOWN,
+        ARGOCD,
+        "",
+        f"the Application targets {dest_name or dest_server or 'unknown'}, not {wanted}",
+        health,
+    )
+
+
 def _read_argo(obj: Mapping, merge: str, is_ancestor: IsAncestor | None, repo: str | None = None) -> SyncReading:
     status = _dict(obj.get("status"))
     sync = _dict(status.get("sync"))
@@ -350,6 +418,14 @@ def _read_argo(obj: Mapping, merge: str, is_ancestor: IsAncestor | None, repo: s
     if sources:
         matching_indices, source_err = _argo_git_indices(sources, repo_filter)
         if source_err is not None:
+            raw_non_git = [str(r) for r in _list(sync.get("revisions")) if r] or (
+                [str(sync["revision"])] if sync.get("revision") else []
+            )
+            linked = _resolve_short_commit(_argo_artifact_commit(obj, raw_non_git), (merge,))
+            if linked and sync.get("status") == ARGO_SYNCED:
+                settled_art = _settled(ARGOCD, [linked], merge, is_ancestor, health)
+                if settled_art is not None:
+                    return settled_art
             return SyncReading(UNKNOWN, ARGOCD, "", source_err, health)
     elif repo_filter:
         return SyncReading(UNKNOWN, ARGOCD, "", "the Application declares no source", health)
@@ -407,12 +483,32 @@ def _read_argo(obj: Mapping, merge: str, is_ancestor: IsAncestor | None, repo: s
     return SyncReading(PENDING, ARGOCD, "", f"{sync.get('status') or 'no sync status'} at {_short(shown)}; {why}", health)
 
 
-def _read_flux(obj: Mapping, merge: str, is_ancestor: IsAncestor | None) -> SyncReading:
+def _read_flux(
+    obj: Mapping, merge: str, is_ancestor: IsAncestor | None, source: Mapping | None = None
+) -> SyncReading:
     status = _dict(obj.get("status"))
     spec = _dict(obj.get("spec"))
     if not status:
         return SyncReading(UNKNOWN, FLUX, "", "the Kustomization reports no status")
     source_kind = _dict(spec.get("sourceRef")).get("kind")
+    if source_kind == FLUX_OCI_SOURCE_KIND and source is not None and source.get("kind") == FLUX_OCI_SOURCE_KIND:
+        art = _dict(_dict(source.get("status")).get("artifact"))
+        art_rev = str(art.get("revision") or "")
+        art_digest = str(art.get("digest") or "")
+        raw_applied = str(status.get("lastAppliedRevision") or "")
+        oci_commit = _resolve_short_commit(_artifact_git_commit(source), (merge,))
+        if art and oci_commit and raw_applied and (raw_applied == art_rev or (art_digest and art_digest in raw_applied)):
+            settled = _settled(FLUX, [oci_commit], merge, is_ancestor, "")
+            if settled is not None and settled.state == APPLIED:
+                return settled
+        if spec.get("suspend") is True:
+            return SyncReading(PENDING, FLUX, "", "the Kustomization is suspended, so the merge waits until it is resumed")
+        stalled = _condition(status, CONDITION_STALLED)
+        if stalled is not None and stalled.get("status") == CONDITION_TRUE:
+            return SyncReading(ERROR, FLUX, "", f"Stalled: {_clip(stalled.get('reason'))}: {_clip(stalled.get('message'))}")
+        if not art or not oci_commit:
+            return SyncReading(UNKNOWN, FLUX, "", "the OCIRepository reports no Git commit revision annotation")
+        return SyncReading(PENDING, FLUX, oci_commit, f"waiting for Kustomization to apply OCI artifact {_short(oci_commit)}")
     if source_kind and source_kind != FLUX_GIT_SOURCE_KIND:
         return SyncReading(UNKNOWN, FLUX, "", f"the Kustomization is built from a {source_kind}, not a Git repository")
     raw_applied = status.get("lastAppliedRevision")
@@ -481,7 +577,13 @@ def _read_flux_helmrelease(
         return SyncReading(UNKNOWN, FLUX, "", "the HelmRelease reports no status")
     source_ref, _ = flux_helm_source_ref(obj)
     source_kind = str(source_ref.get("kind") or "")
-    if source_kind and source_kind not in (FLUX_GIT_SOURCE_KIND, FLUX_HELM_CHART_KIND):
+    artifact_source_ok = (
+        source_kind in FLUX_ARTIFACT_SOURCE_KINDS
+        and source is not None
+        and str(source.get("kind") or "") == source_kind
+        and bool(_dict(_dict(source.get("status")).get("artifact")))
+    )
+    if source_kind and source_kind not in (FLUX_GIT_SOURCE_KIND, FLUX_HELM_CHART_KIND) and not artifact_source_ok:
         return SyncReading(UNKNOWN, FLUX, "", f"the HelmRelease is built from a {source_kind}, not a Git repository")
 
     src_spec: dict = {}
@@ -492,13 +594,20 @@ def _read_flux_helmrelease(
     chart_artifact_digest = ""
     if source is not None:
         actual_kind = str(source.get("kind") or "")
-        if actual_kind and actual_kind not in (FLUX_GIT_SOURCE_KIND, FLUX_HELM_CHART_KIND):
+        if actual_kind and actual_kind not in (FLUX_GIT_SOURCE_KIND, FLUX_HELM_CHART_KIND) and not artifact_source_ok:
             return SyncReading(
                 UNKNOWN, FLUX, "", f"the HelmRelease source is a {actual_kind}, not a Git repository or HelmChart"
             )
         src_spec = _dict(source.get("spec"))
         src_status = _dict(source.get("status"))
-        if actual_kind == FLUX_HELM_CHART_KIND:
+        if artifact_source_ok:
+            git_commit = _resolve_short_commit(_artifact_git_commit(source), (merge,))
+            if not git_commit:
+                return SyncReading(UNKNOWN, FLUX, "", f"the {actual_kind} reports no Git commit revision annotation")
+            chart_artifact = _dict(src_status.get("artifact"))
+            chart_artifact_rev = str(chart_artifact.get("revision") or "")
+            chart_artifact_digest = str(chart_artifact.get("digest") or "")
+        elif actual_kind == FLUX_HELM_CHART_KIND:
             raw_src_rev = src_status.get("observedSourceArtifactRevision")
             git_commit = _flux_commit(raw_src_rev, from_repository=True)
             if raw_src_rev and not git_commit:
@@ -535,13 +644,15 @@ def _read_flux_helmrelease(
         or _flux_helm_chart_commit(status.get("lastAppliedRevision"))
     )
     deployed_commit = _resolve_short_commit(raw_deployed_commit, (git_commit, merge))
-    if not deployed_commit and actual_kind == FLUX_HELM_CHART_KIND and git_commit:
+    if not deployed_commit and (actual_kind == FLUX_HELM_CHART_KIND or artifact_source_ok) and git_commit:
         latest_digest = str(latest.get("digest") or "")
         if latest_digest and chart_artifact_digest and latest_digest == chart_artifact_digest:
             deployed_commit = git_commit
         elif chart_artifact_rev and applied_chart_rev == chart_artifact_rev:
             artifact_commit = _flux_helm_chart_commit(chart_artifact_rev)
             if artifact_commit and git_commit.startswith(artifact_commit):
+                deployed_commit = git_commit
+            elif artifact_source_ok:
                 deployed_commit = git_commit
 
     raw_attempted_commit = (
@@ -765,6 +876,8 @@ def read_sync(
     kind = str(obj.get("kind") or "")
     if (group, kind) == (FLUX_HELM_GROUP, FLUX_HELM_RELEASE_KIND):
         return _read_flux_helmrelease(obj, merge, is_ancestor, source)
+    if (group, kind) == (FLUX_KUSTOMIZE_GROUP, "Kustomization"):
+        return _read_flux(obj, merge, is_ancestor, source=source)
     reader = _READERS.get((group, kind))
     if reader is None:
         raise ValueError(f"cannot read sync status from {obj.get('apiVersion')} {obj.get('kind')}")

@@ -1,0 +1,12 @@
+# Adjust primary container CPU and memory requests or limits within bounded ratios.
+kind: workload-rightsizing
+name: workload rightsizing fixes
+title: Workload rightsizing
+dial_environment: dev
+owner: platform
+eval_case: post-merge-workload-rightsizing
+health: restart_flat
+verify: edit-manifest
+edit_api_version: apps/v1
+edit_kind: Deployment
+edit_paths: spec.template.spec.containers.0.resources.requests.cpu spec.template.spec.containers.0.resources.requests.memory spec.template.spec.containers.0.resources.limits.cpu spec.template.spec.containers.0.resources.limits.memory

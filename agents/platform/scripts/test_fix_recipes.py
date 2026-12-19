@@ -99,9 +99,19 @@ class LoadTest(unittest.TestCase):
 
 
 class ShippedRecipesTest(unittest.TestCase):
-    def test_no_pdb_is_the_one_kind_and_reads_as_it_did_when_it_was_hard_coded(self):
-        self.assertEqual(registry.kinds(), frozenset({"no-pdb"}))
-        (recipe,) = registry.recipes()
+    EXPECTED_KINDS = frozenset({
+        "blocking-pdb",
+        "fsgroup-on-root-mismatch",
+        "hpa-floors-at-one",
+        "no-pdb",
+        "unbound-sa-automount",
+        "workload-rightsizing",
+    })
+
+    def test_no_pdb_reads_as_it_did_and_declarative_edit_recipes_are_registered(self):
+        self.assertEqual(registry.kinds(), self.EXPECTED_KINDS)
+        recipe = registry.recipe("no-pdb")
+        self.assertIsNotNone(recipe)
         self.assertEqual((recipe.name, recipe.title, recipe.dial_environment),
                          ("disruption-budget fixes", "Disruption budgets", "dev"))
 
@@ -109,9 +119,11 @@ class ShippedRecipesTest(unittest.TestCase):
         import automation_rules
         import dial_state
 
-        self.assertEqual(automation_rules.KNOWN_FIX_TYPES, frozenset({"no-pdb"}))
-        self.assertEqual(automation_rules.FIX_TYPE_NAMES, {"no-pdb": "disruption-budget fixes"})
-        self.assertEqual(dial_state.FIX_KINDS, (("no-pdb", "Disruption budgets", "dev"),))
+        self.assertEqual(automation_rules.KNOWN_FIX_TYPES, self.EXPECTED_KINDS)
+        self.assertEqual(automation_rules.FIX_TYPE_NAMES["no-pdb"], "disruption-budget fixes")
+        self.assertEqual(set(automation_rules.FIX_TYPE_NAMES), self.EXPECTED_KINDS)
+        self.assertIn(("no-pdb", "Disruption budgets", "dev"), dial_state.FIX_KINDS)
+        self.assertEqual({k for k, _t, _e in dial_state.FIX_KINDS}, self.EXPECTED_KINDS)
 
 
 class ChecksModuleTest(unittest.TestCase):
