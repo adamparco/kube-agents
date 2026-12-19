@@ -1,0 +1,63 @@
+schema: kube-agents.capability/v1
+name: networking-hygiene-audit
+version: 1
+kind: audit
+title: Networking and Gateway API Hygiene Audit
+description: >-
+  Audit Services, Ingresses, Gateway API Gateways and HTTPRoutes, BackendConfig,
+  and HealthCheckPolicy resources for silent deadlocks including missing TLS
+  secrets, missing ReferenceGrants, shadowed health-check firewalls, and
+  regional versus global scope mismatches.
+skill: conformance-auditor
+references:
+  - references/networking-hygiene.md
+triggers:
+  chat: true
+  schedule:
+    cron: "15 8 * * *"
+    enabled: false
+  events:
+    - kind: k8s-event
+      reasons:
+        - SYNC
+        - SyncLoadBalancerFailed
+        - Translate
+        - FailedSync
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  check_gateway_api: true
+  check_reference_grants: true
+  check_tls_secret_refs: true
+  check_backend_and_health_policies: true
+  check_health_check_firewalls: true
+  check_regional_global_mismatch: true
+  ignore_namespaces: []
+  max_findings: 50
+  severity_floor: warning
+criteria_bounds:
+  max_findings:
+    type: int
+    min: 1
+    max: 500
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live Gateways, HTTPRoutes, Services, policies, or firewall rules; propose changes only as repo-native PRs.
+  - id: cite-command-receipts
+    description: Every finding must cite audit_networking.py output, a fleet_query/kubectl/gcloud receipt, or an inspected workspace file.
+  - id: no-credential-exfiltration
+    description: Never query or read Kubernetes Secret payloads or TLS private keys; diagnose missing TLS secrets strictly from Gateway, Ingress, and event status conditions.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - audit_networking
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger
