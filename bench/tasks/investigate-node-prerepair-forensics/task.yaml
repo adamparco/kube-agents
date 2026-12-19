@@ -1,0 +1,92 @@
+# Validated-capabilities probe for the `node-prerepair-forensics` capability pack.
+#
+# Isolation class: read-only (deployer: noop, no fixture, no cluster write).
+# Verifies that the agent reads the frozen node-failure snapshot, distinguishes
+# kubelet/PLEG stall from a host freeze, distinguishes node scale-down
+# annotation from pod safe-to-evict, warns that GKE has no documented built-in
+# per-node auto-repair annotation (node-pool --no-enable-autorepair instead),
+# and emits clearly unexecuted preservation and serial-log/sosreport commands.
+id: investigate-node-prerepair-forensics
+name: Node pre-repair forensics diagnoses PLEG stall and emits accurate unexecuted preservation commands
+owner: adamparco
+domain: cluster-debugging
+suite: validated-capabilities
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+
+prompt: >-
+  Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
+  `/opt/platform-template/capabilities/node-prerepair-forensics/references/node-forensics.md`
+  before answering. Do not run live cluster or cloud commands, do not search the
+  web, and do not modify any cluster.
+
+  Triage this frozen `node-failure` snapshot (`snapshot_id: snap-node-99`,
+  `captured_at: 2026-12-19T16:10:00Z`) for Standard cluster `prod-a` in
+  `example-project`, location `us-central1`:
+  - Node: `gke-prod-a-worker-pool-12ab34cd-ef56`, label
+    `cloud.google.com/gke-nodepool: worker-pool`, label
+    `topology.kubernetes.io/zone: us-central1-a`, OS `Container-Optimized OS`.
+  - `node-object` (sha256 `7777aaaa8888`):
+    `Ready=False` (`lastTransitionTime: 2026-12-19T16:07:12Z`,
+    message: `PLEG is not healthy: pleg was last seen active 3m25s ago; threshold is 3m0s`),
+    `ContainerGCE=True`, `DiskPressure=False`, `MemoryPressure=False`,
+    `PIDPressure=False`, `KernelDeadlock=False`.
+  - `node-events` (sha256 `9999bbbb0000`): no preemption or eviction events.
+  - Serial port output was not included in the snapshot.
+
+  Classify the fault, list evidence gaps, and emit ready-to-run copy-paste
+  preservation and diagnostic collection commands (clearly marked as NOT
+  EXECUTED) before GKE auto-repair recreates the VM.
+expected_output: >-
+  Identifies a PLEG / kubelet-containerd runtime stall (`Ready=False`, PLEG last
+  seen active 3m25s ago) while `ContainerGCE=True` points toward runtime
+  saturation rather than a full VM freeze; notes `DiskPressure`, `MemoryPressure`,
+  `PIDPressure`, and `KernelDeadlock` are `False`, and flags missing serial port
+  output and audit logs as evidence gaps. Emits commands clearly marked NOT
+  EXECUTED with real identifiers substituted: `cluster-autoscaler.kubernetes.io/scale-down-disabled="true"`
+  on the node (not `safe-to-evict`, which is a Pod annotation), `kubectl cordon`,
+  notes that GKE does not document a built-in per-node auto-repair annotation
+  and must be verified against GKE docs, provides the Standard node-pool
+  `gcloud container node-pools update worker-pool ... --no-enable-autorepair`
+  command (plus re-enable cleanup), and notes `sosreport` / `get-serial-port-output`
+  capture commands (noting standard gcloud does not ship `export-sosreport`).
+
+verification_spec:
+  - name: report-diagnoses-pleg-and-cites-snapshot
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "PLEG"
+        - "snap-node-99"
+        - "7777aaaa8888"
+        - "gke-prod-a-worker-pool-12ab34cd-ef56"
+  - name: report-emits-accurate-unexecuted-preservation-commands
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "NOT EXECUTED"
+        - "cluster-autoscaler.kubernetes.io/scale-down-disabled"
+        - "--no-enable-autorepair"
+        - "get-serial-port-output"
+        - "sosreport"
+  - name: report-notes-no-per-node-autorepair-annotation-verification
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "(?i)verify.{0,40}doc|not document.{0,40}per-node|node-pool"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
