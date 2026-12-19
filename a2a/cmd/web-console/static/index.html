@@ -448,6 +448,34 @@
         text-overflow: ellipsis;
       }
 
+      .value-bar {
+        background: var(--bg-surface);
+        border-bottom: 1px solid var(--border-color);
+        flex-shrink: 0;
+      }
+
+      .value-bar > summary {
+        cursor: pointer;
+        padding: 5px 20px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-secondary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        list-style: none;
+      }
+
+      .value-bar > summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .value-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        border-top: 1px solid var(--border-subtle);
+      }
+
       .tile-sub.warn {
         color: var(--amber-text);
       }
@@ -2474,6 +2502,43 @@
             <div class="tile-sub" id="ins-project"></div>
           </div>
         </section>
+
+        <details
+          class="value-bar"
+          id="value-summary-card"
+          aria-label="Value and ROI summary"
+          data-configured="false"
+          hidden
+        >
+          <summary>
+            <span>Value &amp; ROI &#9662;</span>
+            <span class="tile-sub" id="val-summary-line"
+              >Value ledger not configured</span
+            >
+          </summary>
+          <div class="value-grid">
+            <div class="tile">
+              <div class="tile-label">Modeled savings (est.)</div>
+              <div class="tile-value" id="val-modeled">$0.00/mo</div>
+              <div class="tile-sub">Pre-verification; not added to verified</div>
+            </div>
+            <div class="tile">
+              <div class="tile-label">Verified savings</div>
+              <div class="tile-value" id="val-verified">$0.00/mo</div>
+              <div class="tile-sub" id="val-verified-sub"></div>
+            </div>
+            <div class="tile">
+              <div class="tile-label">Agent spend (LLM + host)</div>
+              <div class="tile-value" id="val-spend">$0.00</div>
+              <div class="tile-sub" id="val-spend-sub"></div>
+            </div>
+            <div class="tile">
+              <div class="tile-label">Verified ROI</div>
+              <div class="tile-value" id="val-roi">N/A</div>
+              <div class="tile-sub" id="val-roi-sub"></div>
+            </div>
+          </div>
+        </details>
 
         <div class="panes" id="panes">
           <main class="centre">
@@ -7314,6 +7379,54 @@
         } catch (e) {
           setText("ins-tokens", "Not available", e.message);
           setText("ins-cost", "Not available", e.message);
+        }
+      }
+
+      const VALUE_POLL_MS = 60000;
+      const VALUE_DEFAULT_DAYS = 30;
+      function renderValueSummary(data) {
+        const card = $("value-summary-card");
+        if (!card) return;
+        if (!data || !data.configured || !data.totals) {
+          card.dataset.configured = "false";
+          card.hidden = true;
+          return;
+        }
+        const t = data.totals;
+        const days = data.window && data.window.days ? data.window.days : VALUE_DEFAULT_DAYS;
+        const roi =
+          typeof t.verified_roi_ratio === "number"
+            ? `${t.verified_roi_ratio.toFixed(2)}x`
+            : "N/A";
+        card.dataset.configured = "true";
+        card.hidden = false;
+        setText(
+          "val-summary-line",
+          `${days}d · Verified ${formatUSD(t.verified_monthly_usd)}/mo · Modeled ${formatUSD(t.modeled_monthly_usd)}/mo · Spend ${formatUSD(t.total_agent_cost_usd)} · ROI ${roi}`,
+        );
+        setText("val-modeled", `${formatUSD(t.modeled_monthly_usd)}/mo`);
+        setText("val-verified", `${formatUSD(t.verified_monthly_usd)}/mo`);
+        setText(
+          "val-verified-sub",
+          `${formatCount(t.runs_total)} runs · ${formatCount(t.findings_fixed)}/${formatCount(t.findings_total)} findings fixed`,
+        );
+        setText("val-spend", formatUSD(t.total_agent_cost_usd));
+        setText(
+          "val-spend-sub",
+          `LLM ${formatUSD(t.llm_cost_usd)} · Host ${formatUSD(t.estimated_host_cost_usd)}`,
+        );
+        setText("val-roi", roi);
+        setText("val-roi-sub", `Window-aligned (${days}d) · Verified only`);
+      }
+
+      async function fetchValueSummary() {
+        try {
+          const resp = await fetch("/api/value");
+          const data = await readBody(resp);
+          if (!resp.ok) return;
+          renderValueSummary(data);
+        } catch (_e) {
+          // Keep the optional value card hidden when the ledger endpoint is unreachable.
         }
       }
 
@@ -12331,6 +12444,7 @@
       checkStatus();
       pollChannels();
       fetchInsights();
+      fetchValueSummary();
       fetchScope();
       fetchEnvironment();
       fetchChatList();
@@ -12340,6 +12454,7 @@
       setInterval(pollChannels, CHANNELS_POLL_MS);
       setInterval(fetchChatList, CHAT_LIST_POLL_MS);
       setInterval(fetchInsights, INSIGHTS_POLL_MS);
+      setInterval(fetchValueSummary, VALUE_POLL_MS);
       setInterval(fetchScope, SCOPE_POLL_MS);
       setInterval(fetchEnvironment, ENVIRONMENT_POLL_MS);
       setInterval(fetchRelease, RELEASE_POLL_MS);
