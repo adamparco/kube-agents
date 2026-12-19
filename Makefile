@@ -248,6 +248,7 @@ PYTHON_TEST_FILES := $(sort \
 	$(wildcard admin_console/tests/test_*.py) \
 	$(wildcard agents/*/skills/*/scripts/test_*.py) \
 	$(wildcard agents/*/scripts/test_*.py) \
+	$(wildcard agents/platform/scripts/agentic/*/tests/test_*.py) \
 	$(wildcard agents/platform/scripts/fix_recipes/*/test_*.py) \
 	$(wildcard agents/*/defaults/plugins/*/test_*.py) \
 	$(wildcard agents/*/plugins/*/test_*.py) \
