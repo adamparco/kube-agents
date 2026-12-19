@@ -692,6 +692,12 @@ var knownPlatformSkills = []string{
 	"service-connectivity",
 	"workload-triage-scan",
 	"decision-memory",
+	"impact-advisor",
+	"conformance-auditor",
+	"cross-plane-investigator",
+	"change-impact-reviewer",
+	"declarative-transformer",
+	"economics-advisor",
 }
 
 var (

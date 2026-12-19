@@ -372,6 +372,14 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "pr-conversation",
         "version-control",
     ],
+    "Universal capability advisors": [
+        "change-impact-reviewer",
+        "conformance-auditor",
+        "cross-plane-investigator",
+        "declarative-transformer",
+        "economics-advisor",
+        "impact-advisor",
+    ],
 }
 
 # Cluster Agent skills are single-cluster runtime debugging/operations procedures

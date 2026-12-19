@@ -8240,6 +8240,36 @@
           cat: "gitops",
           desc: "Checks, records and recalls Git-backed operational decisions and incident lessons before opening pull requests.",
         },
+        {
+          name: "impact-advisor",
+          cat: "security",
+          desc: "Evaluates CVEs, security bulletins, OpenVEX statements, advisories and expiring certificates across the fleet with cited evidence.",
+        },
+        {
+          name: "conformance-auditor",
+          cat: "fleet",
+          desc: "Compares live clusters, GitOps reconcilers, policies, storage, add-ons and backups against declarative blueprints and intent.",
+        },
+        {
+          name: "cross-plane-investigator",
+          cat: "troubleshoot",
+          desc: "Investigates incidents across K8s, GKE, nodes, networking, IAM/WIF and GitOps using snapshots, timelines, routing and postmortems.",
+        },
+        {
+          name: "change-impact-reviewer",
+          cat: "lifecycle",
+          desc: "Assesses Terraform, KCC, Helm, Kustomize and gcloud changes for disruption risk and explains GKE maintenance policy precedence.",
+        },
+        {
+          name: "declarative-transformer",
+          cat: "gitops",
+          desc: "Produces staged dual-run migration PRs (Ingress to Gateway, Autopilot) and golden-path service onboarding bundles matching repo conventions.",
+        },
+        {
+          name: "economics-advisor",
+          cat: "scaling",
+          desc: "Analyses observability bill shock, working-set rightsizing, Extended-channel surcharges, CUDs and burst-aware accelerator waste in USD.",
+        },
       ];
 
       const SKILL_BY_NAME = Object.fromEntries(
