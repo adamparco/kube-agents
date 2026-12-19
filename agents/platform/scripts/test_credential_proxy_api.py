@@ -3019,7 +3019,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertTrue(lines[1].endswith(" rule=gcp.api.monitoring.timeseries-list"))
         # The policy still answers first: a refusal reads as a refusal, not an outage.
         with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            status, _, payload = self._json_request("/v1/gcp/compute.googleapis.com/compute/v1/projects/p/regions")
+            status, _, payload = self._json_request("/v1/gcp/storage.googleapis.com/storage/v1/b")
         self.assertEqual(403, status)
         self.assertEqual("gcp.api.host", payload["rule"])
 
@@ -3222,7 +3222,18 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
+            {
+                "monitoring",
+                "cloudtrace",
+                "container",
+                "logging",
+                "cloudbilling",
+                "hypercomputecluster",
+                "bigquery",
+                "gkebackup",
+                "compute",
+                "containeranalysis",
+            },
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)

@@ -122,6 +122,42 @@ HYPERCOMPUTE_TARGETS_GET_RULE = "gcp.api.hypercomputecluster.profiler-targets-ge
 HYPERCOMPUTE_SESSIONS_LIST_RULE = "gcp.api.hypercomputecluster.profiler-sessions-list"
 HYPERCOMPUTE_SESSIONS_GET_RULE = "gcp.api.hypercomputecluster.profiler-sessions-get"
 
+# Fleet query metadata reads (strictly read-only GET routes, no credentials or
+# signed download URLs). Resource id patterns forbid `/`, `:`, and leading `.`
+# so child paths, custom `:methods`, and dot segments stay refused.
+GKEBACKUP_HOST = "gkebackup.googleapis.com"
+GKEBACKUP_RESOURCE_ID = r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
+GKEBACKUP_BACKUP_PLANS_LIST_RULE = "gcp.api.gkebackup.backup-plans-list"
+GKEBACKUP_BACKUP_PLANS_GET_RULE = "gcp.api.gkebackup.backup-plans-get"
+GKEBACKUP_BACKUPS_LIST_RULE = "gcp.api.gkebackup.backups-list"
+GKEBACKUP_BACKUPS_GET_RULE = "gcp.api.gkebackup.backups-get"
+GKEBACKUP_RESTORE_PLANS_LIST_RULE = "gcp.api.gkebackup.restore-plans-list"
+GKEBACKUP_RESTORE_PLANS_GET_RULE = "gcp.api.gkebackup.restore-plans-get"
+GKEBACKUP_RESTORES_LIST_RULE = "gcp.api.gkebackup.restores-list"
+GKEBACKUP_RESTORES_GET_RULE = "gcp.api.gkebackup.restores-get"
+
+# Cloud Logging project sink names allow letters, digits, underscores (such as
+# `_Default` and `_Required`), hyphens, and interior dots, up to 100 chars.
+LOGGING_HOST = "logging.googleapis.com"
+LOGGING_SINK_ID = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}"
+LOGGING_SINKS_LIST_RULE = "gcp.api.logging.sinks-list"
+LOGGING_SINKS_GET_RULE = "gcp.api.logging.sinks-get"
+
+# Compute Engine regional commitment reads (no wildcard `-` or zone suffix;
+# instances, disks, serial ports, project metadata, and writes stay refused).
+COMPUTE_HOST = "compute.googleapis.com"
+COMPUTE_REGION = r"(?:u-)?[a-z]+-[a-z]+[0-9]{1,2}"
+COMPUTE_COMMITMENT_ID = r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?"
+COMPUTE_COMMITMENTS_AGGREGATED_LIST_RULE = "gcp.api.compute.commitments-aggregated-list"
+COMPUTE_COMMITMENTS_LIST_RULE = "gcp.api.compute.region-commitments-list"
+COMPUTE_COMMITMENTS_GET_RULE = "gcp.api.compute.region-commitments-get"
+
+# Container Analysis occurrence reads (vulnerability and attestation metadata).
+CONTAINERANALYSIS_HOST = "containeranalysis.googleapis.com"
+CONTAINERANALYSIS_OCCURRENCE_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+CONTAINERANALYSIS_OCCURRENCES_LIST_RULE = "gcp.api.containeranalysis.occurrences-list"
+CONTAINERANALYSIS_OCCURRENCES_GET_RULE = "gcp.api.containeranalysis.occurrences-get"
+
 # What a host may look like, in the table and in a request: a lower-case DNS
 # name with at least one dot. No scheme, no port, no path, no user info, no
 # percent-encoding. Exact-match at lookup. Public because the broker's handler
@@ -353,16 +389,30 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
     ),
     # One project's log entries, for the code-owned `gcloud logging read` callers
     # (fleet_stockout.py, compute_fleet_audit.py, the readiness report's audit_log.py): the same read
-    # without a `gcloud` start in the broker. The one POST the relay forwards;
-    # `entries:write`, `entries:tail`, `entries:copy`, sinks, exclusions and every
-    # other Logging path stay refused, and the body check holds the read to one
-    # `projects/<project>`.
+    # without a `gcloud` start in the broker. `entries:write`, `entries:tail`,
+    # `entries:copy`, exclusions, `POST .../sinks`, and every other Logging path
+    # stay refused, and the body check holds the read to one `projects/<project>`.
     ApiRoute(
-        "logging.googleapis.com",
+        LOGGING_HOST,
         API_BODY_METHOD,
         re.compile(r"^v2/entries:list$"),
         LOGGING_ENTRIES_LIST_RULE,
         body=check_logging_entries_list,
+    ),
+    # Project-scoped Cloud Logging sink metadata reads (destination, filter,
+    # writerIdentity, disabled). Folder, organization, billing-account sinks,
+    # and all mutating methods stay refused.
+    ApiRoute(
+        LOGGING_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v2/projects/{PROJECT}/sinks$"),
+        LOGGING_SINKS_LIST_RULE,
+    ),
+    ApiRoute(
+        LOGGING_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v2/projects/{PROJECT}/sinks/{LOGGING_SINK_ID}$"),
+        LOGGING_SINKS_GET_RULE,
     ),
     # Public Cloud Billing Catalog reads (`cloud_billing_pricing.py`, #5735):
     # the service catalogue and a service's public SKU list prices, for
@@ -472,6 +522,97 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         API_READ_METHOD,
         re.compile(rf"^{billing_export.BIGQUERY_API}/projects/{BILLING_JOB_PROJECT}/queries/{BILLING_JOB_ID}$"),
         BILLING_RESULTS_RULE,
+    ),
+    # Backup for GKE plan, backup, and restore metadata reads. Writes,
+    # volumeBackups, and custom methods such as `getBackupIndexDownloadUrl` stay refused.
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/backupPlans$"),
+        GKEBACKUP_BACKUP_PLANS_LIST_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/backupPlans/{GKEBACKUP_RESOURCE_ID}$"),
+        GKEBACKUP_BACKUP_PLANS_GET_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/backupPlans/{GKEBACKUP_RESOURCE_ID}/backups$"),
+        GKEBACKUP_BACKUPS_LIST_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/"
+            rf"backupPlans/{GKEBACKUP_RESOURCE_ID}/backups/{GKEBACKUP_RESOURCE_ID}$"
+        ),
+        GKEBACKUP_BACKUPS_GET_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/restorePlans$"),
+        GKEBACKUP_RESTORE_PLANS_LIST_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/restorePlans/{GKEBACKUP_RESOURCE_ID}$"),
+        GKEBACKUP_RESTORE_PLANS_GET_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/restorePlans/{GKEBACKUP_RESOURCE_ID}/restores$"),
+        GKEBACKUP_RESTORES_LIST_RULE,
+    ),
+    ApiRoute(
+        GKEBACKUP_HOST,
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/"
+            rf"restorePlans/{GKEBACKUP_RESOURCE_ID}/restores/{GKEBACKUP_RESOURCE_ID}$"
+        ),
+        GKEBACKUP_RESTORES_GET_RULE,
+    ),
+    # Compute Engine committed-use discount (CUD) commitment reads. All other
+    # Compute REST paths and mutating methods stay refused.
+    ApiRoute(
+        COMPUTE_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^compute/v1/projects/{PROJECT}/aggregated/commitments$"),
+        COMPUTE_COMMITMENTS_AGGREGATED_LIST_RULE,
+    ),
+    ApiRoute(
+        COMPUTE_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^compute/v1/projects/{PROJECT}/regions/{COMPUTE_REGION}/commitments$"),
+        COMPUTE_COMMITMENTS_LIST_RULE,
+    ),
+    ApiRoute(
+        COMPUTE_HOST,
+        API_READ_METHOD,
+        re.compile(
+            rf"^compute/v1/projects/{PROJECT}/regions/{COMPUTE_REGION}/commitments/{COMPUTE_COMMITMENT_ID}$"
+        ),
+        COMPUTE_COMMITMENTS_GET_RULE,
+    ),
+    # Container Analysis occurrence reads for vulnerability and image metadata.
+    ApiRoute(
+        CONTAINERANALYSIS_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/occurrences$"),
+        CONTAINERANALYSIS_OCCURRENCES_LIST_RULE,
+    ),
+    ApiRoute(
+        CONTAINERANALYSIS_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^v1/projects/{PROJECT}/occurrences/{CONTAINERANALYSIS_OCCURRENCE_ID}$"),
+        CONTAINERANALYSIS_OCCURRENCES_GET_RULE,
     ),
 )
 

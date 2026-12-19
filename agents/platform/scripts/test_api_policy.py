@@ -89,9 +89,9 @@ class RefusedHostsTest(unittest.TestCase):
                     self.assertEqual("gcp.api.host-refused", decision.rule_id)
 
     def test_an_unlisted_host_is_refused_as_unknown(self):
-        # Compute is a host no entry names; the refusal says so, and says it
+        # Storage is a host no entry names; the refusal says so, and says it
         # differently from the token endpoints.
-        decision = evaluate("GET", "compute.googleapis.com", "compute/v1/projects/kagents-dev/regions", "")
+        decision = evaluate("GET", "storage.googleapis.com", "storage/v1/b", "")
         self.assertFalse(decision.allowed)
         self.assertEqual("gcp.api.host", decision.rule_id)
         self.assertIn("API_READ_ROUTES", decision.message)
@@ -414,8 +414,19 @@ class LoggingEntriesListRouteTest(unittest.TestCase):
         self.assertIn(f"{ENTRIES_LIST_RULE} (POST)", message)
         self.assertIn("this GET path", message)
 
-    def test_no_logging_path_is_a_get_route(self):
-        for path in ("v2/projects/kagents-dev/sinks", "v2/projects/kagents-dev/logs", "v2/entries"):
+    def test_non_sink_logging_paths_are_refused_on_get(self):
+        for path in (
+            "v2/projects/kagents-dev/logs",
+            "v2/projects/kagents-dev/exclusions",
+            "v2/projects/kagents-dev/sinks/",
+            "v2/projects/kagents-dev/sinks/..bad",
+            "v2/projects/kagents-dev/sinks/s1/extra",
+            "v2/projects/kagents-dev/sinks/s1:update",
+            "v2/folders/123456/sinks",
+            "v2/organizations/123456/sinks",
+            "v2/billingAccounts/012345-6789AB-CDEF01/sinks",
+            "v2/entries",
+        ):
             with self.subTest(path=path):
                 decision = evaluate("GET", LOGGING, path, "")
                 self.assertFalse(decision.allowed)
@@ -890,6 +901,73 @@ class BillingExportRoutesTest(unittest.TestCase):
                 decision = api_policy.evaluate(method, self.HOST, self.JOBS, "")
                 self.assertFalse(decision.allowed)
                 self.assertEqual(api_policy.RULE_METHOD, decision.rule_id)
+
+class FleetMetadataReadRoutesTest(unittest.TestCase):
+    """Read-only metadata routes for Backup for GKE, Logging sinks, Compute CUDs, and Container Analysis."""
+
+    ALLOWED = (
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/-/backupPlans", api_policy.GKEBACKUP_BACKUP_PLANS_LIST_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/daily-plan", api_policy.GKEBACKUP_BACKUP_PLANS_GET_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/daily-plan/backups", api_policy.GKEBACKUP_BACKUPS_LIST_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/daily-plan/backups/bkp-1", api_policy.GKEBACKUP_BACKUPS_GET_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/restorePlans", api_policy.GKEBACKUP_RESTORE_PLANS_LIST_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/restorePlans/rp-1", api_policy.GKEBACKUP_RESTORE_PLANS_GET_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/restorePlans/rp-1/restores", api_policy.GKEBACKUP_RESTORES_LIST_RULE),
+        ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/restorePlans/rp-1/restores/r-1", api_policy.GKEBACKUP_RESTORES_GET_RULE),
+        (LOGGING, "v2/projects/kagents-dev/sinks", api_policy.LOGGING_SINKS_LIST_RULE),
+        (LOGGING, "v2/projects/kagents-dev/sinks/_Default", api_policy.LOGGING_SINKS_GET_RULE),
+        (LOGGING, "v2/projects/kagents-dev/sinks/audit-export.v1", api_policy.LOGGING_SINKS_GET_RULE),
+        ("compute.googleapis.com", "compute/v1/projects/kagents-dev/aggregated/commitments", api_policy.COMPUTE_COMMITMENTS_AGGREGATED_LIST_RULE),
+        ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions/us-central1/commitments", api_policy.COMPUTE_COMMITMENTS_LIST_RULE),
+        ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions/us-central1/commitments/cud-e2-1yr", api_policy.COMPUTE_COMMITMENTS_GET_RULE),
+        ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences", api_policy.CONTAINERANALYSIS_OCCURRENCES_LIST_RULE),
+        ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences/occ-123_a.b", api_policy.CONTAINERANALYSIS_OCCURRENCES_GET_RULE),
+    )
+
+    def test_allowed_routes_match_expected_rule_ids(self):
+        for host, path, rule_id in self.ALLOWED:
+            with self.subTest(host=host, path=path):
+                decision = evaluate("GET", host, path, "pageSize=25")
+                self.assertTrue(decision.allowed, decision.message)
+                self.assertEqual(rule_id, decision.rule_id)
+
+    def test_writes_are_refused_on_every_new_route(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            for host, path, _ in self.ALLOWED:
+                with self.subTest(method=method, host=host, path=path):
+                    decision = evaluate(method, host, path, "")
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual("gcp.api.method", decision.rule_id)
+
+    def test_neighbor_and_child_paths_are_refused(self):
+        cases = (
+            ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/p/backups/b/volumeBackups"),
+            ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/p/backups/b:getBackupIndexDownloadUrl"),
+            ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/operations"),
+            ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupChannels"),
+            ("gkebackup.googleapis.com", "v1/projects/kagents-dev/locations/us-central1/backupPlans/Upper"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/zones/us-central1-a/instances"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions/us-central1-a/commitments"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions/-/commitments"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/regions/us-central1/commitments/cud-1/extra"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/aggregated/instances"),
+            ("compute.googleapis.com", "compute/v1/projects/kagents-dev/global/commitments"),
+            ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/notes"),
+            ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences:batchCreate"),
+            ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences/.."),
+            ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences/occ-1/extra"),
+            ("containeranalysis.googleapis.com", "v1/projects/kagents-dev/occurrences/occ-1:getIamPolicy"),
+        )
+        for host, path in cases:
+            with self.subTest(host=host, path=path):
+                decision = evaluate("GET", host, path, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual("gcp.api.path", decision.rule_id)
+
+    def test_iam_host_remains_in_refused_hosts(self):
+        self.assertIn("iam.googleapis.com", REFUSED_HOSTS)
+
 
 if __name__ == "__main__":
     unittest.main()

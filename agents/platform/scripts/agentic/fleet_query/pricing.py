@@ -1,0 +1,360 @@
+"""Monthly/hourly USD estimator reusing `cloud_billing_pricing.py` when importable."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from . import InvalidQueryError
+from .cache import FileTTLCache
+
+try:
+    import cloud_billing_pricing as _cbp
+except ImportError:  # pragma: no cover - exercised only when sibling module is absent
+    _cbp = None
+
+CURRENCY_USD = "USD"
+DEFAULT_REGION = "us-central1"
+DEFAULT_MODE = "standard"
+MODE_STANDARD = "standard"
+MODE_AUTOPILOT = "autopilot"
+SUPPORTED_MODES = (MODE_STANDARD, MODE_AUTOPILOT)
+
+DEFAULT_TIER = "on-demand"
+TIER_ON_DEMAND = "on-demand"
+TIER_SPOT = "spot"
+SUPPORTED_TIERS = (TIER_ON_DEMAND, TIER_SPOT)
+
+DEFAULT_MACHINE_FAMILY = "e2"
+DEFAULT_RELEASE_CHANNEL = "regular"
+RELEASE_CHANNEL_EXTENDED = "extended"
+SUPPORTED_RELEASE_CHANNELS = ("rapid", "regular", "stable", RELEASE_CHANNEL_EXTENDED, "none")
+
+DEFAULT_HOURS_PER_MONTH = 730.0
+DEFAULT_PRICING_CACHE_TTL_SECONDS = 86_400.0
+CACHE_NAMESPACE_PRICING = "pricing-skus"
+AUTOPILOT_MIN_GIB_PER_CPU = 1.0
+AUTOPILOT_MAX_GIB_PER_CPU = 6.5
+ROUND_HOURLY_DIGITS = 4
+ROUND_MONTHLY_DIGITS = 2
+ROUND_RATE_DIGITS = 6
+ROUND_QTY_DIGITS = 4
+
+# Public GKE Extended release channel surcharge per cluster per hour (in addition
+# to the Standard cluster management fee).
+EXTENDED_CHANNEL_HOURLY_USD = 0.50
+STANDARD_MANAGEMENT_FEE_HOURLY_USD = 0.10
+FALLBACK_SOURCE_LABEL = "FALLBACK_PUBLIC_REFERENCE_ESTIMATE"
+PRICING_DISCLAIMER = (
+    "Public Cloud Billing Catalog list-price estimate in USD "
+    "(excludes negotiated discounts and committed-use discounts)."
+)
+
+# Transparent fallback us-central1 hourly rates used only if cloud_billing_pricing is unimportable.
+FALLBACK_US_CENTRAL1_RATES: dict[tuple[str, str, str], tuple[float, float]] = {
+    (MODE_STANDARD, DEFAULT_MACHINE_FAMILY, TIER_ON_DEMAND): (0.021811, 0.002924),
+    (MODE_STANDARD, DEFAULT_MACHINE_FAMILY, TIER_SPOT): (0.006543, 0.000877),
+    (MODE_AUTOPILOT, DEFAULT_MACHINE_FAMILY, TIER_ON_DEMAND): (0.044500, 0.0049225),
+    (MODE_AUTOPILOT, DEFAULT_MACHINE_FAMILY, TIER_SPOT): (0.013350, 0.00147675),
+}
+FALLBACK_REGION_MULTIPLIERS: dict[str, float] = {
+    "us-central1": 1.0,
+    "us-east1": 1.0,
+    "us-west1": 1.0,
+    "us-east4": 1.112,
+    "europe-west1": 1.10,
+    "europe-west4": 1.10,
+    "asia-east1": 1.16,
+}
+
+
+def pad_autopilot_ratio(cpu_cores: float, memory_gib: float) -> dict[str, Any]:
+    """Apply GKE Autopilot general-purpose CPU:memory ratio bounds (1:1 to 1:6.5)."""
+    if not (math.isfinite(cpu_cores) and math.isfinite(memory_gib)) or cpu_cores < 0 or memory_gib < 0:
+        raise InvalidQueryError("cpu_cores and memory_gib must be finite numbers >= 0")
+    billed_cpu = float(cpu_cores)
+    billed_mem = float(memory_gib)
+    if billed_cpu == 0.0 and billed_mem == 0.0:
+        return {
+            "requested_cpu_cores": 0.0,
+            "requested_memory_gib": 0.0,
+            "billed_cpu_cores": 0.0,
+            "billed_memory_gib": 0.0,
+            "cpu_padded_cores": 0.0,
+            "memory_padded_gib": 0.0,
+            "padded": False,
+            "min_gib_per_cpu": AUTOPILOT_MIN_GIB_PER_CPU,
+            "max_gib_per_cpu": AUTOPILOT_MAX_GIB_PER_CPU,
+            "effective_gib_per_cpu": 0.0,
+        }
+    if billed_mem < billed_cpu * AUTOPILOT_MIN_GIB_PER_CPU:
+        billed_mem = billed_cpu * AUTOPILOT_MIN_GIB_PER_CPU
+    elif billed_cpu == 0.0 or billed_mem > billed_cpu * AUTOPILOT_MAX_GIB_PER_CPU:
+        billed_cpu = billed_mem / AUTOPILOT_MAX_GIB_PER_CPU
+    cpu_pad = max(0.0, billed_cpu - float(cpu_cores))
+    mem_pad = max(0.0, billed_mem - float(memory_gib))
+    ratio = billed_mem / billed_cpu if billed_cpu > 0 else 0.0
+    return {
+        "requested_cpu_cores": round(float(cpu_cores), ROUND_QTY_DIGITS),
+        "requested_memory_gib": round(float(memory_gib), ROUND_QTY_DIGITS),
+        "billed_cpu_cores": round(billed_cpu, ROUND_QTY_DIGITS),
+        "billed_memory_gib": round(billed_mem, ROUND_QTY_DIGITS),
+        "cpu_padded_cores": round(cpu_pad, ROUND_QTY_DIGITS),
+        "memory_padded_gib": round(mem_pad, ROUND_QTY_DIGITS),
+        "padded": cpu_pad > 0.0 or mem_pad > 0.0,
+        "min_gib_per_cpu": AUTOPILOT_MIN_GIB_PER_CPU,
+        "max_gib_per_cpu": AUTOPILOT_MAX_GIB_PER_CPU,
+        "effective_gib_per_cpu": round(ratio, ROUND_QTY_DIGITS),
+    }
+
+
+def calculate_extended_channel_surcharge(
+    clusters: int,
+    *,
+    hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
+    hourly_rate_usd: float = EXTENDED_CHANNEL_HOURLY_USD,
+) -> dict[str, Any]:
+    """Compute the GKE Extended release channel surcharge for *clusters*."""
+    if clusters < 0:
+        raise InvalidQueryError("clusters must be >= 0")
+    if not math.isfinite(hours_per_month) or hours_per_month <= 0:
+        raise InvalidQueryError("hours_per_month must be > 0")
+    if not math.isfinite(hourly_rate_usd) or hourly_rate_usd < 0:
+        raise InvalidQueryError("hourly_rate_usd must be >= 0")
+    hourly = clusters * hourly_rate_usd
+    monthly = hourly * hours_per_month
+    return {
+        "clusters": clusters,
+        "hourly_rate_usd": round(hourly_rate_usd, ROUND_HOURLY_DIGITS),
+        "hourly_usd": round(hourly, ROUND_HOURLY_DIGITS),
+        "monthly_usd": round(monthly, ROUND_MONTHLY_DIGITS),
+    }
+
+
+def _resolve_rates_via_cbp(
+    *,
+    region: str,
+    mode: str,
+    tier: str,
+    machine_family: str,
+    skus_json: str,
+    offline: bool,
+    require_live: bool,
+    cache: FileTTLCache,
+    session: Any,
+) -> tuple[str, float, float, str, str, float]:
+    assert _cbp is not None
+    cache_key = ""
+    if cache.enabled and not skus_json and session is None:
+        cache_key = cache.make_key(CACHE_NAMESPACE_PRICING, {"region": region, "offline": offline})
+        hit, cached = cache.get(cache_key)
+        if hit and isinstance(cached, dict) and isinstance(cached.get("skus"), list):
+            catalog = _cbp.extract_catalog_rates(cached["skus"], region, str(cached.get("source", "")))
+        else:
+            catalog = None
+    else:
+        catalog = None
+
+    if catalog is None:
+        try:
+            active_session = session
+            if (
+                active_session is None
+                and cache.enabled
+                and not skus_json
+                and not offline
+                and _cbp._broker_relay_configured()
+            ):
+                import credential_proxy_client
+
+                try:
+                    active_session = credential_proxy_client.ApiSession()
+                except Exception:
+                    if require_live:
+                        raise
+                    active_session = None
+
+            if active_session is not None and cache.enabled and not skus_json:
+                compute_id, gke_id = _cbp.resolve_catalog_service_ids(active_session)
+                skus = [
+                    *_cbp.fetch_service_skus(active_session, compute_id),
+                    *_cbp.fetch_service_skus(active_session, gke_id),
+                ]
+                catalog = _cbp.extract_catalog_rates(skus, region, _cbp.PRICING_SOURCE_CATALOG_LIVE)
+                key = cache_key or cache.make_key(CACHE_NAMESPACE_PRICING, {"region": region, "offline": False})
+                cache.set(key, {"source": _cbp.PRICING_SOURCE_CATALOG_LIVE, "skus": skus})
+            else:
+                catalog = _cbp.resolve_regional_catalog(
+                    region,
+                    skus_json=skus_json,
+                    require_live=require_live,
+                    offline=offline,
+                    session=active_session,
+                )
+        except _cbp.PricingError as exc:
+            raise InvalidQueryError(str(exc)) from exc
+
+    if mode == MODE_AUTOPILOT:
+        cpu_key = (tier, _cbp.RESOURCE_AUTOPILOT_CPU)
+        ram_key = (tier, _cbp.RESOURCE_AUTOPILOT_RAM)
+        if cpu_key not in catalog.autopilot_rates or ram_key not in catalog.autopilot_rates:
+            raise InvalidQueryError(f"Missing Autopilot {tier} SKU rates for region {region!r}")
+        cpu_sku = catalog.autopilot_rates[cpu_key]
+        ram_sku = catalog.autopilot_rates[ram_key]
+    else:
+        cpu_key = (machine_family, tier, _cbp.RESOURCE_CPU)
+        ram_key = (machine_family, tier, _cbp.RESOURCE_RAM)
+        if cpu_key not in catalog.vm_rates or ram_key not in catalog.vm_rates:
+            raise InvalidQueryError(
+                f"Missing Standard {machine_family} {tier} SKU rates for region {region!r}"
+            )
+        cpu_sku = catalog.vm_rates[cpu_key]
+        ram_sku = catalog.vm_rates[ram_key]
+
+    mgmt_sku = catalog.gke_tier_rates.get(_cbp.RESOURCE_GKE_STANDARD_FEE)
+    mgmt_rate = mgmt_sku.hourly_usd if mgmt_sku is not None else STANDARD_MANAGEMENT_FEE_HOURLY_USD
+    return (
+        catalog.pricing_source,
+        cpu_sku.hourly_usd,
+        ram_sku.hourly_usd,
+        cpu_sku.sku_id,
+        ram_sku.sku_id,
+        mgmt_rate,
+    )
+
+
+def _resolve_rates_fallback(region: str, mode: str, tier: str, machine_family: str) -> tuple[str, float, float, str, str, float]:
+    multiplier = FALLBACK_REGION_MULTIPLIERS.get(region)
+    if multiplier is None:
+        supported = ", ".join(sorted(FALLBACK_REGION_MULTIPLIERS))
+        raise InvalidQueryError(f"Unsupported fallback region {region!r}; supported: {supported}")
+    family_key = DEFAULT_MACHINE_FAMILY if mode == MODE_AUTOPILOT else machine_family
+    pair = FALLBACK_US_CENTRAL1_RATES.get((mode, family_key, tier))
+    if pair is None:
+        raise InvalidQueryError(
+            f"Unsupported fallback combination mode={mode!r} family={machine_family!r} tier={tier!r}"
+        )
+    return (
+        FALLBACK_SOURCE_LABEL,
+        pair[0] * multiplier,
+        pair[1] * multiplier,
+        f"FALLBACK-{mode.upper()}-{family_key.upper()}-{tier.upper()}-CPU",
+        f"FALLBACK-{mode.upper()}-{family_key.upper()}-{tier.upper()}-RAM",
+        STANDARD_MANAGEMENT_FEE_HOURLY_USD,
+    )
+
+
+def estimate_price(
+    *,
+    cpu_cores: float,
+    memory_gib: float,
+    region: str = DEFAULT_REGION,
+    mode: str = DEFAULT_MODE,
+    tier: str = DEFAULT_TIER,
+    machine_family: str = DEFAULT_MACHINE_FAMILY,
+    release_channel: str = DEFAULT_RELEASE_CHANNEL,
+    clusters: int = 1,
+    include_management_fee: bool = False,
+    hours_per_month: float = DEFAULT_HOURS_PER_MONTH,
+    skus_json: str = "",
+    offline: bool = False,
+    require_live: bool = False,
+    cache_dir: str | None = None,
+    cache_ttl: float = DEFAULT_PRICING_CACHE_TTL_SECONDS,
+    session: Any = None,
+) -> dict[str, Any]:
+    """Estimate hourly and monthly USD compute cost for GKE Standard or Autopilot workloads."""
+    norm_region = region.strip().lower()
+    norm_mode = mode.strip().lower()
+    norm_tier = tier.strip().lower()
+    norm_family = machine_family.strip().lower()
+    norm_channel = release_channel.strip().lower()
+
+    if norm_mode not in SUPPORTED_MODES:
+        raise InvalidQueryError(f"Unsupported --mode {mode!r}; expected one of {SUPPORTED_MODES}")
+    if norm_tier not in SUPPORTED_TIERS:
+        raise InvalidQueryError(f"Unsupported --tier {tier!r}; expected one of {SUPPORTED_TIERS}")
+    if norm_channel not in SUPPORTED_RELEASE_CHANNELS:
+        raise InvalidQueryError(
+            f"Unsupported --release-channel {release_channel!r}; expected one of {SUPPORTED_RELEASE_CHANNELS}"
+        )
+    if not (math.isfinite(cpu_cores) and math.isfinite(memory_gib)) or cpu_cores < 0 or memory_gib < 0:
+        raise InvalidQueryError("--cpu-cores and --memory-gib must be finite numbers >= 0")
+    if cpu_cores == 0 and memory_gib == 0 and norm_channel != RELEASE_CHANNEL_EXTENDED and not include_management_fee:
+        raise InvalidQueryError("At least one of --cpu-cores or --memory-gib must be > 0")
+    if clusters < 0:
+        raise InvalidQueryError("--clusters must be >= 0")
+    if not math.isfinite(hours_per_month) or hours_per_month <= 0:
+        raise InvalidQueryError("--hours-per-month must be > 0")
+
+    cache = FileTTLCache(cache_dir, default_ttl_seconds=cache_ttl)
+    if _cbp is not None:
+        source, cpu_rate, ram_rate, cpu_sku_id, ram_sku_id, mgmt_rate = _resolve_rates_via_cbp(
+            region=norm_region,
+            mode=norm_mode,
+            tier=norm_tier,
+            machine_family=norm_family,
+            skus_json=skus_json,
+            offline=offline,
+            require_live=require_live,
+            cache=cache,
+            session=session,
+        )
+    else:
+        source, cpu_rate, ram_rate, cpu_sku_id, ram_sku_id, mgmt_rate = _resolve_rates_fallback(
+            norm_region, norm_mode, norm_tier, norm_family
+        )
+
+    padding: dict[str, Any] | None = None
+    if norm_mode == MODE_AUTOPILOT:
+        padding = pad_autopilot_ratio(cpu_cores, memory_gib)
+        billed_cpu = float(padding["billed_cpu_cores"])
+        billed_mem = float(padding["billed_memory_gib"])
+    else:
+        billed_cpu = float(cpu_cores)
+        billed_mem = float(memory_gib)
+
+    compute_hourly = (billed_cpu * cpu_rate) + (billed_mem * ram_rate)
+    compute_monthly = compute_hourly * hours_per_month
+
+    mgmt_hourly = (clusters * mgmt_rate) if include_management_fee else 0.0
+    mgmt_monthly = mgmt_hourly * hours_per_month
+
+    extended_clusters = clusters if norm_channel == RELEASE_CHANNEL_EXTENDED else 0
+    extended = calculate_extended_channel_surcharge(extended_clusters, hours_per_month=hours_per_month)
+
+    total_hourly = compute_hourly + mgmt_hourly + float(extended["hourly_usd"])
+    total_monthly = compute_monthly + mgmt_monthly + float(extended["monthly_usd"])
+
+    breakdown: dict[str, Any] = {
+        "region": norm_region,
+        "mode": norm_mode,
+        "tier": norm_tier,
+        "machine_family": None if norm_mode == MODE_AUTOPILOT else norm_family,
+        "release_channel": norm_channel,
+        "hours_per_month": hours_per_month,
+        "requested_cpu_cores": round(float(cpu_cores), ROUND_QTY_DIGITS),
+        "requested_memory_gib": round(float(memory_gib), ROUND_QTY_DIGITS),
+        "billed_cpu_cores": round(billed_cpu, ROUND_QTY_DIGITS),
+        "billed_memory_gib": round(billed_mem, ROUND_QTY_DIGITS),
+        "cpu_hourly_rate_usd": round(cpu_rate, ROUND_RATE_DIGITS),
+        "memory_gib_hourly_rate_usd": round(ram_rate, ROUND_RATE_DIGITS),
+        "cpu_sku_id": cpu_sku_id,
+        "memory_sku_id": ram_sku_id,
+        "compute_hourly_usd": round(compute_hourly, ROUND_HOURLY_DIGITS),
+        "compute_monthly_usd": round(compute_monthly, ROUND_MONTHLY_DIGITS),
+        "management_fee_hourly_usd": round(mgmt_hourly, ROUND_HOURLY_DIGITS),
+        "management_fee_monthly_usd": round(mgmt_monthly, ROUND_MONTHLY_DIGITS),
+        "extended_channel_surcharge": extended,
+        "disclaimer": _cbp.PRICING_LABEL_DISCLAIMER if _cbp is not None else PRICING_DISCLAIMER,
+    }
+    if padding is not None:
+        breakdown["autopilot_ratio_padding"] = padding
+
+    return {
+        "monthly_usd": round(total_monthly, ROUND_MONTHLY_DIGITS),
+        "hourly_usd": round(total_hourly, ROUND_HOURLY_DIGITS),
+        "currency": CURRENCY_USD,
+        "source": source,
+        "breakdown": breakdown,
+    }
