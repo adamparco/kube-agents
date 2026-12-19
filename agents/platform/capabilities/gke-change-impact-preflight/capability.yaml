@@ -1,0 +1,54 @@
+schema: kube-agents.capability/v1
+name: gke-change-impact-preflight
+version: 1
+kind: preflight
+title: GKE Change Impact Preflight
+description: >-
+  Classify disruption and blast radius for Terraform, OpenTofu, Config Connector
+  (KCC), and gcloud GKE changes before merging or running them, and provide safe
+  staged rollout steps.
+skill: change-impact-reviewer
+references:
+  - references/gke-disruption-rules.md
+triggers:
+  chat: true
+  pr: true
+  events: []
+scope:
+  default: pr
+  allow_override: true
+criteria:
+  fail_closed_on_unknown: true
+  require_staged_rollout_for_disruptive: true
+  default_upgrade_strategy_recommendation: blue-green-or-surge
+  max_findings: 50
+criteria_bounds:
+  fail_closed_on_unknown:
+    type: bool
+    locked: true
+    description: Unknown resources, fields, or CLI flags must never downgrade to in-place.
+  max_findings:
+    type: int
+    min: 1
+    max: 200
+red_lines:
+  - id: read-only-infrastructure
+    description: Never mutate live clusters or GCP resources, and never run apply or mutating gcloud commands.
+  - id: fail-closed-on-unknown
+    description: Never classify an unknown resource type, field, provider schema, or CLI flag as in-place; return unknown.
+  - id: cite-command-receipts
+    description: Every disruption verdict and blast-radius claim must cite a command receipt, rendered diff, or authoritative schema.
+  - id: no-secret-exfiltration
+    description: Never emit raw Kubernetes Secret data, tokens, private keys, or inline credentials.
+verification:
+  mode: pre-pr
+  require_receipts: true
+  invariants:
+    - type: no_secret_values
+    - type: pdb_allows_disruption
+risk_tier: low
+tools_required:
+  - verify
+  - fleet_query
+  - developer_knowledge
+  - gke
