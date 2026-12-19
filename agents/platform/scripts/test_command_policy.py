@@ -4278,3 +4278,37 @@ class RecommenderCommandPolicyTest(unittest.TestCase):
             with self.subTest(out_of_scope=argv):
                 with self.assertRaises(task_confinement.ConfinementRefusal):
                     task_confinement.confine(argv, None, target)
+
+
+class IamServiceAccountPolicyReadTest(unittest.TestCase):
+    """`iam service-accounts get-iam-policy` is allowed; every sibling write/key verb stays refused."""
+
+    SA = "app@my-project.iam.gserviceaccount.com"
+
+    def test_get_iam_policy_is_allowed(self):
+        for argv in (
+            ["gcloud", "iam", "service-accounts", "get-iam-policy", self.SA],
+            ["gcloud", "iam", "service-accounts", "get-iam-policy", self.SA, "--project=my-project", "--format=json"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, decision.message)
+
+    def test_sibling_iam_service_account_verbs_stay_refused(self):
+        for argv in (
+            ["gcloud", "iam", "service-accounts", "set-iam-policy", self.SA, "policy.json"],
+            ["gcloud", "iam", "service-accounts", "add-iam-policy-binding", self.SA, "--role=roles/viewer", "--member=user:a@b"],
+            ["gcloud", "iam", "service-accounts", "remove-iam-policy-binding", self.SA, "--role=roles/viewer", "--member=user:a@b"],
+            ["gcloud", "iam", "service-accounts", "keys", "create", "k.json", f"--iam-account={self.SA}"],
+            ["gcloud", "iam", "service-accounts", "keys", "list", f"--iam-account={self.SA}"],
+            ["gcloud", "iam", "service-accounts", "keys", "delete", "abc", f"--iam-account={self.SA}"],
+            ["gcloud", "iam", "service-accounts", "create", "new-sa"],
+            ["gcloud", "iam", "service-accounts", "delete", self.SA],
+            ["gcloud", "iam", "service-accounts", "sign-blob", "in", "out", f"--iam-account={self.SA}"],
+            ["gcloud", "iam", "service-accounts", "sign-jwt", "in", "out", f"--iam-account={self.SA}"],
+            ["gcloud", "iam", "service-accounts", "list"],
+            ["gcloud", "beta", "iam", "service-accounts", "get-iam-policy", self.SA],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"unexpectedly allowed: {argv}")
