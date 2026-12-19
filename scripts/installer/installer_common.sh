@@ -108,6 +108,10 @@ readonly SCOPE_MAX_PROJECTS_DEFAULT=100
 # apply, rather than in the Helm render. The chart's values.schema.json and the
 # composition's litellm_budget validation carry the same floor.
 readonly LITELLM_BUDGET_MIN_USD="0.01"
+# Pattern matching a zero spend ceiling (0, 0.0, 00, ...), meaning no ceiling.
+readonly LITELLM_BUDGET_ZERO_PATTERN='^0+(\.0+)?$'
+# Example daily spend ceiling shown in the unlimited-budget install warning.
+readonly LITELLM_BUDGET_EXAMPLE_USD="25"
 
 # ─── Data volume size ─────────────────────────────
 # The largest PLATFORM_AGENT_STORAGE_SIZE, in Mi: 64Ti, the largest persistent
@@ -1058,6 +1062,29 @@ is_non_negative_decimal() {
 # unit of s, m, h, d, w or mo, the chart's litellm.budget.period.
 is_valid_litellm_budget_period() {
   [[ "${1:-}" =~ ^[1-9][0-9]*(s|m|h|d|w|mo)$ ]]
+}
+
+# Non-blocking install-time warning when the resolved gateway spend ceiling is
+# zero (unset, empty, 0, or 0.0). Names the install.env keys (no CLI flag
+# exists); when $2 is truthy (an interactive install.sh run), prints a short
+# tip pointing at INSTALL_ENV_FILE. Never refuses.
+warn_litellm_budget_unset() {
+  local budget_usd="${1:-$DEFAULT_LITELLM_BUDGET_USD}"
+  local interactive_tip="${2:-false}"
+  if [[ ! "$budget_usd" =~ $LITELLM_BUDGET_ZERO_PATTERN ]]; then
+    return 0
+  fi
+  print_warning "Gateway spend ceiling is off (LITELLM_BUDGET_USD=${budget_usd}; unlimited model spend). Set LITELLM_BUDGET_USD=<usd> (for example, LITELLM_BUDGET_USD=${LITELLM_BUDGET_EXAMPLE_USD}) in install.env for a daily cap (LITELLM_BUDGET_PERIOD defaults to ${DEFAULT_LITELLM_BUDGET_PERIOD}; no CLI flag)."
+  if is_truthy "$interactive_tip"; then
+    print_info "Tip: to set a daily cap before provisioning, choose 'n' at confirmation, set LITELLM_BUDGET_USD=${LITELLM_BUDGET_EXAMPLE_USD} in ${INSTALL_ENV_FILE:-install.env}, and re-run ./install.sh (or export LITELLM_BUDGET_USD=${LITELLM_BUDGET_EXAMPLE_USD} on a fresh install)."
+  fi
+  return 0
+}
+
+# warn_litellm_budget_unset on LITELLM_BUDGET_USD from the environment; $1 is
+# forwarded as the interactive-tip flag.
+warn_litellm_budget_unset_from_env() {
+  warn_litellm_budget_unset "${LITELLM_BUDGET_USD:-$DEFAULT_LITELLM_BUDGET_USD}" "${1:-false}"
 }
 
 # LITELLM_REDACTION_IP_ACTION: what the gateway does with IP literals, the
@@ -6295,7 +6322,7 @@ write_tfvars_from_state() {
     return 1
   fi
   local litellm_budget_on="false"
-  if [[ ! "$litellm_budget_usd" =~ ^0+(\.0+)?$ ]]; then
+  if [[ ! "$litellm_budget_usd" =~ $LITELLM_BUDGET_ZERO_PATTERN ]]; then
     litellm_budget_on="true"
     # Below the floor the chart's per-replica share rounds to nothing and its
     # render refuses the value at helm_release apply; refused here instead.
