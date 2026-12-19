@@ -1,0 +1,33 @@
+# Declarative cluster golden-path baseline using the `kube-agents.blueprint/v1` format.
+# Can be checked directly against live or exported cluster JSON via `blueprint-diff`.
+schema: kube-agents.blueprint/v1
+version: 1
+name: example-golden-path
+description: Recommended Autopilot cluster defaults with environment overrides.
+defaults:
+  autopilot.enabled: true
+  releaseChannel.channel: REGULAR
+  privateClusterConfig.enablePrivateNodes: true
+  masterAuthorizedNetworksConfig.privateEndpointEnforcementEnabled: true
+  networkConfig.datapathProvider: ADVANCED_DATAPATH
+  networkConfig.dnsConfig.clusterDns: CLOUD_DNS
+  verticalPodAutoscaling.enabled: true
+  shieldedNodes.enabled: true
+  nodeConfig.shieldedInstanceConfig.enableSecureBoot: true
+  nodeConfig.workloadMetadataConfig.mode: GKE_METADATA
+required_fields:
+  - releaseChannel.channel
+  - privateClusterConfig.enablePrivateNodes
+  - networkConfig.datapathProvider
+cohorts:
+  - name: development
+    match:
+      env: dev
+    set:
+      releaseChannel.channel: RAPID
+  - name: production
+    match:
+      env: prod
+    set:
+      releaseChannel.channel: REGULAR
+      masterAuthorizedNetworksConfig.privateEndpointEnforcementEnabled: true

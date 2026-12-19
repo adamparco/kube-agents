@@ -1,0 +1,37 @@
+# Declarative fleet baseline evaluated by `agentic.capabilities blueprint-diff`.
+# Cohorts apply in order; later matching cohorts override earlier ones and `defaults`.
+schema: kube-agents.blueprint/v1
+version: 1
+name: example-fleet-blueprint
+description: Baseline cluster posture across Autopilot and Standard cohorts.
+defaults:
+  releaseChannel.channel: REGULAR
+  networkConfig.datapathProvider: ADVANCED_DATAPATH
+  shieldedNodes.enabled: true
+  privateClusterConfig.enablePrivateNodes: true
+required_fields:
+  - releaseChannel.channel
+  - shieldedNodes.enabled
+cohorts:
+  - name: autopilot-clusters
+    match:
+      autopilot: true
+    set:
+      autopilot.enabled: true
+      networkConfig.datapathProvider: ADVANCED_DATAPATH
+  - name: standard-clusters
+    match:
+      autopilot: false
+    set:
+      nodeConfig.workloadMetadataConfig.mode: GKE_METADATA
+      nodeConfig.shieldedInstanceConfig.enableSecureBoot: true
+  - name: dev-environment
+    match:
+      env: dev
+    set:
+      releaseChannel.channel: RAPID
+  - name: prod-environment
+    match:
+      env: prod
+    set:
+      releaseChannel.channel: STABLE

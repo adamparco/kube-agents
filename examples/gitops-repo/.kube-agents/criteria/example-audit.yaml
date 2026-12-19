@@ -1,0 +1,14 @@
+# Example repository criteria overlay for a capability pack named `example-audit`.
+# Overlays are validated against the pack's `criteria_bounds` and may never set `red_lines`.
+schema: kube-agents.criteria/v1
+pack: example-audit
+criteria:
+  include_informational: false
+  max_findings: 25
+  severity_floor: warning
+  ignore_namespaces:
+    - kube-system
+    - kube-public
+audit:
+  reason: Keep initial audit output focused on warning and critical findings outside system namespaces.
+  updated_at: "2026-01-15T00:00:00Z"
