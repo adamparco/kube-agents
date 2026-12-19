@@ -1,0 +1,85 @@
+schema: kube-agents.capability/v1
+name: gitops-policy-health
+version: 1
+kind: audit
+title: GitOps, Policy, and Quota Health Audit
+description: >-
+  Audit Argo CD Applications, Flux Kustomizations and HelmReleases, Config Sync
+  syncers, Gatekeeper and Kyverno policy violations, fail-closed system
+  namespace traps, ResourceQuota and LimitRange gaps, and managedFields
+  overwrite loops.
+skill: conformance-auditor
+references:
+  - references/gitops-policy.md
+triggers:
+  chat: true
+  schedule:
+    cron: "30 6 * * *"
+    enabled: false
+  events:
+    - kind: drift
+      severity_min: warning
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  quota_usage_warn_pct: 85
+  quota_usage_crit_pct: 95
+  require_resource_quota: true
+  require_limit_range: true
+  check_managed_fields_loops: true
+  loop_window_minutes: 60
+  flag_fail_closed_system_namespaces: true
+  system_namespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+    - gke-system
+    - gmp-system
+    - gke-gmp-system
+    - config-management-system
+    - gatekeeper-system
+    - kyverno
+  ignore_namespaces: []
+  max_findings: 50
+  severity_floor: warning
+criteria_bounds:
+  quota_usage_warn_pct:
+    type: number
+    min: 50
+    max: 99
+  quota_usage_crit_pct:
+    type: number
+    min: 60
+    max: 100
+  loop_window_minutes:
+    type: int
+    min: 5
+    max: 1440
+  max_findings:
+    type: int
+    min: 1
+    max: 500
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live cluster resources; propose changes only as repo-native PRs.
+  - id: cite-command-receipts
+    description: Every finding must cite a command receipt, snapshot, or inspected workspace file.
+  - id: no-credential-exfiltration
+    description: Never read raw Secret data or emit credentials.
+  - id: protect-system-namespaces
+    description: Never recommend fail-closed admission policies or constraints without excluding kube-system and platform system namespaces.
+  - id: declared-contract-only
+    description: Evaluate against declared GitOps, policy, and quota contracts rather than blind peer majority.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger

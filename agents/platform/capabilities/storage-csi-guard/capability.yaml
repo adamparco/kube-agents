@@ -1,0 +1,79 @@
+schema: kube-agents.capability/v1
+name: storage-csi-guard
+version: 1
+kind: audit
+title: Storage and CSI Hygiene Audit
+description: >-
+  Audit PVCs, PVs, StorageClasses, VolumeAttachments, and pod volume mounts for
+  capacity saturation, slow recursive fsGroup mounts, WaitForFirstConsumer zone
+  mismatches, StatefulSet volumeClaimTemplates resize drift, stuck attachments,
+  and Hyperdisk or GCS FUSE mismatches.
+skill: conformance-auditor
+references:
+  - references/storage-csi.md
+triggers:
+  chat: true
+  schedule:
+    cron: "45 6 * * *"
+    enabled: false
+  events:
+    - kind: k8s-event
+      reasons:
+        - FailedAttachVolume
+        - FailedMount
+        - FailedProvisioning
+        - VolumeResizeFailed
+        - FileSystemResizeFailed
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  pvc_usage_warn_pct: 85
+  pvc_usage_crit_pct: 95
+  attachment_stuck_minutes: 2
+  check_fsgroup_recursive_mount: true
+  check_wait_for_first_consumer: true
+  check_statefulset_vct_drift: true
+  check_hyperdisk_gcsfuse: true
+  ignore_namespaces: []
+  max_findings: 50
+  severity_floor: warning
+criteria_bounds:
+  pvc_usage_warn_pct:
+    type: number
+    min: 50
+    max: 99
+  pvc_usage_crit_pct:
+    type: number
+    min: 60
+    max: 100
+  attachment_stuck_minutes:
+    type: int
+    min: 1
+    max: 120
+  max_findings:
+    type: int
+    min: 1
+    max: 500
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live PVCs, PVs, pods, or StatefulSets; propose changes only as repo-native PRs.
+  - id: cite-command-receipts
+    description: Every finding must cite audit_storage.py output, a fleet_query/kubectl receipt, or an inspected workspace file.
+  - id: no-credential-exfiltration
+    description: Never read raw Secret data or emit credentials.
+  - id: no-destructive-volume-recreate
+    description: Never delete PVCs or cascade-delete StatefulSets to resolve resize or zone drift; require verified backups and explicit human approval before any destructive step.
+snapshot: drift-default
+verification:
+  mode: advisory
+  require_receipts: true
+  invariants: []
+risk_tier: low
+tools_required:
+  - audit_storage
+  - fleet_query
+  - capabilities
+  - verify
+  - ledger
