@@ -553,7 +553,7 @@ func TestJoinRoutesEachRecordToItsOwnCluster(t *testing.T) {
 	getterB := &stubGetter{obj: managedFieldsObject(entry("kubectl-edit", "Update", "", `{"f:spec":{}}`, nil))}
 
 	j := newJoiner(map[clusterIdentity]objectGetter{a: getterA, b: getterB}, nil, nil, nil,
-		func(context.Context, DriftEvent) {})
+		func(context.Context, DriftEvent) error { return nil })
 
 	recordA := joinRecord()
 	recordB := joinRecord()
@@ -583,7 +583,7 @@ func TestJoinRoutesEachRecordToItsOwnCluster(t *testing.T) {
 func TestJoinRefusesAPartialIdentityEvenWhenItIsAKey(t *testing.T) {
 	partial := clusterIdentity{Project: "example-project"}
 	getter := &stubGetter{obj: managedFieldsObject()}
-	j := newJoiner(map[clusterIdentity]objectGetter{partial: getter}, nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(map[clusterIdentity]objectGetter{partial: getter}, nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	record := joinRecord()
 	record.Location = ""
@@ -605,7 +605,7 @@ func TestJoinRefusesAPartialIdentityEvenWhenItIsAKey(t *testing.T) {
 }
 
 func TestUnreachableClustersNamesThemMostFrequentFirst(t *testing.T) {
-	j := newJoiner(nil, nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(nil, nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	record := joinRecord()
 	j.Handle(context.Background(), record)
@@ -630,7 +630,7 @@ func TestUnreachableClustersNamesThemMostFrequentFirst(t *testing.T) {
 // clusters the join could not read would send an operator to look for a
 // credential a cluster already has.
 func TestUnreachableClustersExcludesTheClustersTheJoinReached(t *testing.T) {
-	j := newJoiner(joinSet(&stubGetter{err: errors.New("forbidden")}), nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(joinSet(&stubGetter{err: errors.New("forbidden")}), nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 	j.Handle(context.Background(), joinRecord())
 
 	if got := j.Counts().Failed; got != 1 {
@@ -646,7 +646,7 @@ func TestUnreachableClustersExcludesTheClustersTheJoinReached(t *testing.T) {
 // behaviour as classify.go's principal list: a cluster already counted keeps
 // counting past the cap, and only a new name folds into the overflow bucket.
 func TestUnreachableClustersCapsTheNameSet(t *testing.T) {
-	j := newJoiner(nil, nil, nil, nil, func(context.Context, DriftEvent) {})
+	j := newJoiner(nil, nil, nil, nil, func(context.Context, DriftEvent) error { return nil })
 
 	record := joinRecord()
 	for i := 0; i < maxUnreachableClusters; i++ {
