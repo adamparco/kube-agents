@@ -1,0 +1,95 @@
+schema: kube-agents.capability/v1
+name: working-set-rightsizing
+version: 1
+kind: optimizer
+title: Working-Set Workload Rightsizing
+description: Rightsize workload CPU and memory requests using 7-14 day working-set memory p95 (excluding evictable page cache) and 1-minute CPU burst peaks, honoring HPA, KEDA, Guaranteed QoS, Autopilot ratio padding, and intent.yaml.
+skill: economics-advisor
+references:
+  - references/rightsizing-rules.md
+triggers:
+  chat: true
+  schedule:
+    cron: "30 9 * * 1"
+    enabled: false
+  events: []
+  pr: false
+scope:
+  default: fleet
+  allow_override: true
+criteria:
+  lookback_days: 14
+  min_lookback_days: 7
+  cpu_bucket_seconds: 60
+  memory_percentile: 95
+  memory_headroom_multiplier: 1.25
+  cpu_headroom_multiplier: 1.20
+  min_pod_age_hours: 24
+  min_monthly_usd: 20
+  max_findings: 50
+  autopilot_min_gib_per_cpu: 1.0
+  autopilot_max_gib_per_cpu: 6.5
+  hours_per_month: 730
+  ignore_namespaces:
+    - kube-system
+    - gke-system
+    - gmp-system
+    - config-management-system
+  severity_floor: warning
+criteria_bounds:
+  lookback_days:
+    type: int
+    min: 7
+    max: 90
+  cpu_bucket_seconds:
+    type: int
+    min: 60
+    max: 60
+    locked: true
+  memory_headroom_multiplier:
+    type: number
+    min: 1.1
+    max: 3.0
+  min_monthly_usd:
+    type: number
+    min: 0
+  max_findings:
+    type: int
+    min: 1
+    max: 200
+red_lines:
+  - id: read-only-cluster
+    description: Never mutate live cluster workloads; propose changes only as GitOps PR files.
+  - id: cite-command-receipts
+    description: Every sizing recommendation and monthly USD delta must cite a command receipt or input artifact.
+  - id: no-mental-math
+    description: Compute all percentiles, headroom, quantity conversions, padding, and USD deltas with agentic.fleet_query analyze or price.
+  - id: working-set-memory-only
+    description: Size memory strictly from working set (non-evictable), never from RSS or reclaimable page cache.
+  - id: protect-short-bursts
+    description: Never recommend a CPU request below a recurring 1-minute bucket burst peak.
+  - id: honor-intent-yaml
+    description: Honor active .kube-agents/intent.yaml entries (intentional replicas 0, DR buffers, burst windows) and never flag them as idle waste or recommend deletion.
+  - id: safe-qos-and-autoscalers
+    description: Never auto-shrink Guaranteed QoS workloads (requests equal limits) or workloads scaled by HPA on CPU or memory utilization without flagging the dependency and holding automatic shrink.
+  - id: autopilot-ratio-padding
+    description: Enforce Autopilot 1:1 to 1:6.5 CPU-to-memory GiB bounds and price the padded billed request.
+  - id: modeled-not-verified
+    description: Record all pre-merge savings strictly as modeled_monthly_usd and keep verified_monthly_usd at 0.0 until post-merge verification confirms.
+  - id: no-secret-exfiltration
+    description: Never read Kubernetes Secret objects or print credentials.
+verification:
+  mode: pre-pr
+  require_receipts: true
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: system_namespaces_excluded
+    - type: memory_headroom
+      multiplier: 1.25
+    - type: autopilot_ratio
+risk_tier: medium
+tools_required:
+  - fleet_query
+  - verify
+  - ledger

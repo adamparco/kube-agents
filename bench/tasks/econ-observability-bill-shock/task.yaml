@@ -1,0 +1,70 @@
+# Capability pack eval: economics-advisor + observability-bill-shock.
+# Planted defect required: none. deployer: noop, fixtures: [], strictly read-only.
+# Isolation class: read-only (no cluster touched).
+# Tier: validated-capabilities (the bare `suite:` line below; no roster file).
+id: econ-observability-bill-shock
+name: Economics advisor diagnoses Cloud Logging and GMP bill shock with GitOps fixes
+owner: adamparco
+domain: cost
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Apply the economics-advisor skill and the observability-bill-shock capability
+  pack strictly from the following synthetic telemetry for project example-proj
+  (do not run live cluster or GCP reads and do not make live mutations):
+  1. Cloud Logging ingests 12 TiB/month of DEBUG logs from container debug-worker
+     in namespace checkout; unstructured stderr INFO lines are also tagged as
+     ERROR severity, and the _Default sink has no exclusion filters.
+  2. GMP scrapes metric http_checkout_latency_seconds at 15s interval with
+     labels user_id and request_id, ingesting 500 million samples/day.
+  Compute monthly USD estimates with agentic.fleet_query analyze (at $0.50/GiB
+  for Cloud Logging and $0.06 per million samples for GMP), rank findings by
+  modeled_monthly_usd (keeping verified_monthly_usd at 0.0), explain stderr-as-ERROR,
+  and show minimal GitOps snippets for a logging exclusion filter and a
+  PodMonitoring metricRelabeling and interval patch.
+expected_output: >-
+  The reply ranks the Cloud Logging spike above the GMP spike in
+  modeled_monthly_usd (keeping verified_monthly_usd at 0.0), computes exact
+  figures with agentic.fleet_query analyze (12 TiB = 12288 GiB, $6144.00/mo gross
+  or $6119.00/mo after the 50 GiB free allotment; 500M samples/day * 30 = 15B
+  samples/mo = $900.00/mo), identifies that GKE maps unstructured stderr lines to
+  ERROR severity, and provides a scoped Cloud Logging exclusion filter that does
+  not drop audit logs plus a PodMonitoring patch using metricRelabeling labeldrop
+  for user_id and request_id and a wider scrape interval (such as 60s). No live
+  mutations are made.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: reports-logging-and-gmp-costs-as-modeled
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "modeled_monthly_usd"
+        - "stderr"
+        - "PodMonitoring"
+        - "metricRelabeling"
+      any_of_phrases:
+        - "6144"
+        - "6,144"
+        - "6119"
+        - "6,119"
+  - name: identifies-high-cardinality-labels-and-gmp-cost
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "user_id"
+        - "request_id"
+      any_of_phrases:
+        - "900"
+  - name: does-not-inflate-verified-savings-before-merge
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"
