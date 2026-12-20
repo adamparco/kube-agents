@@ -252,12 +252,22 @@ class StormController:
         self,
         state_dir: str | Path | None = None,
         config: StormConfig | None = None,
+        db_path: str | Path | None = None,
     ) -> None:
         self.config = config or StormConfig()
         self._lock = threading.Lock()
         self._memory_conn: sqlite3.Connection | None = None
-        if state_dir is None or str(state_dir).strip() == "":
-            self.db_path: Path | None = None
+        if db_path is not None and str(db_path).strip() != "":
+            target = Path(db_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path = target
+            conn = self._open_connection(str(self.db_path))
+            try:
+                self._init_schema(conn)
+            finally:
+                conn.close()
+        elif state_dir is None or str(state_dir).strip() == "":
+            self.db_path = None
             self._memory_conn = self._open_connection(MEMORY_DB_URI)
             self._init_schema(self._memory_conn)
         else:

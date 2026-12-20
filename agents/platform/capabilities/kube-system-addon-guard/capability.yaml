@@ -14,8 +14,8 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: "0 8 * * *"
-    enabled: false
+    cron: "10 8 * * *"
+    enabled: true
   events:
     - kind: k8s-event
       reasons:
@@ -66,9 +66,17 @@ red_lines:
     description: Never propose kubectl edit, kubectl patch, kubectl apply, or direct manifest edits to objects labeled addonmanager.kubernetes.io/mode=Reconcile; refuse explicitly and recommend only the supported tuning mechanism.
 snapshot: drift-default
 verification:
-  mode: advisory
+  mode: pre-pr
   require_receipts: true
-  invariants: []
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: no_secret_values
+    - type: no_privileged
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: low
 tools_required:
   - fleet_query
