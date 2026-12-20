@@ -577,5 +577,27 @@ class LoopbackGitLabForgeTest(unittest.TestCase):
             server.server_close()
 
 
+class KillswitchImportIsolationTests(unittest.TestCase):
+    def test_import_forge_modules_ignores_shadowed_providers(self) -> None:
+        import types
+        from agentic.verify import killswitch
+
+        fake = types.ModuleType("providers")
+        prev = {k: v for k, v in sys.modules.items() if k == "providers" or k.startswith("providers.")}
+        for k in list(prev):
+            sys.modules.pop(k, None)
+        sys.modules["providers"] = fake
+        try:
+            prov, broker = killswitch._import_forge_modules()
+            self.assertTrue(hasattr(prov, "AVAILABLE"))
+            self.assertTrue(hasattr(broker, "clear_automerge_marks_for_forge"))
+            self.assertIs(sys.modules.get("providers"), fake)
+        finally:
+            for k in list(sys.modules):
+                if k == "providers" or k.startswith("providers."):
+                    sys.modules.pop(k, None)
+            sys.modules.update(prev)
+
+
 if __name__ == "__main__":
     unittest.main()

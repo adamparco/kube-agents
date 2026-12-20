@@ -373,16 +373,32 @@ def extract_path(obj: Any, tokens: Sequence[Any]) -> tuple[bool, Any, bool]:
                         else:
                             collected.append(sub_val)
             return bool(collected), collected, True
-        if isinstance(token, int):
+        if isinstance(token, int) or (isinstance(current, list) and isinstance(token, str) and re.fullmatch(r"-?[0-9]+", token)):
             if not isinstance(current, list):
                 return False, None, False
-            if token < -len(current) or token >= len(current):
+            idx = token if isinstance(token, int) else int(token)
+            if idx < -len(current) or idx >= len(current):
                 return False, None, False
-            current = current[token]
+            current = current[idx]
         else:
-            if not isinstance(current, dict) or token not in current:
+            if not isinstance(current, dict):
                 return False, None, False
-            current = current[token]
+            if token in current and pos + 1 == len(tokens):
+                return True, current[token], False
+            if token in current:
+                ok, sub_val, sub_wild = extract_path(current[token], tokens[pos + 1 :])
+                if ok:
+                    return True, sub_val, sub_wild
+            if isinstance(token, str):
+                for end in range(len(tokens), pos + 1, -1):
+                    span = tokens[pos:end]
+                    if all(isinstance(part, str) and part != "*" for part in span):
+                        joined = DOT_SEPARATOR.join(span)
+                        if joined in current:
+                            ok, sub_val, sub_wild = extract_path(current[joined], tokens[end:])
+                            if ok:
+                                return True, sub_val, sub_wild
+            return False, None, False
     return True, current, False
 
 

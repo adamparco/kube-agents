@@ -1654,6 +1654,35 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
     return json.dumps(result, separators=(",", ":"))
 
 
+OUTCOME_SUBJECT = "the value ledger"
+
+
+@mcp.tool()
+def record_outcome(outcome: dict) -> str:
+    """Record one validated `kube-agents.outcome/v1` run in the persistent value ledger.
+
+    Forwards the payload to loopback Session KV (`POST /v1/value/runs`) on the
+    gateway pod so agents executing commands inside the isolated SSH sandbox
+    can persist outcomes for `GET /api/value` and the Web Console Value view
+    without holding `SESSION_KV_API_KEY` or mounting `session_kv.db`.
+
+    Args:
+        outcome: JSON object matching `kube-agents.outcome/v1` (required keys:
+            `schema`, `run_id`, `timestamp`, `capability`, `capability_kind`,
+            `criteria_revision`, `trigger_kind`, `trigger_id`, `scope`,
+            `status`, `command_receipts`, `evidence_refs`, `token_usage`,
+            `latency_ms`, `time_to_triage_s`, `impact`, `verdict_summary`).
+            Keep `impact.verified_monthly_usd` at `0.0` until post-merge
+            confirmation; never combine modeled and verified USD.
+    """
+    if not isinstance(outcome, dict) or not outcome:
+        return "ERROR: outcome must be a non-empty JSON object matching kube-agents.outcome/v1."
+    try:
+        return json.dumps(_findings_request("POST", "/v1/value/runs", outcome), indent=2)
+    except Exception as exc:
+        return _loopback_error(exc, OUTCOME_SUBJECT)
+
+
 def start_session_kv_server() -> None:
     """Start the session metadata HTTP resolver when the MCP server starts."""
     try:
