@@ -31,7 +31,7 @@ readonly MIN_DOCKER_MAJOR=26
 # k8s-operator/internal/controller/shell_sandbox_manifests.go. "" is the data
 # root. Each pin is a home's ancestor mounted over itself so it cannot be
 # renamed aside with the read-only trees inside it.
-readonly IMAGE_TREES=(skills scripts governance)
+readonly IMAGE_TREES=(skills scripts governance capabilities)
 readonly IMAGE_TREE_HOMES=("" profiles/platform)
 readonly IMAGE_TREE_PINS=(profiles profiles/platform)
 # shellSandboxImageTreesMode: what the operator sets SANDBOX_IMAGE_TREES to.
