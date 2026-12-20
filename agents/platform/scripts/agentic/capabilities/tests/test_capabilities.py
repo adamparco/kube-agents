@@ -803,6 +803,18 @@ class RunnerAndCliTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CAPABILITIES_DIR": str(self.builtin)}):
             self.assertEqual(schema.default_builtin_dir(), self.builtin)
 
+    def test_cli_show_positional_and_flag(self) -> None:
+        for argv in (
+            ["show", "sample-audit", "--builtin-dir", str(self.builtin)],
+            ["show", "--pack", "sample-audit", "--builtin-dir", str(self.builtin)],
+        ):
+            code, out, err = _run_cli(argv)
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["name"], "sample-audit")
+            self.assertIn("capability", payload)
+            self.assertTrue(payload["manifest_path"].endswith("capability.yaml"))
+
 
 if __name__ == "__main__":
     unittest.main()

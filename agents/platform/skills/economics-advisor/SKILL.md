@@ -68,10 +68,11 @@ proposals. Operate strictly read-only against live clusters and GCP projects.
 
 # Tooling
 
-Run `agentic.*` modules with `scripts` on `PYTHONPATH` (for example,
-`PYTHONPATH=agents/platform/scripts python3 -m agentic.<module> ...`), or invoke
-the `run_agentic` tool directly when provided (relative workspace paths such as
-`telemetry/metrics.json`, `outcome.json`, and `ledger.db` work directly).
+Run `agentic.*` modules directly in the sandbox (`PYTHONPATH=/opt/defaults/scripts`
+is preconfigured in SSH sessions; outside the sandbox, put `scripts` on `PYTHONPATH`,
+for example `PYTHONPATH=agents/platform/scripts python3 -m agentic.<module> ...`),
+or invoke the `run_agentic` tool directly when provided (relative workspace paths
+such as `telemetry/metrics.json`, `outcome.json`, and `ledger.db` work directly).
 
 The exact, verified flags are listed below. **Do not call `--help`** unless a
 command returns exit code `2` (invalid arguments). **Do not call
@@ -278,9 +279,9 @@ requested file writes complete.
    runs of a `pre-pr` pack (`observability-bill-shock`,
    `working-set-rightsizing`), open a verified draft PR via `submit-suggestion`
    (or the matched `edit-manifest` recipe) for unguarded, fixable findings when
-   no equivalent open PR exists and autonomy is not paused/`explain`. Keep
-   `advisory` packs (`extended-channel-and-cuds`,
-   `burst-aware-gpu-tpu-efficiency`) never open pull requests; on proactive or
+   no equivalent open PR exists and autonomy is not paused/`explain`. `advisory`
+   packs (`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) never
+   open pull requests; on proactive or
    scheduled runs with confirmed findings (when autonomy is not paused or set
    to `explain`), open or update one deduplicated forge issue via the
    `version-control` skill (`issue list`, `label ensure`, `issue create`,
@@ -302,7 +303,7 @@ requested file writes complete.
   (citing `intent.yaml` exception ID, burst peak, or duty-cycle bursts) and
   items blocked from auto-shrink (HPA, KEDA, VPA, Guaranteed QoS).
 - **Proposed Artifacts**: Relative paths of any drafted manifests or patches.
-- **Commands & Receipts**: Exact commands run with key outputs or SHA-256 digests.
+- **Commands & Receipts**: Exact commands run with key outputs or `stdout_sha256` digests when already emitted by `agentic.fleet_query` (do not re-run `gcloud` or `kubectl` via inline Python solely to compute a SHA-256).
 - **Caveats**: Public list-price disclaimer vs billed export, hours/month
   assumption (`730`), and any `unknown` signals.
 

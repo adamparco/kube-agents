@@ -32,7 +32,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
 ## Workflow
 
 1. **Resolve scope and contract**.
-   - Identify the target capability pack (built-in or repo-defined under `.kube-agents/capabilities/<pack>/`), merged criteria, immutable red lines, scope (`fleet`, `cluster`, `namespace`, or workspace fixtures), and any `.kube-agents/blueprint.yaml` or `.kube-agents/intent.yaml`.
+   - Identify the target capability pack (built-in at `/opt/data/profiles/platform/capabilities/<pack>/capability.yaml`, repo-defined under `.kube-agents/capabilities/<pack>/`, or via `python3 -m agentic.capabilities show <pack>`), merged criteria, immutable red lines, scope (`fleet`, `cluster`, `namespace`, or workspace fixtures), and any `.kube-agents/blueprint.yaml` or `.kube-agents/intent.yaml`.
    - Read the pack's attached `references/*.md` guidance. For custom repo-defined packs, translate every rule declared in the pack's criteria and references directly into concrete read checks with no hardcoded domain assumptions.
    - Drop any excluded clusters from scope and list them explicitly as excluded and not checked.
 

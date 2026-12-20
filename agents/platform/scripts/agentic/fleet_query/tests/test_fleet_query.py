@@ -789,6 +789,27 @@ class CliExitCodeTest(unittest.TestCase):
         ok_m, _, _ = extract_path(obj, parse_dot_path("metadata.labels.missing.key"))
         self.assertFalse(ok_m)
 
+    def test_k8s_discover_resource_with_group_qualifier(self):
+        from agentic.fleet_query.k8s import ClusterTarget, _discover_resource_via_kubectl
+
+        sample = b"applications   app,apps   argoproj.io/v1alpha1   true   Application\n"
+        spec, _, err = _discover_resource_via_kubectl(
+            ClusterTarget(name="c1", context="ctx1"),
+            "applications.argoproj.io",
+            10.0,
+            lambda argv, t: (0, sample, b"", 5),
+        )
+        self.assertEqual("", err)
+        assert spec is not None
+        self.assertEqual(("applications", "argoproj.io", "v1alpha1", True), (spec.plural, spec.group, spec.version, spec.namespaced))
+        spec_miss, _, _ = _discover_resource_via_kubectl(
+            ClusterTarget(name="c1", context="ctx1"),
+            "applications.other.io",
+            10.0,
+            lambda argv, t: (0, sample, b"", 5),
+        )
+        self.assertIsNone(spec_miss)
+
     def test_knowledge_sandbox_fetch_bounded_timeout(self):
         import threading
         from agentic.fleet_query import FleetQueryError

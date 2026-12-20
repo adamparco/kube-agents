@@ -644,6 +644,7 @@ def _discover_resource_via_kubectl(
     if exit_code != EXIT_OK:
         return None, receipt, truncate_text(stderr.decode(UTF8_ENCODING, errors="replace"))
     wanted = resource.strip().lower()
+    wanted_name, wanted_qual = wanted.split(DOT_SEPARATOR, 1) if DOT_SEPARATOR in wanted else (wanted, "")
     for line in stdout.decode(UTF8_ENCODING, errors="replace").splitlines():
         cols = line.split()
         if len(cols) < API_RESOURCES_MIN_COLUMNS:
@@ -653,11 +654,13 @@ def _discover_resource_via_kubectl(
         namespaced = cols[-2].lower() == TRUE_LITERAL
         api_version = cols[-3]
         shortnames = cols[1].lower().split(COMMA_SEPARATOR) if len(cols) >= API_RESOURCES_SHORTNAME_COLUMNS else []
-        if wanted in (plural, kind) or wanted in shortnames:
+        if wanted_name in (plural, kind) or wanted_name in shortnames:
             if "/" in api_version:
                 group, version = api_version.split("/", 1)
             else:
                 group, version = "", api_version
+            if wanted_qual and wanted_qual not in (group.lower(), f"{version}.{group}".lower()):
+                continue
             return ResourceSpec(plural=plural, group=group, version=version, namespaced=namespaced), receipt, ""
     return None, receipt, f"Resource {resource!r} not found via kubectl api-resources"
 
@@ -728,6 +731,8 @@ def _query_one_cluster(
             )
         elif lowered in KNOWN_RESOURCES:
             spec = KNOWN_RESOURCES[lowered]
+        elif DOT_SEPARATOR in lowered and lowered.split(DOT_SEPARATOR, 1)[0] in KNOWN_RESOURCES and KNOWN_RESOURCES[lowered.split(DOT_SEPARATOR, 1)[0]].group == lowered.split(DOT_SEPARATOR, 1)[1]:
+            spec = KNOWN_RESOURCES[lowered.split(DOT_SEPARATOR, 1)[0]]
         else:
             discovered, disc_receipt, disc_err = _discover_resource_via_kubectl(target, lowered, timeout_seconds, runner)
             receipts.append(disc_receipt)
