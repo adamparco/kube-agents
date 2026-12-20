@@ -599,5 +599,24 @@ class KillswitchImportIsolationTests(unittest.TestCase):
             sys.modules.update(prev)
 
 
+    def test_render_does_not_skip_tf_alongside_kustomize_or_helm(self) -> None:
+        from agentic.verify import render as vrender
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            (repo / "kustomization.yaml").write_text("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n")
+            (repo / "main.tf").write_text('resource "google_container_node_pool" "p" {\n  node_config { oauth_scopes = ["a"] }\n}\n')
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            (repo / "main.tf").write_text('resource "google_container_node_pool" "p" {\n  node_config { oauth_scopes = ["b"] }\n}\n')
+            out = vrender.render_changes(repo_dir=str(repo), base_ref="HEAD")
+            self.assertIn("terraform", out["rendered_formats"])
+            self.assertNotIn("kustomize", out["rendered_formats"])
+            self.assertEqual(out["disruption"], "node-recreate")
+
+
 if __name__ == "__main__":
     unittest.main()

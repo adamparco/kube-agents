@@ -1216,6 +1216,8 @@ def render_changes(
         helm_roots: set[str] = set()
         helm_covered: set[str] = set()
         for rel in changed_files:
+            if rel.lower().endswith(TF_ALL_SUFFIXES):
+                continue
             chart_dir = _find_ancestor_marker(after_root, rel, CHART_FILENAMES)
             if chart_dir is None:
                 chart_dir = _find_ancestor_marker(before_root, rel, CHART_FILENAMES)
@@ -1252,10 +1254,11 @@ def render_changes(
             logical = posixpath.join(chart_rel, "rendered.yaml") if chart_rel else "rendered.yaml"
             rendered_files.append({"path": logical, "format": FORMAT_HELM, "root": chart_rel, "before": b_yaml, "after": a_yaml})
 
-        # 2. Detect Kustomize overlays impacted by remaining changed files.
+        # 2. Detect Kustomize overlays impacted by remaining non-Terraform changed files.
         remaining = [rel for rel in changed_files if rel not in helm_covered]
-        kust_after, cov_after = _find_kustomize_roots(after_root, remaining)
-        kust_before, cov_before = _find_kustomize_roots(before_root, remaining)
+        kust_candidates = [rel for rel in remaining if not rel.lower().endswith(TF_ALL_SUFFIXES)]
+        kust_after, cov_after = _find_kustomize_roots(after_root, kust_candidates)
+        kust_before, cov_before = _find_kustomize_roots(before_root, kust_candidates)
         kust_roots = sorted(set(kust_after) | set(kust_before))
         kust_covered = cov_after | cov_before
 
