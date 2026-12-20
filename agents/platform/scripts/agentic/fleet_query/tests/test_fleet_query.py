@@ -828,6 +828,21 @@ class CliExitCodeTest(unittest.TestCase):
         gate.set()
         self.assertIn("developer_knowledge", str(ctx.exception))
 
+    def test_analyzer_re_short_flags_and_finditer(self):
+        from agentic.fleet_query import analyzer
+
+        res = analyzer.run_analysis(
+            code=(
+                'parts = re.split(r"(?=^## GCP-)", data["doc"], flags=re.M | re.I); '
+                'ids = [m.group(0) for m in re.finditer(r"GCP-\\d+", data["doc"], re.S)]; '
+                'result = {"parts": [p for p in parts if p], "ids": ids}'
+            ),
+            data={"doc": "## gcp-1\na\n## GCP-2\nb"},
+        )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(res["result"]["parts"]), 2)
+        self.assertEqual(res["result"]["ids"], ["GCP-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

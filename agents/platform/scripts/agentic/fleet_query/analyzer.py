@@ -440,7 +440,7 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
             )),
             "datetime": _safe_ns(datetime, ("date", "datetime", "time", "timedelta", "timezone", "UTC")),
             "collections": _safe_ns(collections, ("Counter", "defaultdict", "OrderedDict", "deque")),
-            "re": _safe_ns(re, ("match", "search", "fullmatch", "findall", "sub", "split", "compile", "escape", "IGNORECASE", "MULTILINE", "DOTALL")),
+            "re": _safe_ns(re, ("match", "search", "fullmatch", "findall", "finditer", "sub", "split", "compile", "escape", "IGNORECASE", "MULTILINE", "DOTALL", "VERBOSE", "I", "M", "S", "X")),
             "itertools": _safe_ns(itertools, ("accumulate", "chain", "combinations", "compress", "count", "cycle", "dropwhile", "filterfalse", "groupby", "islice", "pairwise", "permutations", "product", "repeat", "starmap", "takewhile", "zip_longest")),
             "functools": _safe_ns(functools, ("reduce", "cmp_to_key", "partial")),
             "json": _safe_ns(json, ("loads", "dumps")),

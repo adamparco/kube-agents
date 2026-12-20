@@ -34,7 +34,7 @@ Many advisories require **both** an enabled platform feature (for example, Files
   ```bash
   gcloud container clusters list --project=PROJECT \
     --filter='name=(CLUSTER_A OR CLUSTER_B)' \
-    --format='json(name,location,status,autopilot.enabled,currentMasterVersion,currentNodeVersion,releaseChannel.channel,addonsConfig,nodePools.map().extract(name,version),maintenancePolicy.window.maintenanceExclusions)'
+    --format='json(name,location,status,autopilot.enabled,currentMasterVersion,currentNodeVersion,releaseChannel.channel,addonsConfig,nodePools,maintenancePolicy.window.maintenanceExclusions)'
   ```
 - **Check StorageClasses and CSI drivers across clusters:**
   ```bash

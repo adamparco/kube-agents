@@ -1667,11 +1667,19 @@ def record_outcome(outcome: dict) -> str:
     without holding `SESSION_KV_API_KEY` or mounting `session_kv.db`.
 
     Args:
-        outcome: JSON object matching `kube-agents.outcome/v1` (required keys:
-            `schema`, `run_id`, `timestamp`, `capability`, `capability_kind`,
-            `criteria_revision`, `trigger_kind`, `trigger_id`, `scope`,
-            `status`, `command_receipts`, `evidence_refs`, `token_usage`,
-            `latency_ms`, `time_to_triage_s`, `impact`, `verdict_summary`).
+        outcome: JSON object matching `kube-agents.outcome/v1`.
+            Required: `schema` (`"kube-agents.outcome/v1"`), `run_id` (non-empty),
+            `timestamp` (UTC RFC 3339, e.g. `"2026-12-20T00:00:00Z"`), `capability`
+            (pack name), `trigger_kind` (`chat|schedule|event|pr`), `status`
+            (`clean|findings|proposed|verified|reverted|error|blocked`).
+            Optional (defaulted when omitted): `capability_kind`, `criteria_revision`,
+            `trigger_id`, `scope` (`{clusters, namespaces, repo}`), `command_receipts`
+            (list of `{command, exit_code}`), `evidence_refs`, `finding_ids`,
+            `token_usage`, `latency_ms`, `time_to_triage_s`, `pr` (`{forge, repo,
+            number, url, state: none|open|merged|closed, edited_by_human,
+            risk_level: ""|low|medium|high|critical|unknown}`), `impact`
+            (`{modeled_monthly_usd, verified_monthly_usd, findings_count,
+            findings_fixed, incidents_avoided, unit_notes}`), `verdict_summary`.
             Keep `impact.verified_monthly_usd` at `0.0` until post-merge
             confirmation; never combine modeled and verified USD.
     """
