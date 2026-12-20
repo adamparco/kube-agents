@@ -16,6 +16,7 @@ PROG_NAME = "python3 -m agentic.capabilities"
 JSON_INDENT = 2
 
 CMD_LIST = "list"
+CMD_SHOW = "show"
 CMD_VALIDATE = "validate"
 CMD_MATCH_EVENT = "match-event"
 CMD_TUNE = "tune"
@@ -62,6 +63,27 @@ def _cmd_list(args: argparse.Namespace) -> int:
         kind=args.kind,
     )
     _emit_json(rows)
+    return schema.EXIT_OK
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    name = (args.pack or args.pack_name or "").strip()
+    if not name:
+        raise schema.SchemaValidationError("show requires a pack name (positional or --pack <name>)")
+    pack = loader.get_pack(
+        name,
+        builtin_dir=_opt_path(args.builtin_dir),
+        repo_dir=_opt_path(args.repo_dir),
+    )
+    _emit_json(
+        {
+            "name": pack.name,
+            "manifest_path": str(pack.manifest_path),
+            "pack_dir": str(pack.pack_dir),
+            "reference_paths": {k: str(v[1]) for k, v in sorted(pack.reference_paths.items())},
+            "capability": pack.data,
+        }
+    )
     return schema.EXIT_OK
 
 
@@ -187,6 +209,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--runtime-overlay-dir", default=None)
     p_list.add_argument("--kind", default=None, choices=sorted(schema.VALID_KINDS))
     p_list.set_defaults(handler=_cmd_list)
+
+    p_show = sub.add_parser(CMD_SHOW, help="Show a resolved capability pack manifest and reference paths.")
+    p_show.add_argument("pack_name", nargs="?", default=None, help="Capability pack name.")
+    p_show.add_argument("--pack", default=None, help="Capability pack name (alias for positional argument).")
+    p_show.add_argument("--builtin-dir", default=None)
+    p_show.add_argument("--repo-dir", default=None)
+    p_show.set_defaults(handler=_cmd_show)
 
     p_val = sub.add_parser(CMD_VALIDATE, help="Validate packs, overlays, blueprint, and intent.")
     p_val.add_argument("--builtin-dir", default=None)
