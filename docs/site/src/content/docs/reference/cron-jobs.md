@@ -133,6 +133,18 @@ Generated from [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-la
 | `sa-role-watch` | Platform Agent | `25 * * * *` | Hourly at :25 | yes | `sa_role_watch.py` |
 | `leeway-watch` | Platform Agent | `30 8 * * *` | Daily 08:30 | yes | `leeway_watch.py` |
 | `chat-delivery-watch` | Platform Agent | `*/30 * * * *` | Every 30 minutes | yes | `chat_delivery_watch.py` |
+| `cert-and-secret-expiry` | Platform Agent | `15 6 * * *` | — | yes | Run the daily Certificate, ExternalSecret, and Webhook CA Expiry capability pack using the `impact-advisor`... |
+| `gitops-policy-health` | Platform Agent | `30 6 * * *` | — | yes | Run the daily GitOps, Policy, and Quota Health Audit capability pack using the `conformance-auditor` skill.... |
+| `storage-csi-guard` | Platform Agent | `45 6 * * *` | — | yes | Run the daily Storage and CSI Hygiene Audit capability pack using the `conformance-auditor` skill. Read the... |
+| `cve-advisory-triage` | Platform Agent | `0 7 * * *` | — | yes | Run the daily CVE and Security Bulletin Fleet Impact capability pack using the `impact-advisor` skill. Read... |
+| `kube-system-addon-guard` | Platform Agent | `10 8 * * *` | — | yes | Run the daily Kube-System Add-On Health and Ownership Guard capability pack using the `conformance-auditor`... |
+| `networking-hygiene-audit` | Platform Agent | `15 8 * * *` | — | yes | Run the daily Networking and Gateway API Hygiene Audit capability pack using the `conformance-auditor` skil... |
+| `golden-blueprint-drift` | Platform Agent | `5 7 * * 1` | — | yes | Run the weekly Golden Blueprint Drift Audit capability pack using the `conformance-auditor` skill. Read the... |
+| `backup-dr-readiness` | Platform Agent | `35 7 * * 1` | — | yes | Run the weekly Backup and Disaster Recovery Readiness Audit capability pack using the `conformance-auditor`... |
+| `observability-bill-shock` | Platform Agent | `0 9 * * 1` | — | yes | Run the weekly Observability Bill Shock Optimizer capability pack using the `economics-advisor` skill. Read... |
+| `working-set-rightsizing` | Platform Agent | `30 9 * * 1` | — | yes | Run the weekly Working-Set Workload Rightsizing capability pack using the `economics-advisor` skill. Read t... |
+| `extended-channel-and-cuds` | Platform Agent | `0 10 * * 1` | — | yes | Run the weekly Extended Release Channel and CUD Optimizer capability pack using the `economics-advisor` ski... |
+| `burst-aware-gpu-tpu-efficiency` | Platform Agent | `30 10 * * 1` | — | yes | Run the weekly Burst-Aware GPU and TPU Efficiency capability pack using the `economics-advisor` skill. Read... |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-jobs -->

@@ -13,8 +13,8 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: "0 7 * * 1"
-    enabled: false
+    cron: "5 7 * * 1"
+    enabled: true
   events:
     - kind: drift
   pr: false
@@ -51,9 +51,17 @@ red_lines:
     description: Keep active intent.yaml exceptions out of actionable drift and flag every expired exception.
 snapshot: drift-default
 verification:
-  mode: advisory
+  mode: pre-pr
   require_receipts: true
-  invariants: []
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: no_secret_values
+    - type: system_namespaces_excluded
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: low
 tools_required:
   - fleet_query

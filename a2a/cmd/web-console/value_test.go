@@ -210,3 +210,39 @@ func TestIndexHTMLIncludesValueSummaryCard(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleValueDefaultsToHermesGateway(t *testing.T) {
+	t.Setenv(envValueLedgerURL, "")
+	t.Setenv(envValueLedgerFile, "")
+	t.Setenv(envValueLedgerAuthToken, "")
+
+	var gotAuth, gotDays string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/value" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotDays = r.URL.Query().Get("days")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"window":{"days":7},"totals":{"runs_total":2,"modeled_monthly_usd":250,"verified_monthly_usd":125,"total_agent_cost_usd":25}}`))
+	}))
+	defer gw.Close()
+
+	_, s := setupServer(t)
+	s.cfg.HermesURL = gw.URL
+	rec := serve(s.routes(), httptest.NewRequest(http.MethodGet, testValueEndpoint+"?days=7", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["configured"] != true {
+		t.Fatalf("configured = %v, want true", body["configured"])
+	}
+	if gotAuth != "Bearer "+testKey || gotDays != "7" {
+		t.Errorf("gateway got auth=%q days=%q, want Bearer testKey and 7", gotAuth, gotDays)
+	}
+}

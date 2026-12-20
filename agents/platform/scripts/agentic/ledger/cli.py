@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -159,14 +160,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    def _add_db_arg(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--db",
+            default=None,
+            help="Path to SQLite ledger database (defaults to SESSION_KV_DB_PATH).",
+        )
+
     p_record = sub.add_parser("record", help="Validate and upsert a kube-agents.outcome/v1 record.")
-    p_record.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_record)
     p_record.add_argument("--input", required=True, help="Path to JSON file, or '-' for stdin.")
     p_record.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
     p_record.set_defaults(func=_cmd_record)
 
     p_summary = sub.add_parser("summary", help="Aggregate rolling-window outcome and value metrics.")
-    p_summary.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_summary)
     p_summary.add_argument(
         "--days",
         type=int,
@@ -188,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_summary.set_defaults(func=_cmd_summary)
 
     p_evidence = sub.add_parser("evidence", help="Build a CAB/audit-ready evidence packet.")
-    p_evidence.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_evidence)
     p_evidence.add_argument("--run-id", required=True, help="Run identifier to inspect.")
     p_evidence.add_argument(
         "--format", choices=("json", "md"), default="json", help="Output format."
@@ -196,7 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_evidence.set_defaults(func=_cmd_evidence)
 
     p_ref = sub.add_parser("refinements", help="Detect capabilities needing criteria refinement.")
-    p_ref.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_ref)
     p_ref.add_argument(
         "--days",
         type=int,
@@ -233,13 +241,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_import = sub.add_parser(
         "import-legacy", help="Read-only import of legacy audit and post-merge JSON/JSONL records."
     )
-    p_import.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_import)
     p_import.add_argument("--source-dir", required=True, help="Directory to scan read-only.")
     p_import.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
     p_import.set_defaults(func=_cmd_import_legacy)
 
     p_serve = sub.add_parser("serve", help="Run the bounded-concurrency ledger HTTP server.")
-    p_serve.add_argument("--db", required=True, help="Path to SQLite ledger database.")
+    _add_db_arg(p_serve)
     p_serve.add_argument("--host", default=server.DEFAULT_HOST, help="Bind address.")
     p_serve.add_argument("--port", type=int, default=server.DEFAULT_PORT, help="Bind port.")
     p_serve.add_argument(
@@ -272,6 +280,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_INVALID
+    if hasattr(args, "db") and not (args.db and str(args.db).strip()):
+        env_db = os.environ.get("SESSION_KV_DB_PATH", "").strip()
+        if not env_db:
+            return _emit_error("--db is required when SESSION_KV_DB_PATH is unset", EXIT_INVALID)
+        args.db = env_db
     try:
         return int(args.func(args))
     except schema.ValidationError as exc:

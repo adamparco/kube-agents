@@ -120,6 +120,18 @@ The entries that share the Platform Agent's roster without being audits. The tab
 | `sa-role-watch` | script, `sa_role_watch.py` | Hourly at :25 | Service Account Role Watch |
 | `leeway-watch` | script, `leeway_watch.py` | Daily 08:30 | Topology Skew & Leeway Watch |
 | `chat-delivery-watch` | script, `chat_delivery_watch.py` | Every 30 minutes | Chat Delivery Watch |
+| `cert-and-secret-expiry` | prompt | `15 6 * * *` | Certificate, ExternalSecret, and Webhook CA Expiry |
+| `gitops-policy-health` | prompt | `30 6 * * *` | GitOps, Policy, and Quota Health Audit |
+| `storage-csi-guard` | prompt | `45 6 * * *` | Storage and CSI Hygiene Audit |
+| `cve-advisory-triage` | prompt | `0 7 * * *` | CVE and Security Bulletin Fleet Impact |
+| `kube-system-addon-guard` | prompt | `10 8 * * *` | Kube-System Add-On Health and Ownership Guard |
+| `networking-hygiene-audit` | prompt | `15 8 * * *` | Networking and Gateway API Hygiene Audit |
+| `golden-blueprint-drift` | prompt | `5 7 * * 1` | Golden Blueprint Drift Audit |
+| `backup-dr-readiness` | prompt | `35 7 * * 1` | Backup and Disaster Recovery Readiness Audit |
+| `observability-bill-shock` | prompt | `0 9 * * 1` | Observability Bill Shock Optimizer |
+| `working-set-rightsizing` | prompt | `30 9 * * 1` | Working-Set Workload Rightsizing |
+| `extended-channel-and-cuds` | prompt | `0 10 * * 1` | Extended Release Channel and CUD Optimizer |
+| `burst-aware-gpu-tpu-efficiency` | prompt | `30 10 * * 1` | Burst-Aware GPU and TPU Efficiency |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-helper-jobs -->

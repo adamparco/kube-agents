@@ -80,5 +80,21 @@ summary card:
 - `VALUE_LEDGER_AUTH_TOKEN`: Optional bearer token forwarded when querying
   `VALUE_LEDGER_URL`.
 
-When neither `VALUE_LEDGER_URL` nor `VALUE_LEDGER_FILE` is set, `GET /api/value`
-returns HTTP 200 with `{"configured": false}` and the summary card stays hidden.
+When neither `VALUE_LEDGER_URL` nor `VALUE_LEDGER_FILE` is set, `web-console`
+automatically falls back to `HERMES_URL + "/api/value"` using `API_SERVER_KEY`.
+Older gateways that return HTTP 404, 405, or 501 map to HTTP 200 with
+`{"configured": false}` so the summary card stays hidden.
+
+## Built-in In-Cluster Storage
+
+In deployed Platform Agent pods, no separate database, PVC, or sidecar is
+required:
+
+- The CLI `--db` flag defaults to `SESSION_KV_DB_PATH` (the existing SQLite WAL
+  database `session_kv.db` on the `system-metadata` PVC).
+- `session_kv_server.py` exposes `GET /v1/value`, `/v1/value/export.csv`,
+  `/v1/value/export.md`, `/v1/value/refinements`,
+  `/v1/value/runs/<id>/evidence`, and `POST /v1/value/runs` on loopback.
+- `agent-api-auth` (`credential_proxy.py`) proxies the four read-only
+  `GET /api/value*` routes behind `<agent>.<ns>.svc.cluster.local:8642` using
+  `API_SERVER_KEY`; `POST /v1/value/runs` remains loopback-only.

@@ -274,12 +274,19 @@ requested file writes complete.
    workspace when proposing fixes (pair flat `Deployment` edits with the
    `workload-rightsizing` `edit-manifest` recipe; use Helm/Kustomize,
    `PodMonitoring`, or logging exclusion manifests as appropriate). Run
-   `agentic.verify check` only on a committed Git PR diff or when explicitly
-   requested.
-6. **Record ledger outcome.** Only when a ledger DB path is supplied or
-   configured, write `outcome.json` with `modeled_monthly_usd` set to the
-   computed pre-merge estimate and `verified_monthly_usd: 0.0`, call
-   `agentic.ledger record`, and confirm with `agentic.ledger summary`.
+   `agentic.verify check` on drafted Git diffs and, on scheduled or proactive
+   runs of a `pre-pr` pack (`observability-bill-shock`,
+   `working-set-rightsizing`), open a verified draft PR via `submit-suggestion`
+   (or the matched `edit-manifest` recipe) for unguarded, fixable findings when
+   no equivalent open PR exists and autonomy is not paused/`explain`. Keep
+   `advisory` packs (`extended-channel-and-cuds`,
+   `burst-aware-gpu-tpu-efficiency`) report-only.
+6. **Record ledger outcome.** When `SESSION_KV_DB_PATH` or an explicit ledger
+   DB path is supplied or configured, write `outcome.json` with
+   `modeled_monthly_usd` set to the computed pre-merge estimate and
+   `verified_monthly_usd: 0.0`, call `agentic.ledger record` (or `POST
+/v1/value/runs` on loopback Session KV), and confirm with
+   `agentic.ledger summary`.
 
 # Output Format
 

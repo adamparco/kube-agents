@@ -15,7 +15,7 @@ triggers:
   chat: true
   schedule:
     cron: "15 8 * * *"
-    enabled: false
+    enabled: true
   events:
     - kind: k8s-event
       reasons:
@@ -51,9 +51,17 @@ red_lines:
     description: Never query or read Kubernetes Secret payloads or TLS private keys; diagnose missing TLS secrets strictly from Gateway, Ingress, and event status conditions.
 snapshot: drift-default
 verification:
-  mode: advisory
+  mode: pre-pr
   require_receipts: true
-  invariants: []
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: no_secret_values
+    - type: system_namespaces_excluded
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: low
 tools_required:
   - audit_networking

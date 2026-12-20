@@ -14,8 +14,8 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: "30 7 * * 1"
-    enabled: false
+    cron: "35 7 * * 1"
+    enabled: true
   events:
     - kind: alert
       severity_min: warning
@@ -66,9 +66,17 @@ red_lines:
     description: Never propose delete-and-restore or use-backup-version against a live production namespace; restore drills must target an isolated throwaway namespace or non-production cluster with use-existing-version and fail-on-conflict.
 snapshot: drift-default
 verification:
-  mode: advisory
+  mode: pre-pr
   require_receipts: true
-  invariants: []
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: no_secret_values
+    - type: system_namespaces_excluded
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: low
 tools_required:
   - fleet_query

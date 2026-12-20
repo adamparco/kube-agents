@@ -39,7 +39,7 @@ triggers:
   chat: true
   schedule:
     cron: "0 7 * * *"
-    enabled: false
+    enabled: true
   events: []
   pr: false
 scope:

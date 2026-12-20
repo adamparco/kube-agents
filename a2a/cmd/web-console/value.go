@@ -94,7 +94,7 @@ func (s *server) handleValue(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, valueErrInvalidCfg, "VALUE_LEDGER_URL is invalid.")
 			return
 		}
-		payload, err := fetchValueLedgerURL(r.Context(), targetURL, strings.TrimSpace(os.Getenv(envValueLedgerAuthToken)))
+		payload, _, err := fetchValueLedgerURL(r.Context(), targetURL, strings.TrimSpace(os.Getenv(envValueLedgerAuthToken)))
 		if err != nil {
 			log.Printf(logPrefix+"value ledger fetch failed: %v", err)
 			writeError(w, http.StatusBadGateway, valueErrUnavailable, "Value ledger is unavailable.")
@@ -114,6 +114,26 @@ func (s *server) handleValue(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, payload)
 		return
+	}
+
+	// Default to the gateway's built-in /api/value route backed by the existing
+	// Session KV SQLite database; treat 404/405/501 from older gateways as unconfigured.
+	if hermesURL, apiKey := strings.TrimSpace(s.cfg.HermesURL), strings.TrimSpace(s.cfg.APIServerKey); hermesURL != "" && apiKey != "" {
+		targetURL, err := parseValueLedgerURL(hermesURL, daysRaw)
+		if err == nil {
+			payload, status, fetchErr := fetchValueLedgerURL(r.Context(), targetURL, apiKey)
+			if fetchErr == nil {
+				writeJSON(w, http.StatusOK, payload)
+				return
+			}
+			if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
+				writeJSON(w, http.StatusOK, map[string]any{valueConfiguredKey: false})
+				return
+			}
+			log.Printf(logPrefix+"default gateway value ledger fetch failed: %v", fetchErr)
+			writeError(w, http.StatusBadGateway, valueErrUnavailable, "Value ledger is unavailable.")
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{valueConfiguredKey: false})
@@ -159,27 +179,28 @@ func parseValueLedgerURL(raw, daysRaw string) (string, error) {
 	return parsed.String(), nil
 }
 
-func fetchValueLedgerURL(parent context.Context, targetURL, bearerToken string) (map[string]any, error) {
+func fetchValueLedgerURL(parent context.Context, targetURL, bearerToken string) (map[string]any, int, error) {
 	ctx, cancel := context.WithTimeout(parent, valueFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil) // #nosec G704 -- targetURL comes from operator-configured VALUE_LEDGER_URL validated by parseValueLedgerURL
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil) // #nosec G704 -- targetURL comes from operator-configured VALUE_LEDGER_URL or HERMES_URL validated by parseValueLedgerURL
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Accept", contentTypeJSON)
 	if bearerToken != "" {
 		req.Header.Set("Authorization", bearerPrefix+bearerToken)
 	}
-	resp, err := valueHTTPClient.Do(req) // #nosec G704 -- same validated operator-configured URL; redirects are refused
+	resp, err := valueHTTPClient.Do(req) // #nosec G704 -- same validated URL; redirects are refused
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream status %d", resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
-	return decodeValuePayload(resp.Body)
+	payload, err := decodeValuePayload(resp.Body)
+	return payload, resp.StatusCode, err
 }
 
 func readValueLedgerFile(rawPath string) (map[string]any, error) {

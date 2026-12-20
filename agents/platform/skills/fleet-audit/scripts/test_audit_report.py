@@ -3048,13 +3048,26 @@ class TestAuditCatalogue(unittest.TestCase):
         """
         live = self.governance_jobs()
         prompted = {job_id for job_id, job in live.items() if not job.get("no_agent")}
-        # The one prompt job that is not an audit stream: the Saturday brief
-        # composes the week's upgrade readiness message from the weekly
-        # review's record and the findings queue, and publishes no ledger, so
-        # it has no stream in `AUDITS` to pair with. Named here so that adding
-        # a second one stays a deliberate act.
-        non_audit_prompt_jobs = {"upgrade-readiness-weekly-brief"}
-        self.assertLessEqual(non_audit_prompt_jobs, prompted, "the Saturday brief is on this roster as a prompt job")
+        # Prompt jobs that are not legacy fleet-audit streams: the Saturday
+        # brief (no ledger) and the 12 scheduled declarative capability packs
+        # under agents/platform/capabilities/. Named here so adding another
+        # stays a deliberate act.
+        non_audit_prompt_jobs = {
+            "upgrade-readiness-weekly-brief",
+            "backup-dr-readiness",
+            "burst-aware-gpu-tpu-efficiency",
+            "cert-and-secret-expiry",
+            "cve-advisory-triage",
+            "extended-channel-and-cuds",
+            "gitops-policy-health",
+            "golden-blueprint-drift",
+            "kube-system-addon-guard",
+            "networking-hygiene-audit",
+            "observability-bill-shock",
+            "storage-csi-guard",
+            "working-set-rightsizing",
+        }
+        self.assertLessEqual(non_audit_prompt_jobs, prompted, "non-audit prompt jobs are on this roster as prompt jobs")
         self.assertEqual(non_audit_prompt_jobs & set(HERMES_CRON_AUDITS), set())
         self.assertEqual(
             set(HERMES_CRON_AUDITS),

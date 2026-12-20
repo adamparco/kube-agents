@@ -159,8 +159,21 @@ var hermesCronGates = map[string]hermesCronGate{
 	"upgrade-readiness-watch":         {replaced: true},
 	"upgrade-readiness-weekly-review": {replaced: true},
 	"upgrade-readiness-weekly-brief":  {replaced: true},
-	"sa-role-watch":                   {replaced: true},
-	"leeway-watch":                    {replaced: true},
+	// Built-in capability pack schedules (enabled by default).
+	"cert-and-secret-expiry":         {replaced: true},
+	"gitops-policy-health":           {replaced: true},
+	"storage-csi-guard":              {replaced: true},
+	"cve-advisory-triage":            {replaced: true},
+	"kube-system-addon-guard":        {replaced: true},
+	"networking-hygiene-audit":       {replaced: true},
+	"golden-blueprint-drift":         {replaced: true},
+	"backup-dr-readiness":            {replaced: true},
+	"observability-bill-shock":       {replaced: true},
+	"working-set-rightsizing":        {replaced: true},
+	"extended-channel-and-cuds":      {replaced: true},
+	"burst-aware-gpu-tpu-efficiency": {replaced: true},
+	"sa-role-watch":                  {replaced: true},
+	"leeway-watch":                   {replaced: true},
 	// Replaced by the PlatformAgent's ChatDeliveryHealthy condition, not a
 	// built-in row (#5622): the Hermes job watches Hermes-scheduled reports
 	// only, and leaves the roster when the last chat-delivered Hermes job

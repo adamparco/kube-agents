@@ -71,6 +71,24 @@ schema.
   (bad or missing auth), `404` (unknown source), `413` (oversize body), `429`
   (hourly budget exceeded, with `Retry-After`), or `503` (overloaded).
 
+## Built-in In-Cluster Ingress
+
+`session_kv_server.py` mounts `POST /v1/signals/<source>` and
+`GET /v1/signals/stats` directly on loopback using `SESSION_KV_DB_PATH` (the
+existing `session_kv.db` SQLite WAL database) for storm-control state, and
+`agent-api-auth` (`credential_proxy.py`) forwards them behind the existing
+`<agent>.<ns>.svc.cluster.local:8642` Service with `Authorization: Bearer <API_SERVER_KEY>`
+and a 1 MiB body limit.
+
+- Without `SIGNALS_CONFIG_FILE`, all 9 built-in adapter names are accepted with
+  default storm control and no live snapshot capture.
+- Set `SIGNALS_CONFIG_FILE` to restrict allowed sources, set per-source hourly
+  budgets, or enable custom routing and snapshots (reloaded when mtime changes).
+- In-cluster callers (or an Ingress/HTTPRoute) must be admitted by
+  `spec.networkPolicy.agentAPIClients`. Third-party senders that only support
+  HMAC signatures without `API_SERVER_KEY` should front the gateway with a
+  proxy or run the standalone `python3 -m agentic.signals serve` receiver.
+
 ## Platform-Only Filter
 
 When `--platform-only` is enabled:

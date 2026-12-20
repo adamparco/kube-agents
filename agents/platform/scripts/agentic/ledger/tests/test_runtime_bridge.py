@@ -1,0 +1,500 @@
+"""Offline unit tests for runtime_bridge, pr_risk_gate sweep, and gateway forwarding."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[3]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from agentic import runtime_bridge
+from agentic.ledger import OUTCOME_SCHEMA, OutcomeStore
+from agentic.ledger.cli import EXIT_INVALID, main as ledger_main
+from agentic.signals.adapters import AdapterError
+from agentic.signals.storm import StormController
+import credential_proxy
+import forge
+import github_scan_gate
+
+
+def _sample_outcome(run_id: str, *, verified: float = 0.0, modeled: float = 120.0) -> dict:
+    return {
+        "schema": OUTCOME_SCHEMA,
+        "run_id": run_id,
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "capability": "storage-csi-guard",
+        "capability_kind": "conformance",
+        "criteria_revision": "abc123def4567890",
+        "trigger_kind": "schedule",
+        "trigger_id": f"trig-{run_id}",
+        "scope": {"clusters": ["prod-a"], "namespaces": ["media"], "repo": "acme/gitops"},
+        "status": "verified" if verified > 0 else "proposed",
+        "command_receipts": [],
+        "evidence_refs": [],
+        "token_usage": {
+            "input_tokens": 1000,
+            "output_tokens": 250,
+            "model": "gemini-test",
+            "cost_usd": 0.05,
+        },
+        "latency_ms": 420,
+        "time_to_triage_s": 12.0,
+        "pr": {
+            "forge": "github",
+            "repo": "acme/gitops",
+            "number": 7,
+            "url": f"https://github.com/acme/gitops/pull/{run_id}",
+            "state": "merged" if verified > 0 else "open",
+            "edited_by_human": False,
+            "risk_level": "low",
+        },
+        "impact": {
+            "modeled_monthly_usd": modeled,
+            "verified_monthly_usd": verified,
+            "findings_count": 1,
+            "findings_fixed": 1 if verified > 0 else 0,
+            "incidents_avoided": 0,
+            "unit_notes": "unit test",
+        },
+        "verdict_summary": "test run",
+    }
+
+
+def _alertmanager_payload(
+    fingerprint: str = "fp-node-1",
+    alertname: str = "NodeNotReady",
+    *,
+    cluster: str = "prod-a",
+    namespace: str = "kube-system",
+    node: str = "gke-prod-a-pool-1-node-a",
+) -> dict:
+    return {
+        "receiver": "kube-agents",
+        "status": "firing",
+        "groupKey": f"{{}}:{{alertname={alertname!r}}}",
+        "alerts": [
+            {
+                "status": "firing",
+                "fingerprint": fingerprint,
+                "labels": {
+                    "alertname": alertname,
+                    "severity": "critical",
+                    "cluster": cluster,
+                    "namespace": namespace,
+                    "node": node,
+                },
+                "annotations": {
+                    "summary": f"{alertname} on node-a",
+                    "description": "Node kubelet stopped posting status.",
+                },
+                "startsAt": "2026-12-20T12:00:00Z",
+            }
+        ],
+    }
+
+
+class RuntimeBridgeTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        runtime_bridge.reset_caches()
+
+    def test_storm_and_ledger_share_single_sqlite_db_and_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            # Seed a Session KV style table first to confirm zero collisions.
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY, metadata TEXT)")
+                conn.commit()
+
+            storm = StormController(db_path=db_path)
+            store = OutcomeStore(db_path)
+            store.record(_sample_outcome("run-persist-1", verified=250.0, modeled=0.0))
+            storm.close()
+
+            with closing(sqlite3.connect(db_path)) as conn:
+                tables = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+            self.assertTrue({"session_metadata", "outcome_runs", "episodes"}.issubset(tables))
+
+            # Reopen via runtime_bridge after clearing caches.
+            runtime_bridge.reset_caches()
+            summary = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+            self.assertEqual(summary["totals"]["runs_total"], 1)
+            self.assertEqual(summary["totals"]["verified_monthly_usd"], 250.0)
+
+    def test_ingest_signal_dispatch_dedup_unknown_and_skill_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            with mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: ""}):
+                results1, body1, retry1 = runtime_bridge.ingest_signal(
+                    db_path, "alertmanager", _alertmanager_payload()
+                )
+                self.assertIsNone(retry1)
+                self.assertEqual(len(runtime_bridge.dispatchable_entries(results1)), 1)
+                self.assertGreaterEqual(body1.get("received", 1), 1)
+
+                # Identical alert is deduplicated.
+                results2, _, retry2 = runtime_bridge.ingest_signal(
+                    db_path, "alertmanager", _alertmanager_payload()
+                )
+                self.assertIsNone(retry2)
+                self.assertEqual(runtime_bridge.dispatchable_entries(results2), [])
+
+                stats = runtime_bridge.signal_stats(db_path)
+                self.assertIn("alertmanager", stats["adapters"])
+                self.assertEqual(stats["sources"], [])
+
+                with self.assertRaises(AdapterError):
+                    runtime_bridge.ingest_signal(db_path, "no-such-adapter", {})
+                with self.assertRaises(AdapterError):
+                    runtime_bridge.ingest_signal(db_path, "../bad", {})
+
+        self.assertEqual(runtime_bridge.skill_for_signal({"kind": "alert"}), "cross-plane-investigator")
+        self.assertEqual(runtime_bridge.skill_for_signal({"kind": "advisory"}), "impact-advisor")
+        self.assertEqual(runtime_bridge.skill_for_signal({"kind": "pr-event"}), "change-impact-reviewer")
+        self.assertEqual(runtime_bridge.skill_for_signal({"kind": "drift"}), "conformance-auditor")
+
+    def test_ingest_signal_custom_config_rate_limit_and_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "sources": {
+                            "prod-alerts": {
+                                "adapter": "alertmanager",
+                                "budget_per_hour": 1,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            results1, _, retry1 = runtime_bridge.ingest_signal(
+                db_path, "prod-alerts", _alertmanager_payload("fp-1", "AlertOne"), config_path=cfg_path
+            )
+            self.assertIsNone(retry1)
+            self.assertEqual(len(runtime_bridge.dispatchable_entries(results1)), 1)
+
+            # Second distinct alert on a different cluster/namespace hits the hourly budget of 1.
+            results2, _, retry2 = runtime_bridge.ingest_signal(
+                db_path,
+                "prod-alerts",
+                _alertmanager_payload(
+                    "fp-2", "AlertTwo", cluster="prod-b", namespace="payments", node="gke-prod-b-node-1"
+                ),
+                config_path=cfg_path,
+            )
+            self.assertEqual(runtime_bridge.dispatchable_entries(results2), [])
+            self.assertIsNotNone(retry2)
+            self.assertGreaterEqual(retry2 or 0, 1)
+
+            # Unlisted source is rejected when config.sources is non-empty.
+            with self.assertRaises(AdapterError):
+                runtime_bridge.ingest_signal(
+                    db_path, "alertmanager", _alertmanager_payload("fp-3"), config_path=cfg_path
+                )
+
+    def test_ledger_cli_defaults_db_to_session_kv_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            in_path = Path(tmp) / "outcome.json"
+            in_path.write_text(json.dumps(_sample_outcome("cli-env-1", verified=80.0)), encoding="utf-8")
+
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"SESSION_KV_DB_PATH": ""}), redirect_stderr(err):
+                code = ledger_main(["summary"])
+            self.assertEqual(code, EXIT_INVALID)
+
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"SESSION_KV_DB_PATH": str(db_path)}), redirect_stdout(out):
+                self.assertEqual(ledger_main(["record", "--input", str(in_path)]), 0)
+            out2 = io.StringIO()
+            with mock.patch.dict(os.environ, {"SESSION_KV_DB_PATH": str(db_path)}), redirect_stdout(out2):
+                self.assertEqual(ledger_main(["summary", "--format", "json"]), 0)
+            parsed = json.loads(out2.getvalue())
+            self.assertEqual(parsed["totals"]["runs_total"], 1)
+            self.assertEqual(parsed["totals"]["verified_monthly_usd"], 80.0)
+
+
+class _FakeForgeProvider:
+    def __init__(self, prs_by_repo: dict[str, list[forge.PullRequest]], viewer: str = "kube-agent-bot") -> None:
+        self._prs = prs_by_repo
+        self._viewer = viewer
+
+    def viewer_login(self, repo: str) -> str:
+        return self._viewer
+
+    def list_open_prs(self, repo: str) -> list[forge.PullRequest]:
+        return list(self._prs.get(repo, []))
+
+
+class PrRiskGateSweepTests(unittest.TestCase):
+    def test_sweep_filters_dedups_settles_and_refires_on_new_sha(self) -> None:
+        repo = "acme/gitops"
+        sha1 = "1111222233334444555566667777888899990000"
+        sha2 = "aaaabbbbccccddddeeeeffff0000111122223333"
+        prs = [
+            forge.PullRequest(number=1, head_ref="feat/human", author="alice", head_sha=sha1),
+            forge.PullRequest(number=2, head_ref="agent/fix", author="kube-agent-bot", head_sha=sha1),
+            forge.PullRequest(number=3, head_ref="feat/ignored", author="bob", labels=(forge.IGNORE_LABEL,), head_sha=sha1),
+            forge.PullRequest(number=4, head_ref="feat/nosha", author="carol", head_sha=""),
+        ]
+        provider = _FakeForgeProvider({repo: prs})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = {"HERMES_HOME": str(home), "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "3"}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=[repo]),
+                mock.patch.object(forge, "provider_for", return_value=provider),
+                mock.patch.object(forge, "is_agent_pull_request", side_effect=lambda pr, r, v: pr.author == v),
+            ):
+                # dry_run does not persist seen file.
+                dry = github_scan_gate.sweep_pr_risk_gate(dry_run=True)
+                self.assertEqual(len(dry.cards), 1)
+                self.assertIn(sha1[:12], dry.cards[0].body)
+                if dry.settle:
+                    dry.settle(True)
+                seen_file = home / github_scan_gate.PR_RISK_GATE_RECORD
+                self.assertFalse(seen_file.exists())
+
+                # settle(False) does not persist seen file.
+                failed = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual(len(failed.cards), 1)
+                if failed.settle:
+                    failed.settle(False)
+                self.assertFalse(seen_file.exists())
+
+                # settle(True) persists; next tick emits 0 cards.
+                ok = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual(len(ok.cards), 1)
+                assert ok.settle is not None
+                ok.settle(True)
+                self.assertTrue(seen_file.exists())
+                self.assertEqual(github_scan_gate.sweep_pr_risk_gate().cards, [])
+
+                # New head SHA re-fires.
+                prs[0] = forge.PullRequest(number=1, head_ref="feat/human", author="alice", head_sha=sha2)
+                provider._prs[repo] = prs
+                updated = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual(len(updated.cards), 1)
+                self.assertIn(sha2[:12], updated.cards[0].body)
+
+    def test_sweep_respects_disabled_flag_and_max_per_tick(self) -> None:
+        repo = "acme/gitops"
+        sha = "1234567890abcdef1234567890abcdef12345678"
+        prs = [
+            forge.PullRequest(number=i, head_ref=f"feat/{i}", author="alice", head_sha=sha)
+            for i in range(1, 6)
+        ]
+        provider = _FakeForgeProvider({repo: prs})
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "false"}),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=[repo]),
+                mock.patch.object(forge, "provider_for", return_value=provider),
+            ):
+                self.assertEqual(github_scan_gate.sweep_pr_risk_gate().cards, [])
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "2"},
+                ),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=[repo]),
+                mock.patch.object(forge, "provider_for", return_value=provider),
+                mock.patch.object(forge, "is_agent_pull_request", return_value=False),
+            ):
+                self.assertEqual(len(github_scan_gate.sweep_pr_risk_gate().cards), 2)
+
+
+class GatewaySessionKVForwardingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.kv_requests: list[tuple[str, str, str, bytes]] = []
+        self.upstream_requests: list[tuple[str, str]] = []
+        kv_log = self.kv_requests
+        up_log = self.upstream_requests
+
+        class _FakeKV(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                kv_log.append(("GET", self.path, self.headers.get("Authorization", ""), b""))
+                if self.path.startswith("/v1/value/export.csv"):
+                    data = b"capability,runs\nstorage-csi-guard,1\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                data = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n)
+                kv_log.append(("POST", self.path, self.headers.get("Authorization", ""), body))
+                data = json.dumps({"accepted": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class _FakeUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                up_log.append(("POST", self.path))
+                data = b'{"error":"not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.kv_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeKV)
+        self.up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+        kv_port = self.kv_srv.server_address[1]
+        up_port = self.up_srv.server_address[1]
+
+        class _Proxy(credential_proxy.AgentAPIProxyHandler):
+            external_key = "ext-secret-key"
+            upstream_key = "up-secret-key"
+            upstream_host = "127.0.0.1"
+            upstream_port = up_port
+            session_kv_host = "127.0.0.1"
+            session_kv_port = kv_port
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self.proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Proxy)
+        self.proxy_port = self.proxy_srv.server_address[1]
+        for srv in (self.kv_srv, self.up_srv, self.proxy_srv):
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+    def tearDown(self) -> None:
+        for srv in (self.proxy_srv, self.kv_srv, self.up_srv):
+            srv.shutdown()
+            srv.server_close()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = "ext-secret-key",
+        body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy_port, timeout=5)
+        try:
+            headers = dict(extra_headers or {})
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            if body is not None:
+                headers.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def test_forwards_allowlisted_value_and_signal_routes_and_enforces_auth(self) -> None:
+        with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-secret"}):
+            # Missing / wrong key rejected.
+            status, _, _ = self._req("GET", "/api/value", token=None)
+            self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
+            status, _, _ = self._req("GET", "/api/value", token="wrong")
+            self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
+
+            # GET /api/value?days=7 -> /v1/value?days=7 with kv-secret.
+            status, hdrs, raw = self._req("GET", "/api/value?days=7")
+            self.assertEqual(status, HTTPStatus.OK)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(json.loads(raw)["path"], "/v1/value?days=7")
+            self.assertEqual(self.kv_requests[-1][2], "Bearer kv-secret")
+
+            # GET /api/value/export.csv preserves CSV content-type.
+            status, hdrs, raw = self._req("GET", "/api/value/export.csv")
+            self.assertEqual(status, HTTPStatus.OK)
+            self.assertIn("text/csv", hdrs.get("content-type", ""))
+            self.assertIn(b"storage-csi-guard", raw)
+
+            # GET /v1/signals/stats and POST /v1/signals/alertmanager.
+            status, _, _ = self._req("GET", "/v1/signals/stats")
+            self.assertEqual(status, HTTPStatus.OK)
+            payload = b'{"alerts":[]}'
+            status, _, raw = self._req("POST", "/v1/signals/alertmanager", body=payload)
+            self.assertEqual(status, HTTPStatus.OK)
+            self.assertEqual(self.kv_requests[-1], ("POST", "/v1/signals/alertmanager", "Bearer kv-secret", payload))
+
+            # Invalid source rejected with 400.
+            status, _, _ = self._req("POST", "/v1/signals/BAD_SOURCE!", body=b"{}")
+            self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+
+            # Oversized Content-Length rejected with 413 (no KV hit).
+            kv_before = len(self.kv_requests)
+            status, _, _ = self._req(
+                "POST",
+                "/v1/signals/alertmanager",
+                body=b"",
+                extra_headers={"Content-Length": str(credential_proxy.AGENT_API_SIGNAL_MAX_BYTES + 1)},
+            )
+            self.assertEqual(status, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            self.assertEqual(len(self.kv_requests), kv_before)
+
+            # POST /api/value/runs is NOT forwarded to Session KV.
+            kv_before = len(self.kv_requests)
+            self._req("POST", "/api/value/runs", body=b"{}")
+            self.assertEqual(len(self.kv_requests), kv_before)
+
+    def test_fails_closed_when_session_kv_key_unset_and_rejects_crlf(self) -> None:
+        with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": ""}):
+            status, _, _ = self._req("GET", "/api/value")
+            self.assertEqual(status, HTTPStatus.SERVICE_UNAVAILABLE)
+
+        # Direct call checks CRLF guard in _proxy_session_kv.
+        handler = object.__new__(credential_proxy.AgentAPIProxyHandler)
+        handler.command = "GET"
+        handler.send_error = mock.MagicMock()
+        with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-secret"}):
+            handler._proxy_session_kv("/v1/value", "days=7\r\nX-Injected: 1", None)
+        handler.send_error.assert_called_once_with(HTTPStatus.BAD_REQUEST)
+
+
+if __name__ == "__main__":
+    unittest.main()
