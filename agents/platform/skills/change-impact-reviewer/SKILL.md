@@ -110,9 +110,11 @@ Follow the active capability pack's attached references and criteria when presen
 
 Separate live observed facts from hypothetical what-if assumptions when both appear in the prompt.
 
-## 5. Record Outcome in Ledger (Optional)
+## 5. Proactive PR Gate Commenting & Ledger Outcome
 
-When the caller provides a ledger SQLite database path, record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary`:
+When invoked proactively by the `pr_risk_gate` sweep for an open non-agent PR at `<head_sha>`, check existing PR comments first and stop if a comment already contains `<!-- kube-agents-pr-gate:<head_sha_12> -->` (first 12 hex characters). Otherwise post one concise review comment beginning with that marker (covering `gke-change-impact-preflight` for GKE Terraform/OpenTofu/KCC changes and `iac-pr-risk-gate` for Helm/Kustomize/YAML/TF changes) and never merge, approve, or mutate the PR branch.
+
+When `SESSION_KV_DB_PATH` or an explicit ledger SQLite database path is configured, record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary`:
 
 ```bash
 python3 -m agentic.ledger record --db <ledger-db> --input <outcome-path>

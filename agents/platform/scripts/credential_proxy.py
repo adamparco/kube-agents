@@ -2296,6 +2296,17 @@ LOG_MSEC_FORMAT = "%s.%03dZ"
 # snapshot and cluster profile identities from the data volume, plus local
 # k8s-event-watcher readiness from its metrics port on loopback.
 AGENT_API_SCOPE_PATH = "/api/scope"
+AGENT_API_VALUE_PATHS = frozenset(
+    {"/api/value", "/api/value/export.csv", "/api/value/export.md", "/api/value/refinements"}
+)
+AGENT_API_SIGNALS_PREFIX = "/v1/signals/"
+AGENT_API_SIGNALS_STATS_PATH = "/v1/signals/stats"
+AGENT_API_SIGNAL_SOURCE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+AGENT_API_SESSION_KV_HOST = "127.0.0.1"
+AGENT_API_SESSION_KV_PORT = 8699
+AGENT_API_SESSION_KV_KEY_ENV = "SESSION_KV_API_KEY"
+AGENT_API_SIGNAL_MAX_BYTES = 1_048_576
+AGENT_API_SESSION_KV_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 AGENT_API_FLEET_SCOPE_FILE = "fleet_scope.json"
 # Match fleet_scope_targets.LISTING_MAX_JSON_BYTES so any real fleet scope
 # snapshot is accepted while an agent-written multi-GiB file on /opt/data
@@ -12389,6 +12400,8 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     upstream_key: str
     upstream_host = "127.0.0.1"
     upstream_port = 8642
+    session_kv_host = AGENT_API_SESSION_KV_HOST
+    session_kv_port = AGENT_API_SESSION_KV_PORT
     workspace_root: str = "/opt/data"
     max_request_bytes = 10 * 1024 * 1024
     protocol_version = "HTTP/1.1"
@@ -12451,9 +12464,51 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._drain_request_body()
             self.send_error(HTTPStatus.UNAUTHORIZED)
             return
-        if self.command == "GET" and urllib.parse.urlsplit(self.path).path == AGENT_API_SCOPE_PATH:
+        parsed_url = urllib.parse.urlsplit(self.path)
+        req_path = parsed_url.path
+        if self.command == "GET" and req_path == AGENT_API_SCOPE_PATH:
             self._drain_request_body()
             self._handle_scope()
+            return
+        if self.command == "GET" and req_path in AGENT_API_VALUE_PATHS:
+            self._drain_request_body()
+            self._proxy_session_kv("/v1" + req_path[len("/api") :], parsed_url.query, None)
+            return
+        if self.command == "GET" and req_path == AGENT_API_SIGNALS_STATS_PATH:
+            self._drain_request_body()
+            self._proxy_session_kv(req_path, "", None)
+            return
+        if self.command == "POST" and req_path.startswith(AGENT_API_SIGNALS_PREFIX):
+            source = req_path[len(AGENT_API_SIGNALS_PREFIX) :]
+            if not AGENT_API_SIGNAL_SOURCE_RE.fullmatch(source):
+                self._drain_request_body()
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                sig_len = int(self.headers.get("Content-Length", "0"))
+                sig_lens = {int(v) for v in self.headers.get_all("Content-Length") or ["0"]}
+            except ValueError:
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if len(sig_lens) != 1 or sig_len < 0:
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if sig_len > AGENT_API_SIGNAL_MAX_BYTES:
+                self.close_connection = True
+                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
+            sig_body = self.rfile.read(sig_len) if sig_len else b""
+            if len(sig_body) < sig_len:
+                self.close_connection = True
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            self._proxy_session_kv(f"/v1/signals/{source}", "", sig_body)
             return
         # The bridge-session refusal runs in two halves. What the request line
         # and headers say on their own (a literal `a2a-*`) is answered before the
@@ -12578,6 +12633,52 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _drain_request_body(self) -> None:
         """Drain the body before a pre-authentication refusal; see drain_request_body."""
         drain_request_body(self, self.max_request_bytes)
+
+    def _proxy_session_kv(self, path: str, query: str, body: bytes | None) -> None:
+        """Forward an allowlisted read-only value or signal route to loopback Session KV."""
+        kv_key = os.getenv(AGENT_API_SESSION_KV_KEY_ENV, "").strip()
+        if not kv_key:
+            self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        target = f"{path}?{query}" if query else path
+        if "\r" in target or "\n" in target:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        headers = {
+            "Authorization": f"Bearer {kv_key}",
+            "Accept": "*/*",
+            "Connection": "close",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+        conn = http.client.HTTPConnection(self.session_kv_host, self.session_kv_port, timeout=15)
+        try:
+            conn.request(self.command, target, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(AGENT_API_SESSION_KV_MAX_RESPONSE_BYTES + 1)
+        except (OSError, http.client.HTTPException, ValueError):
+            self.send_error(HTTPStatus.BAD_GATEWAY)
+            return
+        finally:
+            conn.close()
+        if len(raw) > AGENT_API_SESSION_KV_MAX_RESPONSE_BYTES:
+            self.send_error(HTTPStatus.BAD_GATEWAY)
+            return
+        self.send_response(resp.status, self._sanitize_header(resp.reason))
+        for hdr in ("Content-Type", "Content-Disposition", "Retry-After"):
+            val = resp.getheader(hdr)
+            if val is not None:
+                self.send_header(hdr, self._sanitize_header(val))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            self.wfile.write(raw)
+            self.wfile.flush()
 
     def _handle_scope(self) -> None:
         """Answer GET /api/scope with the reconcile snapshot, profile identities, and watcher status."""

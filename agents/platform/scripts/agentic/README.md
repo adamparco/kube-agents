@@ -7,3 +7,5 @@ Five small, domain-agnostic runtime primitives shared by built-in skills and cus
 - [capabilities/README.md](capabilities/README.md): declarative capability pack loader (`kube-agents.capability/v1`), upgrade-safe criteria overlays with immutable `red_lines`, declarative blueprint comparison, and unified run planning.
 - [verify/README.md](verify/README.md): multi-format diff rendering (YAML, Helm, Kustomize, Terraform/KCC), declarative invariant checks (`kube-agents.verify/v1`), registry-driven autonomy controls, and the multi-forge kill switch.
 - [ledger/README.md](ledger/README.md): indexed outcome and evidence ledger (`kube-agents.outcome/v1`), modeled-vs-verified value summaries, CAB-ready evidence packets, and Git-reviewed refinement proposals.
+
+In deployed pods, `runtime_bridge.py` wires `signals` and `ledger` onto the existing `session_kv.db` SQLite WAL database and `agent-api-auth` gateway so no extra database, PVC, or sidecar is needed.
