@@ -355,6 +355,11 @@ SKIP_LABELS = [
     # delivery stage when no chat thread took it (bootstrap_delivery.py):
     # a record to read, not a task to resolve.
     "agent:onboarding",
+    # Proactive capability-pack advisory reports (including auto-drafted
+    # postmortems) and migration-readiness discovery issues, deduplicated by
+    # marker and owned by their producing pack rather than the issue resolver.
+    "kube-agents:advisory",
+    "kube-agents:migration",
 ]
 
 # How wide the poll looks before ranking. `comments` is deliberately not asked

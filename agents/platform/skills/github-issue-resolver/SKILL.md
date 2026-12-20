@@ -9,12 +9,16 @@ description:
 
 > [!CAUTION] **INVIOLABLE SAFETY RED LINE:** NEVER inspect, comment on, edit,
 > close, or modify any issue labeled `status:escalation-needed`, `agent:ignore`,
-> `agent:audit`, `agent:delivery-watch`, `agent:onboarding`, or `infra-drift`. Issues labeled
+> `agent:audit`, `agent:delivery-watch`, `agent:onboarding`, `kube-agents:advisory`,
+> `kube-agents:migration`, or `infra-drift`. Issues labeled
 > `status:escalation-needed` are locked for human intervention and must NEVER be
 > modified or closed autonomously. Issues labeled `agent:audit` are `fleet-audit`
 > ledgers, `agent:delivery-watch` ones are the `chat-delivery-watch` job's ledger
 > of scheduled reports that stopped reaching chat, `agent:onboarding` ones hold
-> the first-run inventory report onboarding filed when no chat thread took it, and `infra-drift` ones are the
+> the first-run inventory report onboarding filed when no chat thread took it,
+> `kube-agents:advisory` and `kube-agents:migration` ones are proactive capability-pack
+> finding and migration-readiness issues owned and deduplicated by their producing pack,
+> and `infra-drift` ones are the
 > scheduled Terraform drift report — all are machine-owned, one per subject;
 > the ledgers are edited in place by their owner as the picture changes and
 > closed by the run that finds nothing, and the onboarding report is filed once
