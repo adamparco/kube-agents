@@ -7,7 +7,9 @@ Reuses the existing persistent ``session_kv.db`` SQLite WAL database on the
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from agentic.signals.schema import (
     KIND_PR_EVENT,
     SELF_BRANCH_PREFIXES,
     STATE_FIRING,
+    compute_episode_key,
     is_dns_label,
 )
 from agentic.signals.server import (
@@ -295,6 +298,55 @@ def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     continue
         kept.append(entry)
     return kept
+
+
+def has_recent_pr_event(
+    db_path: str | Path | None,
+    repo: str,
+    pr_number: int | str,
+    head_sha: str,
+    *,
+    max_age_seconds: float = 900.0,
+    now: float | None = None,
+) -> bool:
+    """Return True if a firing ``pr-event`` for ``repo#pr@sha`` was recorded recently.
+
+    Checks both GitHub (``#``) and GitLab (``!``) ``dedupe_id`` templates across
+    every active ``pr-event`` source name in ``episodes`` using a strictly
+    read-only SQLite connection so the periodic ``pr_risk_gate`` sweep can skip
+    in-flight push reviews without duplicating LLM cards or creating files.
+    """
+    if not db_path or not repo or not head_sha:
+        return False
+    path = Path(db_path)
+    if not path.is_file():
+        return False
+    cutoff = (time.time() if now is None else float(now)) - max(0.0, float(max_age_seconds))
+    dedupe_ids = (f"{repo}#{pr_number}@{head_sha}", f"{repo}!{pr_number}@{head_sha}")
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            sources = [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT source FROM episodes WHERE kind = ? AND state = ? AND last_seen >= ?",
+                    (KIND_PR_EVENT, STATE_FIRING, cutoff),
+                ).fetchall()
+                if row and row[0]
+            ]
+            if not sources:
+                return False
+            keys = [compute_episode_key(KIND_PR_EVENT, src, did) for src in sources for did in dedupe_ids]
+            placeholders = ",".join("?" for _ in keys)
+            row = conn.execute(
+                f"SELECT 1 FROM episodes WHERE episode_key IN ({placeholders}) AND state = ? AND parent_episode_key = '' AND last_seen >= ? LIMIT 1",
+                (*keys, STATE_FIRING, cutoff),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
 
 
 def skill_for_signal(signal: dict[str, Any], matches: list[dict[str, Any]] | None = None) -> str:

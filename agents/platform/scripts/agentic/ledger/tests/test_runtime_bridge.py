@@ -453,6 +453,74 @@ class PrRiskGateSweepTests(unittest.TestCase):
                 seen = json.loads((Path(tmp) / github_scan_gate.PR_RISK_GATE_RECORD).read_text(encoding="utf-8"))
                 self.assertEqual(seen.get(f"{repo}#10"), sha)
 
+    def test_sweep_skips_inflight_push_review_without_marking_seen_and_retries_after_grace(self) -> None:
+        repo = "acme/gitops"
+        sha = "abcdef0123456789abcdef0123456789abcdef01"
+        gl_sha = "fedcba9876543210fedcba9876543210fedcba98"
+        pr_gh = forge.PullRequest(number=42, head_ref="feat/tf", author="alice", head_sha=sha)
+        provider = _FakeForgeProvider({repo: [pr_gh]})
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "sources": {
+                        "custom-gh-pr": {"adapter": "github-pr"},
+                        "gitlab-mr": {"adapter": "gitlab-mr"},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            gh_payload = {
+                "action": "opened",
+                "number": 42,
+                "repository": {"full_name": repo},
+                "pull_request": {
+                    "number": 42,
+                    "title": "TF change",
+                    "head": {"ref": "feat/tf", "sha": sha, "repo": {"full_name": repo}},
+                    "base": {"ref": "main"},
+                },
+            }
+            gl_payload = {
+                "object_attributes": {
+                    "action": "open",
+                    "iid": 9,
+                    "title": "MR change",
+                    "source_branch": "feat/mr",
+                    "target_branch": "main",
+                    "last_commit": {"id": gl_sha},
+                },
+                "project": {"path_with_namespace": repo},
+            }
+            runtime_bridge.ingest_signal(db_path, "custom-gh-pr", gh_payload, config_path=cfg_path)
+            runtime_bridge.ingest_signal(db_path, "gitlab-mr", gl_payload, config_path=cfg_path)
+            self.assertTrue(runtime_bridge.has_recent_pr_event(db_path, repo, 42, sha, max_age_seconds=900))
+            self.assertTrue(runtime_bridge.has_recent_pr_event(db_path, repo, 9, gl_sha, max_age_seconds=900))
+            self.assertFalse(runtime_bridge.has_recent_pr_event(db_path, repo, 42, "0" * 40, max_age_seconds=900))
+            self.assertFalse(runtime_bridge.has_recent_pr_event(Path(tmp) / "missing.db", repo, 42, sha))
+
+            env = {
+                "HERMES_HOME": tmp,
+                "PR_RISK_GATE_ENABLED": "true",
+                "PR_RISK_GATE_MAX_PER_TICK": "5",
+                "SESSION_KV_DB_PATH": str(db_path),
+            }
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=[repo]),
+                mock.patch.object(forge, "provider_for", return_value=provider),
+                mock.patch.object(forge, "is_agent_pull_request", return_value=False),
+            ):
+                res = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual(res.cards, [])
+                # Must NOT persist seen while in-flight so a crashed push card is retried after grace.
+                self.assertFalse((Path(tmp) / github_scan_gate.PR_RISK_GATE_RECORD).exists())
+                # Once grace window expires with no bot comment, poll queues the fallback card.
+                with mock.patch.object(github_scan_gate, "PR_RISK_GATE_PUSH_GRACE_SECONDS", 0):
+                    res_retry = github_scan_gate.sweep_pr_risk_gate()
+                    self.assertEqual(len(res_retry.cards), 1)
+
     def test_pr_labeled_does_not_dedup_ready_or_spend_budget_and_forks_not_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "session_kv.db"

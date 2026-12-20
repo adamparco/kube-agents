@@ -11,8 +11,8 @@
 # Optional tuning:
 #   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker;
 #                                        when unset, any user.type == "Bot" comment is accepted)
-#   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 240; 0 = fire-and-forget)
-#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review does not arrive before timeout; default false)
+#   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 360; 0 = fire-and-forget)
+#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review times out or returns UNKNOWN; default false)
 name: kube-agents PR risk gate
 
 on:
@@ -44,7 +44,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BOT_LOGIN: ${{ vars.KUBE_AGENTS_BOT_LOGIN }}
-          WAIT_SEC: ${{ vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '240' }}
+          WAIT_SEC: ${{ vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '360' }}
           FAIL_OPEN: ${{ vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false' }}
         run: |
           set -euo pipefail
@@ -71,7 +71,7 @@ jobs:
           marker = f"<!-- kube-agents-pr-gate:{sha12} -->"
           token = os.environ["GH_TOKEN"]
           want_login = os.environ.get("BOT_LOGIN", "").strip().lower().removesuffix("[bot]")
-          wait_sec = max(0, int(os.environ.get("WAIT_SEC", "240")))
+          wait_sec = max(0, int(os.environ.get("WAIT_SEC", "360")))
           fail_open = os.environ.get("FAIL_OPEN", "false").strip().lower() == "true"
           deadline = time.time() + wait_sec
           url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments?per_page=100"
@@ -93,8 +93,18 @@ jobs:
                   elif user.get("type") != "Bot":
                       continue
                   print(f"Found kube-agents gate comment by {user.get('login')} for {sha12}.")
-                  if re.search(r"(\bBLOCK\s+MERGE\b|\bVerdict\b[:*`\s]+(FAIL|BLOCK)\b)", body, re.I):
+                  if re.search(
+                      r"(?:PR\s+Risk\s+Gate|(?:Gate\s+)?Verdict)[\s*`]*:[\s*`]*(?:FAIL|BLOCK)\b|\bBLOCK\s+MERGE\b|\bFAIL\s*\(\s*BLOCK\s*\)",
+                      body,
+                      re.I,
+                  ):
                       print("::error::kube-agents PR risk gate blocked merge; see PR comment.")
+                      sys.exit(1)
+                  if re.search(r"(?:PR\s+Risk\s+Gate|(?:Gate\s+)?Verdict)[\s*`]*:[\s*`]*UNKNOWN\b", body, re.I):
+                      if fail_open:
+                          print("::warning::kube-agents PR risk gate returned UNKNOWN (fail-open enabled); see PR comment.")
+                          sys.exit(0)
+                      print("::error::kube-agents PR risk gate returned UNKNOWN (fail-closed); see PR comment.")
                       sys.exit(1)
                   print("kube-agents PR risk gate passed.")
                   sys.exit(0)
