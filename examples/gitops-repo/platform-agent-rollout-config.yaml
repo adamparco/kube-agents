@@ -1,0 +1,59 @@
+# Reference rollout configuration showing all Day-1 config knobs for the
+# Platform Agent: admitting in-namespace webhook callers, mounting an optional
+# signals.yaml allowlist/budget ConfigMap at /etc/kube-agents-signals/signals.yaml,
+# setting PR risk-gate and ledger host-cost env knobs, and pausing a schedule.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-agent-signals
+  namespace: kubeagents-system
+data:
+  signals.yaml: |
+    default_budget_per_hour: 60
+    dedup_window_seconds: 900
+    fold_window_seconds: 300
+    capture_live: false
+    sources:
+      alertmanager:
+        adapter: alertmanager
+        budget_per_hour: 60
+      cloud-monitoring:
+        adapter: cloud-monitoring
+        budget_per_hour: 60
+      github-pr:
+        adapter: github-pr
+        budget_per_hour: 120
+      pubsub:
+        adapter: pubsub
+        budget_per_hour: 60
+---
+# Snippet to merge into your PlatformAgent spec (or Helm platformAgent values):
+#
+# spec:
+#   networkPolicy:
+#     agentAPIClients:
+#       - podLabels:
+#           app.kubernetes.io/name: alertmanager-forwarder
+#   deployment:
+#     env:
+#       - name: PR_RISK_GATE_ENABLED
+#         value: "true"   # set "false" to disable the 10-minute fallback PR sweep
+#       - name: PR_RISK_GATE_MAX_PER_TICK
+#         value: "3"
+#       - name: VALUE_LEDGER_HOST_MONTHLY_USD
+#         value: "185"
+#     extraVolumes:
+#       - name: signals-config
+#         configMap:
+#           name: platform-agent-signals
+#           optional: true
+#     extraVolumeMounts:
+#       - name: signals-config
+#         mountPath: /etc/kube-agents-signals
+#         readOnly: true
+#   schedules:
+#     suspendAll: false
+#     overrides:
+#       standard-to-autopilot-migration:
+#         suspend: false

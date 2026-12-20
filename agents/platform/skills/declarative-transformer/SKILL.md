@@ -131,3 +131,7 @@ Present a concise, plain-prose and table summary (under ~600 words; do **not** r
    - **Cutover:** weighted/canary traffic or workload shift with SLO guardrails (4xx/5xx, latency, pod readiness, error logs).
    - **Rollback:** immediate revert to the untouched legacy resource (DNS weight shift, selector revert, or `git revert`) with no destructive re-provisioning.
    - **Phase 2 cleanup (separate PR after soak):** exact legacy resources to remove only after verification and soak complete.
+
+### 7. Proactive Discovery Issues (Scheduled Runs)
+
+On weekly scheduled discovery runs for `ingress-to-gateway-migration` or `standard-to-autopilot-migration` (when autonomy is not paused or set to `explain`), open or update one deduplicated forge issue via the `version-control` skill (`issue-list`, `label-ensure`, `issue-create`, `issue-comment`, label `kube-agents:migration`) carrying `<!-- kube-agents-finding:<pack>:<fingerprint> -->` with the inventory/readiness table. Do not open unsolicited bulk migration PRs unless explicitly requested or opted in via `.kube-agents/criteria/<pack>.yaml`.

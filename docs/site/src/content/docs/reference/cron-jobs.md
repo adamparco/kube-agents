@@ -145,6 +145,9 @@ Generated from [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-la
 | `working-set-rightsizing` | Platform Agent | `30 9 * * 1` | — | yes | Run the weekly Working-Set Workload Rightsizing capability pack using the `economics-advisor` skill. Read t... |
 | `extended-channel-and-cuds` | Platform Agent | `0 10 * * 1` | — | yes | Run the weekly Extended Release Channel and CUD Optimizer capability pack using the `economics-advisor` ski... |
 | `burst-aware-gpu-tpu-efficiency` | Platform Agent | `30 10 * * 1` | — | yes | Run the weekly Burst-Aware GPU and TPU Efficiency capability pack using the `economics-advisor` skill. Read... |
+| `maintenance-policy-precedence` | Platform Agent | `55 7 * * 1` | — | yes | Run the weekly Maintenance Policy Precedence capability pack using the `change-impact-reviewer` skill. Read... |
+| `ingress-to-gateway-migration` | Platform Agent | `25 8 * * 2` | — | yes | Run the weekly Ingress to Gateway API migration discovery pass using the `declarative-transformer` skill. R... |
+| `standard-to-autopilot-migration` | Platform Agent | `25 8 * * 3` | — | yes | Run the weekly Standard to Autopilot readiness discovery pass using the `declarative-transformer` skill. Re... |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-jobs -->

@@ -615,7 +615,7 @@ normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positi
 # them: a managed resource that cannot apply records one of these on the object
 # and nothing else, so without them the event path never hears of it. Its
 # normal states (Updating, UpToDate, Deleting, Deleted) are not on the list.
-readonly EVENT_WATCHER_REASONS=Failed,FailedToDrainNode,NodeNotReady,FailedMount,Unhealthy,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp,\
+readonly EVENT_WATCHER_REASONS=Failed,FailedToDrainNode,NodeNotReady,FailedMount,FailedAttachVolume,FailedProvisioning,VolumeResizeFailed,FileSystemResizeFailed,Unhealthy,CrashLoopBackOff,BackOff,ImagePullBackOff,ErrImagePull,OOMKilled,Evicted,FailedCreate,FailedScheduling,TriggeredScaleUp,NotTriggerScaleUp,IssuanceFailed,SecretSyncedError,SyncLoadBalancerFailed,FailedSync,SyncFailed,ComparisonError,PolicyViolation,BackupFailed,RestoreFailed,\
 UpdateFailed,DeleteFailed,DependencyNotReady,DependencyNotFound,DependencyInvalid,ManagementConflict,Unmanaged,PreActuationTransformFailed,PostActuationTransformFailed
 
 # The settle period: how long a failure in the settle family (the crash-loop

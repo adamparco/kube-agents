@@ -80,6 +80,8 @@ VALID_ADAPTER_NAMES = frozenset(
         "pubsub",
         "k8s-event",
         "drift",
+        "github-pr",
+        "gitlab-mr",
     }
 )
 

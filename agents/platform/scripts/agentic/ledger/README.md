@@ -98,3 +98,5 @@ required:
 - `agent-api-auth` (`credential_proxy.py`) proxies the four read-only
   `GET /api/value*` routes behind `<agent>.<ns>.svc.cluster.local:8642` using
   `API_SERVER_KEY`; `POST /v1/value/runs` remains loopback-only.
+- Set `VALUE_LEDGER_HOST_MONTHLY_USD` in `PlatformAgent` `spec.deployment.env`
+  to include your monthly host runtime cost in `verified_roi_ratio`.
