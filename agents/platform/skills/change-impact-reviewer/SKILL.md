@@ -112,7 +112,9 @@ Separate live observed facts from hypothetical what-if assumptions when both app
 
 ## 5. Proactive PR Gate Commenting & Ledger Outcome
 
-When invoked proactively by the `pr_risk_gate` sweep for an open non-agent PR at `<head_sha>`, check existing PR comments first and stop if a comment already contains `<!-- kube-agents-pr-gate:<head_sha_12> -->` (first 12 hex characters). Otherwise post one concise review comment beginning with that marker (covering `gke-change-impact-preflight` for GKE Terraform/OpenTofu/KCC changes and `iac-pr-risk-gate` for Helm/Kustomize/YAML/TF changes) and never merge, approve, or mutate the PR branch.
+When invoked proactively by a push `pr-event` webhook (`github-pr` or `gitlab-mr`) or the `pr_risk_gate` 10-minute fallback sweep for an open non-agent PR at `<head_sha>`, check existing PR comments first and stop if a comment already contains `<!-- kube-agents-pr-gate:<head_sha_12> -->` (first 12 hex characters). Otherwise post one concise review comment beginning with that marker (covering `gke-change-impact-preflight` for GKE Terraform/OpenTofu/KCC changes, `iac-pr-risk-gate` for Helm/Kustomize/YAML/TF changes, and any other `triggers.pr: true` pack matching touched files such as storage, networking, GitOps/policy, blueprint, backup, maintenance, CVE, WIF, or golden-path onboarding) and never merge, approve, or mutate the PR branch.
+
+When running `maintenance-policy-precedence` (`advisory`) proactively on schedule or event with findings (such as unexpected auto-upgrades or maintenance exclusions expiring within 14 days), open or update one deduplicated forge issue via the `version-control` skill (`issue-list`, `label-ensure`, `issue-create`, `issue-comment`, label `kube-agents:advisory`) carrying `<!-- kube-agents-finding:maintenance-policy-precedence:<fingerprint> -->` (never open a PR or duplicate an existing open issue).
 
 When `SESSION_KV_DB_PATH` or an explicit ledger SQLite database path is configured, record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary`:
 

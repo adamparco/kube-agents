@@ -5998,16 +5998,25 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// mergeCredentialProxyEnv instead — a denylist, so an unreserved name
 		// passes through without being named anywhere. An entry here would copy
 		// the variable into a container that never reads it.
-		"EOD_EXCLUDE_NAMESPACES":      {},
-		"FEEDBACK_PROMPT_DELAY":       {},
-		"FEEDBACK_PROMPT_ENABLED":     {},
-		"KAGE_SLACK_UX":               {},
-		envHermesOtelEnabled:          {},
-		"OTEL_EXPORTER_OTLP_ENDPOINT": {},
-		"OTEL_EXPORTER_OTLP_PROTOCOL": {},
-		"OTEL_RESOURCE_ATTRIBUTES":    {},
-		"OTEL_SDK_DISABLED":           {},
-		"OTEL_SERVICE_NAME":           {},
+		"EOD_EXCLUDE_NAMESPACES":  {},
+		"FEEDBACK_PROMPT_DELAY":   {},
+		"FEEDBACK_PROMPT_ENABLED": {},
+		"KAGE_SLACK_UX":           {},
+		// Proactive PR risk-gate sweep and outcome-ledger host-cost baseline
+		// (github_scan_gate.py, agentic/runtime_bridge.py). Boolean switch,
+		// non-negative per-tick cap, and non-negative monthly USD baseline;
+		// none names a path, URL, credential, or image. (SIGNALS_CONFIG_FILE
+		// is intentionally excluded; mount a ConfigMap at the fixed path
+		// /etc/kube-agents-signals/signals.yaml via extraVolumes instead.)
+		"PR_RISK_GATE_ENABLED":          {},
+		"PR_RISK_GATE_MAX_PER_TICK":     {},
+		"VALUE_LEDGER_HOST_MONTHLY_USD": {},
+		envHermesOtelEnabled:            {},
+		"OTEL_EXPORTER_OTLP_ENDPOINT":   {},
+		"OTEL_EXPORTER_OTLP_PROTOCOL":   {},
+		"OTEL_RESOURCE_ATTRIBUTES":      {},
+		"OTEL_SDK_DISABLED":             {},
+		"OTEL_SERVICE_NAME":             {},
 
 		// The findings queue's pacing limits (`findings_queue.pacing_limits`,
 		// read by the `no_agent` scripts `findings_nudge.py` and

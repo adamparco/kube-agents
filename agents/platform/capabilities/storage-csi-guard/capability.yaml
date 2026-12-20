@@ -3,18 +3,17 @@ name: storage-csi-guard
 version: 1
 kind: audit
 title: Storage and CSI Hygiene Audit
-description: >-
-  Audit PVCs, PVs, StorageClasses, VolumeAttachments, and pod volume mounts for
-  capacity saturation, slow recursive fsGroup mounts, WaitForFirstConsumer zone
-  mismatches, StatefulSet volumeClaimTemplates resize drift, stuck attachments,
-  and Hyperdisk or GCS FUSE mismatches.
+description:
+  Audit PVCs, PVs, StorageClasses, VolumeAttachments, and pod volume mounts for capacity saturation,
+  slow recursive fsGroup mounts, WaitForFirstConsumer zone mismatches, StatefulSet volumeClaimTemplates
+  resize drift, stuck attachments, and Hyperdisk or GCS FUSE mismatches.
 skill: conformance-auditor
 references:
   - references/storage-csi.md
 triggers:
   chat: true
   schedule:
-    cron: "45 6 * * *"
+    cron: 45 6 * * *
     enabled: true
   events:
     - kind: k8s-event
@@ -24,7 +23,9 @@ triggers:
         - FailedProvisioning
         - VolumeResizeFailed
         - FileSystemResizeFailed
-  pr: false
+    - kind: alert
+      severity_min: warning
+  pr: true
 scope:
   default: fleet
   allow_override: true
@@ -58,13 +59,19 @@ criteria_bounds:
     max: 500
 red_lines:
   - id: read-only-cluster
-    description: Never mutate live PVCs, PVs, pods, or StatefulSets; propose changes only as repo-native PRs.
+    description:
+      Never mutate live PVCs, PVs, pods, or StatefulSets; propose changes only as repo-native
+      PRs.
   - id: cite-command-receipts
-    description: Every finding must cite audit_storage.py output, a fleet_query/kubectl receipt, or an inspected workspace file.
+    description:
+      Every finding must cite audit_storage.py output, a fleet_query/kubectl receipt, or an inspected
+      workspace file.
   - id: no-credential-exfiltration
     description: Never read raw Secret data or emit credentials.
   - id: no-destructive-volume-recreate
-    description: Never delete PVCs or cascade-delete StatefulSets to resolve resize or zone drift; require verified backups and explicit human approval before any destructive step.
+    description:
+      Never delete PVCs or cascade-delete StatefulSets to resolve resize or zone drift; require
+      verified backups and explicit human approval before any destructive step.
 snapshot: drift-default
 verification:
   mode: pre-pr

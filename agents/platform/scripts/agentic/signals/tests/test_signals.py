@@ -100,6 +100,8 @@ class AdapterTests(unittest.TestCase):
             "pubsub",
             "k8s-event",
             "drift",
+            "github-pr",
+            "gitlab-mr",
         }
         self.assertEqual(names, expected)
 
@@ -926,7 +928,7 @@ class EnvelopeAndServerTests(unittest.TestCase):
         err = io.StringIO()
         rc = cli_main(["list-adapters"], stdout=out, stderr=err)
         self.assertEqual(rc, EXIT_OK)
-        self.assertEqual(len(json.loads(out.getvalue())), 9)
+        self.assertEqual(len(json.loads(out.getvalue())), 11)
 
         out = io.StringIO()
         rc = cli_main(["list-snapshots"], stdout=out, stderr=err)

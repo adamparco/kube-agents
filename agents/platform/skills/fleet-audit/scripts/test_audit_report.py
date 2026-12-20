@@ -3049,7 +3049,7 @@ class TestAuditCatalogue(unittest.TestCase):
         live = self.governance_jobs()
         prompted = {job_id for job_id, job in live.items() if not job.get("no_agent")}
         # Prompt jobs that are not legacy fleet-audit streams: the Saturday
-        # brief (no ledger) and the 12 scheduled declarative capability packs
+        # brief (no ledger) and the 15 scheduled declarative capability packs
         # under agents/platform/capabilities/. Named here so adding another
         # stays a deliberate act.
         non_audit_prompt_jobs = {
@@ -3061,9 +3061,12 @@ class TestAuditCatalogue(unittest.TestCase):
             "extended-channel-and-cuds",
             "gitops-policy-health",
             "golden-blueprint-drift",
+            "ingress-to-gateway-migration",
             "kube-system-addon-guard",
+            "maintenance-policy-precedence",
             "networking-hygiene-audit",
             "observability-bill-shock",
+            "standard-to-autopilot-migration",
             "storage-csi-guard",
             "working-set-rightsizing",
         }
