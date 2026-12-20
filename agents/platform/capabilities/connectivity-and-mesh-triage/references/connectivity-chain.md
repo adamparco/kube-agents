@@ -17,6 +17,7 @@ kubectl get endpointslices -n <ns> -l kubernetes.io/service-name=<svc> -o json
 ```
 
 Look for:
+
 - **Gateway silent deadlock on missing TLS `Secret`**:
   - `Gateway` reports `Accepted=True` (or `False`) with `Programmed=False`, and the HTTPS listener reports `ResolvedRefs=False` (`reason: InvalidCertificateRef`, `Secret not found`, or `RefNotPermitted` when crossing namespaces without a `ReferenceGrant`).
   - Meanwhile, backend pods are `Running`/`Ready` and `EndpointSlice` entries are healthy (`conditions.ready: true`), so pod-level monitoring looks green while the load balancer is never programmed or keeps serving stale config.
@@ -57,6 +58,7 @@ Evaluate **every** applicable rule (including **hierarchical firewall policies**
 5. Sort by **`priority` ascending** (lower integer wins; at **equal** priority, **`DENY` beats `ALLOW`**).
 
 **Shadowed `ALLOW` pattern**: a lower-priority-number `DENY` rule (for example, priority `500` or `900`) matching `35.191.0.0/16`, `130.211.0.0/22`, or `0.0.0.0/0` silently drops health-check probes even when `k8s-fw-*` or `allow-health-checks` exists at priority `1000` (or `1000` `DENY` beats `1000` `ALLOW`). Name:
+
 - The exact blocking `DENY` rule (name, priority, `sourceRanges`, `targetTags`, `denied` ports).
 - The exact shadowed `ALLOW` rule (name, priority).
 - The exact fix (raise the `ALLOW` rule's precedence to a numerically lower priority than the `DENY` rule, scoped strictly to `35.191.0.0/16` and `130.211.0.0/22`, the node tag, and the required port, or narrow the `DENY` rule, via Terraform/KCC/firewall policy PR).
@@ -74,6 +76,7 @@ kubectl get ciliumendpoints -n <ns> -o custom-columns=NAME:.metadata.name,ENDPOI
 (Or query across namespaces with `agentic.fleet_query k8s --resource ciliumendpoints --group cilium.io --version v2 --contexts <ctx>`.)
 
 Look for:
+
 - `anetd` restarting, `CrashLoopBackOff`, or `OOMKilled` on the affected node.
 - **Orphaned or duplicate-IP `CiliumEndpoint` (`CEP`)**: a `CiliumEndpoint` whose `ownerReferences` or name points to a deleted pod while its IPv4 matches a newly scheduled pod, causing policy drops or stale eBPF identity mapping.
 - `NetworkPolicy` or `CiliumNetworkPolicy` denying ingress from health-checkers, the proxy-only subnet, or caller pods, or denying egress.
@@ -106,6 +109,7 @@ python3 -m agentic.fleet_query k8s \
 ```
 
 Look for:
+
 - Two or more `ServiceEntry` objects in different namespaces declaring overlapping or identical `spec.hosts` (including wildcards like `*.example.com`) where `spec.exportTo` is omitted or contains `"*"` (omitted `exportTo` defaults to exporting to **all** namespaces in the mesh).
 - VIP / `spec.addresses` collisions or mismatched `spec.resolution` (`DNS` vs `STATIC` vs `NONE`) and `spec.location` (`MESH_EXTERNAL` vs `MESH_INTERNAL`).
 - **Remediation**: do not delete another team's `ServiceEntry` unilaterally. Identify both owning namespaces/teams (via labels/`CODEOWNERS`), and recommend scoping non-shared entries with `exportTo: ["."]` (or explicit consumer namespaces) via PR, plus reconciling which single team owns any shared host.
