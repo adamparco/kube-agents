@@ -235,6 +235,114 @@ class RuntimeBridgeTests(unittest.TestCase):
             self.assertEqual(parsed["totals"]["runs_total"], 1)
             self.assertEqual(parsed["totals"]["verified_monthly_usd"], 80.0)
 
+    def test_github_pr_gitlab_mr_and_dispatch_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            gh_open = {
+                "action": "opened",
+                "number": 88,
+                "repository": {"full_name": "acme/gitops"},
+                "pull_request": {
+                    "number": 88,
+                    "title": "Bump GKE pool",
+                    "body": "Test PR",
+                    "html_url": "https://github.com/acme/gitops/pull/88",
+                    "head": {"ref": "feat/pool", "sha": "deadbeef1234567890"},
+                    "base": {"ref": "main"},
+                    "user": {"login": "alice", "type": "User"},
+                    "draft": False,
+                },
+            }
+            with (
+                mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: ""}),
+                mock.patch.object(runtime_bridge, "DEFAULT_SIGNALS_CONFIG_PATH", str(Path(tmp) / "absent.yaml")),
+            ):
+                res, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_open)
+                disp = runtime_bridge.dispatchable_entries(res)
+                self.assertEqual(len(disp), 1)
+                self.assertEqual(disp[0]["signal"]["kind"], "pr-event")
+                self.assertEqual(disp[0]["signal"]["labels"]["head_sha"], "deadbeef1234567890")
+
+                # Non-firing action (labeled) is skipped by dispatchable_entries.
+                gh_label = json.loads(json.dumps(gh_open))
+                gh_label["action"] = "labeled"
+                gh_label["pull_request"]["head"]["sha"] = "111122223333"
+                res_lbl, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_label)
+                self.assertEqual(runtime_bridge.dispatchable_entries(res_lbl), [])
+
+                # Agent-authored branch is skipped to prevent self-gating loops.
+                gh_self = json.loads(json.dumps(gh_open))
+                gh_self["pull_request"]["head"]["ref"] = "platform-agent/fix-pdb"
+                gh_self["pull_request"]["head"]["sha"] = "444455556666"
+                res_self, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_self)
+                self.assertEqual(runtime_bridge.dispatchable_entries(res_self), [])
+
+                # GitLab MR open dispatches cleanly.
+                gl_open = {
+                    "object_kind": "merge_request",
+                    "user": {"username": "bob"},
+                    "project": {"path_with_namespace": "acme/gitops"},
+                    "object_attributes": {
+                        "iid": 12,
+                        "action": "open",
+                        "title": "Add Gateway",
+                        "description": "Dual-run",
+                        "url": "https://gitlab.example.com/acme/gitops/-/merge_requests/12",
+                        "source_branch": "feat/gw",
+                        "target_branch": "main",
+                        "last_commit": {"id": "abcdef1234567890"},
+                        "draft": False,
+                    },
+                }
+                res_gl, _, _ = runtime_bridge.ingest_signal(db_path, "gitlab-mr", gl_open)
+                self.assertEqual(len(runtime_bridge.dispatchable_entries(res_gl)), 1)
+
+    def test_match_packs_for_signal_and_all_24_packs_are_proactive(self) -> None:
+        caps_dir = SCRIPTS_DIR.parent / "capabilities"
+        packs = runtime_bridge.get_capability_packs(caps_dir)
+        self.assertEqual(len(packs), 24)
+        for name, pack in packs.items():
+            tr = pack.data.get("triggers") or {}
+            has_sched = bool((tr.get("schedule") or {}).get("enabled"))
+            has_events = bool(tr.get("events"))
+            has_pr = bool(tr.get("pr"))
+            self.assertTrue(has_sched or has_events or has_pr, f"{name} is stranded as chat-only")
+
+        cert_matches = runtime_bridge.match_packs_for_signal(
+            {"kind": "k8s-event", "reason": "SecretSyncedError", "severity": "warning", "state": "firing"},
+            builtin_dir=caps_dir,
+        )
+        self.assertEqual(cert_matches[0]["name"], "cert-and-secret-expiry")
+        self.assertEqual(
+            runtime_bridge.skill_for_signal({"kind": "k8s-event"}, cert_matches), "impact-advisor"
+        )
+
+        pm_matches = runtime_bridge.match_packs_for_signal(
+            {"kind": "alert", "reason": "CoreDNSDown", "severity": "critical", "state": "resolved"},
+            builtin_dir=caps_dir,
+        )
+        self.assertEqual(pm_matches[0]["name"], "blameless-postmortem")
+        self.assertTrue(pm_matches[0]["proactive_issue"])
+
+        pr_matches = runtime_bridge.match_packs_for_signal({"kind": "pr-event", "state": "firing"}, builtin_dir=caps_dir)
+        self.assertEqual([m["name"] for m in pr_matches[:2]], ["gke-change-impact-preflight", "iac-pr-risk-gate"])
+        self.assertIn("storage-csi-guard", {m["name"] for m in pr_matches})
+
+    def test_default_signals_config_path_used_when_env_unset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({"sources": {"only-alerts": {"adapter": "alertmanager"}}}),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: ""}),
+                mock.patch.object(runtime_bridge, "DEFAULT_SIGNALS_CONFIG_PATH", str(cfg_path)),
+            ):
+                stats = runtime_bridge.signal_stats(db_path)
+                self.assertEqual(stats["sources"], ["only-alerts"])
+
 
 class _FakeForgeProvider:
     def __init__(self, prs_by_repo: dict[str, list[forge.PullRequest]], viewer: str = "kube-agent-bot") -> None:

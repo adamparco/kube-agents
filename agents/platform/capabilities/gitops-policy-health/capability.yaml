@@ -3,23 +3,29 @@ name: gitops-policy-health
 version: 1
 kind: audit
 title: GitOps, Policy, and Quota Health Audit
-description: >-
-  Audit Argo CD Applications, Flux Kustomizations and HelmReleases, Config Sync
-  syncers, Gatekeeper and Kyverno policy violations, fail-closed system
-  namespace traps, ResourceQuota and LimitRange gaps, and managedFields
-  overwrite loops.
+description:
+  Audit Argo CD Applications, Flux Kustomizations and HelmReleases, Config Sync syncers, Gatekeeper
+  and Kyverno policy violations, fail-closed system namespace traps, ResourceQuota and LimitRange gaps,
+  and managedFields overwrite loops.
 skill: conformance-auditor
 references:
   - references/gitops-policy.md
 triggers:
   chat: true
   schedule:
-    cron: "30 6 * * *"
+    cron: 30 6 * * *
     enabled: true
   events:
     - kind: drift
       severity_min: warning
-  pr: false
+    - kind: k8s-event
+      reasons:
+        - FailedSync
+        - SyncFailed
+        - ComparisonError
+        - PolicyViolation
+        - FailedCreate
+  pr: true
 scope:
   default: fleet
   allow_override: true
@@ -69,7 +75,9 @@ red_lines:
   - id: no-credential-exfiltration
     description: Never read raw Secret data or emit credentials.
   - id: protect-system-namespaces
-    description: Never recommend fail-closed admission policies or constraints without excluding kube-system and platform system namespaces.
+    description:
+      Never recommend fail-closed admission policies or constraints without excluding kube-system
+      and platform system namespaces.
   - id: declared-contract-only
     description: Evaluate against declared GitOps, policy, and quota contracts rather than blind peer majority.
 snapshot: drift-default

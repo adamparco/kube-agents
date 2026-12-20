@@ -1,0 +1,79 @@
+schema: kube-agents.signal-adapter/v1
+name: gitlab-mr
+description: GitLab Merge Request Hook payload for real-time pre-merge risk review.
+default_kind: pr-event
+default_state: info
+default_severity: warning
+default_snapshot_spec: ""
+
+auth:
+  mode: bearer
+  header: X-Gitlab-Token
+  prefix: ""
+
+state_map:
+  open: firing
+  update: firing
+  reopen: firing
+  close: resolved
+  merge: resolved
+
+severity_map:
+  open: warning
+  update: warning
+  reopen: warning
+  close: info
+  merge: info
+
+fields:
+  kind:
+    literal: pr-event
+  state:
+    - object_attributes.action
+  severity:
+    - object_attributes.action
+  dedupe_id:
+    - template: "{{project.path_with_namespace}}!{{object_attributes.iid}}@{{object_attributes.last_commit.id}}"
+      require_all: true
+    - template: "{{project.path_with_namespace}}!{{object_attributes.iid}}"
+  title:
+    - template: "MR {{project.path_with_namespace}}!{{object_attributes.iid}}: {{object_attributes.title}}"
+    - object_attributes.title
+  summary:
+    - object_attributes.description
+    - object_attributes.title
+  reason:
+    - object_attributes.action
+  started_at:
+    - object_attributes.updated_at
+    - object_attributes.created_at
+  untrusted_excerpt:
+    - object_attributes.title
+    - object_attributes.description
+  target:
+    kind:
+      literal: MergeRequest
+    namespace:
+      - project.path_with_namespace
+    name:
+      - template: "!{{object_attributes.iid}}"
+    workload:
+      - object_attributes.source_branch
+  labels:
+    extra:
+      repo: project.path_with_namespace
+      pr_number: object_attributes.iid
+      action: object_attributes.action
+      head_sha: object_attributes.last_commit.id
+      head_ref: object_attributes.source_branch
+      base_ref: object_attributes.target_branch
+      author: user.username
+      draft: object_attributes.draft
+  annotations:
+    extra:
+      html_url: object_attributes.url
+  external:
+    url:
+      - object_attributes.url
+    incident_id:
+      - template: "{{project.path_with_namespace}}!{{object_attributes.iid}}"

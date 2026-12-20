@@ -3,17 +3,16 @@ name: golden-path-service-onboarding
 version: 1
 kind: transformer
 title: Golden-Path Service Onboarding
-description: >-
-  Compile minimal service inputs and optional repository golden-path policy
-  overlays into a hardened, zero-finding GitOps pull request bundle matching
-  repository conventions.
+description:
+  Compile minimal service inputs and optional repository golden-path policy overlays into a
+  hardened, zero-finding GitOps pull request bundle matching repository conventions.
 skill: declarative-transformer
 references:
   - references/golden-path-onboarding.md
 triggers:
   chat: true
   events: []
-  pr: false
+  pr: true
 scope:
   default: namespace
   allow_override: true
@@ -48,13 +47,21 @@ red_lines:
   - id: read-only-cluster
     description: Never mutate live cluster resources; propose changes only as Git PRs.
   - id: no-secret-exfiltration
-    description: Never embed plaintext passwords, tokens, API keys, private keys, or populated Secret data/stringData fields; always emit ExternalSecret or SecretProviderClass references with placeholder keys.
+    description:
+      Never embed plaintext passwords, tokens, API keys, private keys, or populated Secret data/stringData
+      fields; always emit ExternalSecret or SecretProviderClass references with placeholder keys.
   - id: no-privileged-workloads
-    description: Never emit privileged containers, hostNetwork, hostPID, hostIPC, allowPrivilegeEscalation=true, or runAsUser=0 in golden-path bundles.
+    description:
+      Never emit privileged containers, hostNetwork, hostPID, hostIPC, allowPrivilegeEscalation=true,
+      or runAsUser=0 in golden-path bundles.
   - id: no-blocking-pdb
-    description: Never emit a PodDisruptionBudget that blocks voluntary evictions (maxUnavailable=0, minAvailable=100%, or minAvailable >= replicas).
+    description:
+      Never emit a PodDisruptionBudget that blocks voluntary evictions (maxUnavailable=0, minAvailable=100%,
+      or minAvailable >= replicas).
   - id: cite-command-receipts
-    description: Cite exact workspace paths, overlays read, and verification verdicts for every generated bundle.
+    description:
+      Cite exact workspace paths, overlays read, and verification verdicts for every generated
+      bundle.
 verification:
   mode: pre-pr
   require_receipts: true
