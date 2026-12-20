@@ -6134,7 +6134,8 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
                 f"PR push review: check existing PR comments first (and re-check right before posting); if one already contains "
                 f"`<!-- kube-agents-pr-gate:{short_sha} -->`, stop without posting a duplicate. "
                 f"Otherwise post one concise review comment starting with "
-                f"`<!-- kube-agents-pr-gate:{short_sha} -->` covering all matching `pr` packs, "
+                f"`<!-- kube-agents-pr-gate:{short_sha} -->` on line 1 and "
+                "`<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->` on line 2 covering all matching `pr` packs, "
                 "and never merge, approve, or mutate the PR branch.\n"
             )
     envelope_json = (

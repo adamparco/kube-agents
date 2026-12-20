@@ -49,6 +49,8 @@ Note: `agentic.verify` upgrades `low` risk to `medium` when changed paths contai
 Keep the comment concise, deterministic, and ready to paste onto the PR:
 
 ```markdown
+<!-- kube-agents-pr-gate:<head_sha_12> -->
+<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->
 ### PR Risk Gate: <PASS | FAIL (BLOCK) | UNKNOWN>
 
 - **Risk grade:** `<low|medium|high|critical|unknown>` (disruption: `<in-place|drain|node-recreate|forces-new|unknown>`)
