@@ -3,16 +3,21 @@ name: observability-bill-shock
 version: 1
 kind: optimizer
 title: Observability Bill Shock Optimizer
-description: Detect Cloud Logging ingestion spikes, stderr-as-ERROR misrouting, missing exclusion filters, and GMP high-cardinality metrics or aggressive scrape intervals, ranked in monthly USD with GitOps PR proposals.
+description:
+  Detect Cloud Logging ingestion spikes, stderr-as-ERROR misrouting, missing exclusion filters,
+  and GMP high-cardinality metrics or aggressive scrape intervals, ranked in monthly USD with GitOps PR
+  proposals.
 skill: economics-advisor
 references:
   - references/observability-cost.md
 triggers:
   chat: true
   schedule:
-    cron: "0 9 * * 1"
+    cron: 0 9 * * 1
     enabled: true
-  events: []
+  events:
+    - kind: alert
+      severity_min: warning
   pr: false
 scope:
   default: fleet
@@ -21,13 +26,13 @@ criteria:
   lookback_days: 7
   min_monthly_usd: 50
   max_findings: 25
-  logging_rate_per_gib_usd: 0.50
+  logging_rate_per_gib_usd: 0.5
   logging_free_gib_per_month: 50
   gmp_tier1_rate_per_million_usd: 0.06
   gmp_tier2_rate_per_million_usd: 0.04
   gmp_tier3_rate_per_million_usd: 0.03
   days_per_month: 30
-  default_target_scrape_interval: "60s"
+  default_target_scrape_interval: 60s
   ignore_namespaces:
     - kube-system
     - gke-system
@@ -46,15 +51,25 @@ criteria_bounds:
     max: 90
 red_lines:
   - id: read-only-cluster
-    description: Never mutate live clusters, Cloud Logging sinks, or GMP resources; propose changes only as GitOps PR files.
+    description:
+      Never mutate live clusters, Cloud Logging sinks, or GMP resources; propose changes only
+      as GitOps PR files.
   - id: cite-command-receipts
-    description: Every volume, cardinality, and monthly USD finding must cite a command receipt or input artifact.
+    description:
+      Every volume, cardinality, and monthly USD finding must cite a command receipt or input
+      artifact.
   - id: no-mental-math
-    description: Compute all ingestion volumes, sample counts, percentages, and USD deltas with agentic.fleet_query analyze or price.
+    description:
+      Compute all ingestion volumes, sample counts, percentages, and USD deltas with agentic.fleet_query
+      analyze or price.
   - id: no-audit-log-drop
-    description: Never propose exclusion filters that drop Cloud Audit Logs, security logs, or genuine application ERROR logs.
+    description:
+      Never propose exclusion filters that drop Cloud Audit Logs, security logs, or genuine application
+      ERROR logs.
   - id: modeled-not-verified
-    description: Record all pre-merge savings strictly as modeled_monthly_usd and keep verified_monthly_usd at 0.0 until post-merge verification confirms.
+    description:
+      Record all pre-merge savings strictly as modeled_monthly_usd and keep verified_monthly_usd
+      at 0.0 until post-merge verification confirms.
   - id: no-secret-exfiltration
     description: Never read Kubernetes Secret objects or print credentials or sensitive log payloads.
 verification:

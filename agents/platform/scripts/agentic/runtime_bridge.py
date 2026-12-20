@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from agentic.capabilities import loader as cap_loader, runner as cap_runner, schema as cap_schema
 from agentic.ledger import aggregator, evidence, refinement, schema as ledger_schema
 from agentic.ledger.store import OutcomeStore
 from agentic.signals.adapters import AdapterError, list_adapters
@@ -18,6 +19,7 @@ from agentic.signals.recorder import list_snapshots
 from agentic.signals.schema import (
     DECISION_RATE_LIMITED,
     EMIT_ENVELOPE_DECISIONS,
+    STATE_FIRING,
     is_dns_label,
 )
 from agentic.signals.server import (
@@ -29,6 +31,14 @@ from agentic.signals.server import (
 from agentic.signals.storm import StormConfig, StormController
 
 SIGNALS_CONFIG_FILE_ENV = "SIGNALS_CONFIG_FILE"
+DEFAULT_SIGNALS_CONFIG_PATH = "/etc/kube-agents-signals/signals.yaml"
+CAPABILITIES_DIR_ENV = "CAPABILITIES_DIR"
+DEFAULT_CAPABILITIES_DIRS = (
+    "/opt/data/profiles/platform/capabilities",
+    "/opt/platform-template/capabilities",
+)
+SELF_BRANCH_PREFIXES = ("platform-agent/", "kube-agents/")
+PRIMARY_PR_GATE_PACKS = ("gke-change-impact-preflight", "iac-pr-risk-gate")
 LEDGER_HOST_MONTHLY_USD_ENV = "VALUE_LEDGER_HOST_MONTHLY_USD"
 MAX_SIGNAL_BODY_BYTES = 1_048_576
 DEFAULT_SIGNAL_SKILL = "cross-plane-investigator"
@@ -41,15 +51,17 @@ SIGNAL_KIND_SKILLS: dict[str, str] = {
 _CACHE_LOCK = threading.Lock()
 _STORE_CACHE: dict[str, OutcomeStore] = {}
 _SIGNAL_CACHE: dict[tuple[str, str, float], tuple[ServerConfig, SignalProcessor]] = {}
+_PACKS_CACHE: dict[str, dict[str, cap_loader.LoadedPack]] = {}
 
 
 def reset_caches() -> None:
-    """Clear cached OutcomeStore and SignalProcessor instances (for tests)."""
+    """Clear cached OutcomeStore, SignalProcessor, and capability pack caches (for tests)."""
     with _CACHE_LOCK:
         _STORE_CACHE.clear()
         for _, proc in _SIGNAL_CACHE.values():
             proc.storm.close()
         _SIGNAL_CACHE.clear()
+        _PACKS_CACHE.clear()
 
 
 def default_host_monthly_usd() -> float:
@@ -79,6 +91,8 @@ def get_signal_runtime(
 ) -> tuple[ServerConfig, SignalProcessor]:
     resolved_db = str(Path(db_path).resolve())
     cfg_raw = str(config_path) if config_path else os.environ.get(SIGNALS_CONFIG_FILE_ENV, "").strip()
+    if not cfg_raw and config_path is None and Path(DEFAULT_SIGNALS_CONFIG_PATH).is_file():
+        cfg_raw = DEFAULT_SIGNALS_CONFIG_PATH
     cfg_mtime = 0.0
     if cfg_raw:
         try:
@@ -182,12 +196,109 @@ def signal_stats(
     }
 
 
-def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [entry for entry in results if entry.get("decision") in EMIT_ENVELOPE_DECISIONS]
+def _resolve_capabilities_dir(builtin_dir: str | Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if builtin_dir is not None and str(builtin_dir).strip():
+        candidates.append(Path(builtin_dir))
+    env_dir = os.environ.get(CAPABILITIES_DIR_ENV, "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend(Path(p) for p in DEFAULT_CAPABILITIES_DIRS)
+    candidates.append(cap_schema.default_builtin_dir())
+    for cand in candidates:
+        if cand.is_dir():
+            return cand.resolve()
+    return None
 
 
-def skill_for_signal(signal: dict[str, Any]) -> str:
+def get_capability_packs(builtin_dir: str | Path | None = None) -> dict[str, cap_loader.LoadedPack]:
+    resolved = _resolve_capabilities_dir(builtin_dir)
+    if resolved is None:
+        return {}
+    key = str(resolved)
+    with _CACHE_LOCK:
+        cached = _PACKS_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            packs = cap_loader.discover_packs(builtin_dir=resolved, check_reference_files=False)
+        except Exception:
+            packs = {}
+        _PACKS_CACHE[key] = packs
+        return packs
+
+
+def _pack_summary(pack: cap_loader.LoadedPack) -> dict[str, Any]:
+    ver = pack.data.get("verification") or {}
+    meta = pack.data.get("metadata") or {}
+    return {
+        "name": pack.name,
+        "skill": str(pack.data.get("skill") or DEFAULT_SIGNAL_SKILL),
+        "mode": str(ver.get("mode") or "advisory"),
+        "proactive_issue": bool(meta.get("proactive_issue")),
+    }
+
+
+def match_packs_for_signal(
+    signal: dict[str, Any],
+    *,
+    builtin_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return ordered built-in capability packs matching a normalized signal."""
+    packs = get_capability_packs(builtin_dir)
+    if not packs:
+        return []
     kind = str(signal.get("kind") or "").strip().lower()
+    if kind == "pr-event":
+        ordered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for name in PRIMARY_PR_GATE_PACKS:
+            if name in packs:
+                ordered.append(_pack_summary(packs[name]))
+                seen.add(name)
+        for name in sorted(packs):
+            if name not in seen and packs[name].data.get("triggers", {}).get("pr") is True:
+                ordered.append(_pack_summary(packs[name]))
+        return ordered
+    try:
+        raw_matches = cap_runner.match_event(signal, packs)
+    except Exception:
+        return []
+
+    def _specificity(item: dict[str, Any]) -> tuple[int, str]:
+        rules = [r.get("rule") or {} for r in item.get("matched_rules") or []]
+        has_state_or_reason = any(
+            rule.get("reason") or rule.get("reasons") or rule.get("state") for rule in rules
+        )
+        return (0 if has_state_or_reason else 1, str(item.get("name") or ""))
+
+    raw_matches.sort(key=_specificity)
+    return [_pack_summary(packs[m["name"]]) for m in raw_matches if m.get("name") in packs]
+
+
+def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    for entry in results:
+        if entry.get("decision") not in EMIT_ENVELOPE_DECISIONS:
+            continue
+        sig = entry.get("signal") or {}
+        if str(sig.get("kind") or "").strip().lower() == "pr-event":
+            if str(sig.get("state") or "").strip().lower() != STATE_FIRING:
+                continue
+            labels = sig.get("labels") or {}
+            head_ref = str(labels.get("head_ref") or (sig.get("target") or {}).get("workload") or "")
+            if head_ref.startswith(SELF_BRANCH_PREFIXES):
+                continue
+        kept.append(entry)
+    return kept
+
+
+def skill_for_signal(signal: dict[str, Any], matches: list[dict[str, Any]] | None = None) -> str:
+    kind = str(signal.get("kind") or "").strip().lower()
+    if kind == "pr-event":
+        return "change-impact-reviewer"
+    if matches:
+        return str(matches[0].get("skill") or DEFAULT_SIGNAL_SKILL)
     return SIGNAL_KIND_SKILLS.get(kind, DEFAULT_SIGNAL_SKILL)
 
 

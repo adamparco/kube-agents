@@ -1,0 +1,49 @@
+# Reference synchronous PR risk gate + real-time push trigger.
+#
+# Copy into your GitOps repository's .github/workflows/ and mark the
+# "kube-agents-preflight" job as a REQUIRED status check in branch protection
+# so fast GitHub auto-merge cannot bypass review between 10-minute pr_risk_gate
+# polling ticks.
+#
+# Optional secrets/variables for immediate full LLM review on push:
+#   vars.KUBE_AGENTS_API_URL   (e.g. https://kube-agents-api.example.com)
+#   secrets.KUBE_AGENTS_API_KEY (Bearer API_SERVER_KEY)
+name: kube-agents PR risk gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  kube-agents-preflight:
+    runs-on: ubuntu-latest
+    # Skip PRs opened by kube-agents itself to avoid self-gating loops.
+    if: >-
+      !startsWith(github.head_ref, 'platform-agent/') &&
+      !startsWith(github.head_ref, 'kube-agents/')
+    steps:
+      - name: Checkout PR head with base history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push PR event to kube-agents gateway (optional)
+        if: ${{ vars.KUBE_AGENTS_API_URL != '' }}
+        env:
+          API_URL: ${{ vars.KUBE_AGENTS_API_URL }}
+          API_KEY: ${{ secrets.KUBE_AGENTS_API_KEY }}
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          if [ -z "${API_KEY}" ]; then
+            echo "KUBE_AGENTS_API_KEY secret is unset; skipping push webhook."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 15 \
+            -X POST "${API_URL%/}/v1/signals/github-pr" \
+            -H "Authorization: Bearer ${API_KEY}" \
+            -H "Content-Type: application/json" \
+            --data-binary "@${EVENT_PATH}"

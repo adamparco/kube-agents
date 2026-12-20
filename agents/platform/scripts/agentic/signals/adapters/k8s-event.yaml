@@ -30,6 +30,20 @@ severity_map:
   failedscheduling: warning
   failed: warning
   evicted: warning
+  failedcreate: warning
+  failedattachvolume: warning
+  failedprovisioning: warning
+  volumeresizefailed: warning
+  filesystemresizefailed: warning
+  issuancefailed: warning
+  secretsyncederror: warning
+  syncloadbalancerfailed: warning
+  failedsync: warning
+  syncfailed: warning
+  comparisonerror: warning
+  policyviolation: warning
+  backupfailed: warning
+  restorefailed: warning
   updatefailed: warning
   deletefailed: warning
   dependencynotready: warning

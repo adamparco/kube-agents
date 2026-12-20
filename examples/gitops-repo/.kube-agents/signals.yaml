@@ -1,0 +1,35 @@
+# Optional configuration mounted at /etc/kube-agents-signals/signals.yaml inside
+# the Platform Agent pod (reloaded automatically when the ConfigMap mtime changes).
+# Without this file, POST /v1/signals/<source> accepts all 11 built-in adapters
+# with default storm control and capture_live: false.
+default_budget_per_hour: 60
+dedup_window_seconds: 900
+fold_window_seconds: 300
+resolved_window_seconds: 3600
+platform_only: false
+capture_live: false
+
+sources:
+  alertmanager:
+    adapter: alertmanager
+    budget_per_hour: 60
+  cloud-monitoring:
+    adapter: cloud-monitoring
+    budget_per_hour: 60
+  grafana:
+    adapter: grafana
+    budget_per_hour: 30
+  datadog:
+    adapter: datadog
+    budget_per_hour: 30
+  github-pr:
+    adapter: github-pr
+    budget_per_hour: 120
+    capture_live: false
+  gitlab-mr:
+    adapter: gitlab-mr
+    budget_per_hour: 120
+    capture_live: false
+  pubsub:
+    adapter: pubsub
+    budget_per_hour: 60

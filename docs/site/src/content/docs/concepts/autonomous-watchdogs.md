@@ -132,6 +132,9 @@ The entries that share the Platform Agent's roster without being audits. The tab
 | `working-set-rightsizing` | prompt | `30 9 * * 1` | Working-Set Workload Rightsizing |
 | `extended-channel-and-cuds` | prompt | `0 10 * * 1` | Extended Release Channel and CUD Optimizer |
 | `burst-aware-gpu-tpu-efficiency` | prompt | `30 10 * * 1` | Burst-Aware GPU and TPU Efficiency |
+| `maintenance-policy-precedence` | prompt | `55 7 * * 1` | Maintenance Policy Precedence Check |
+| `ingress-to-gateway-migration` | prompt | `25 8 * * 2` | Ingress to Gateway Migration Discovery |
+| `standard-to-autopilot-migration` | prompt | `25 8 * * 3` | Standard to Autopilot Readiness Discovery |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-helper-jobs -->

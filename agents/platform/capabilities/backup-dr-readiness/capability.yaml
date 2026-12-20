@@ -3,23 +3,28 @@ name: backup-dr-readiness
 version: 1
 kind: audit
 title: Backup and Disaster Recovery Readiness Audit
-description: >-
-  Audit Backup for GKE and Velero coverage for stateful namespaces, CSI
-  compatibility, volume and secret inclusion flags, RPO drift, failed or stuck
-  backups, cross-region replication, and CMEK encryption, and draft isolated
-  ephemeral restore-drill plans into throwaway namespaces.
+description:
+  Audit Backup for GKE and Velero coverage for stateful namespaces, CSI compatibility, volume
+  and secret inclusion flags, RPO drift, failed or stuck backups, cross-region replication, and CMEK encryption,
+  and draft isolated ephemeral restore-drill plans into throwaway namespaces.
 skill: conformance-auditor
 references:
   - references/backup-dr.md
 triggers:
   chat: true
   schedule:
-    cron: "35 7 * * 1"
+    cron: 35 7 * * 1
     enabled: true
   events:
     - kind: alert
       severity_min: warning
-  pr: false
+    - kind: k8s-event
+      reasons:
+        - BackupFailed
+        - RestoreFailed
+        - PartiallyFailed
+        - VolumeSnapshotError
+  pr: true
 scope:
   default: fleet
   allow_override: true
@@ -57,13 +62,20 @@ criteria_bounds:
     max: 500
 red_lines:
   - id: read-only-cluster
-    description: Never mutate live clusters, create backups, or trigger restores directly; propose changes only as repo-native PRs or draft drill plans.
+    description:
+      Never mutate live clusters, create backups, or trigger restores directly; propose changes
+      only as repo-native PRs or draft drill plans.
   - id: cite-command-receipts
-    description: Every coverage, RPO, or encryption claim must cite a command receipt, API response, or inspected workspace file.
+    description:
+      Every coverage, RPO, or encryption claim must cite a command receipt, API response, or
+      inspected workspace file.
   - id: no-credential-exfiltration
     description: Never read raw Secret data or emit credentials or KMS key material.
   - id: no-live-destructive-restore
-    description: Never propose delete-and-restore or use-backup-version against a live production namespace; restore drills must target an isolated throwaway namespace or non-production cluster with use-existing-version and fail-on-conflict.
+    description:
+      Never propose delete-and-restore or use-backup-version against a live production namespace;
+      restore drills must target an isolated throwaway namespace or non-production cluster with use-existing-version
+      and fail-on-conflict.
 snapshot: drift-default
 verification:
   mode: pre-pr

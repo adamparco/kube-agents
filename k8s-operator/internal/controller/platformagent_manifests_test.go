@@ -1328,6 +1328,18 @@ func TestSafeSandboxEnvOverridesPassesOtelSdkDisabled(t *testing.T) {
 	}
 }
 
+func TestSafeSandboxEnvOverridesPassesAgenticRolloutKnobsAndDropsSignalsPath(t *testing.T) {
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "PR_RISK_GATE_ENABLED", Value: "false"},
+		{Name: "PR_RISK_GATE_MAX_PER_TICK", Value: "5"},
+		{Name: "VALUE_LEDGER_HOST_MONTHLY_USD", Value: "185"},
+		{Name: "SIGNALS_CONFIG_FILE", Value: "/etc/passwd"},
+	})
+	if len(got) != 3 {
+		t.Fatalf("safeSandboxEnvOverrides() returned %d entries (%#v), want 3 (dropping SIGNALS_CONFIG_FILE)", len(got), got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesHermesOtelEnabled(t *testing.T) {
 	// HERMES_OTEL_ENABLED is the specific knob controlling the hermes_otel
 	// plugin trace exporter. On the allowlist it lets operators disable or

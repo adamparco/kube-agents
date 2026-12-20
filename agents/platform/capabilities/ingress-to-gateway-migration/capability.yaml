@@ -3,17 +3,21 @@ name: ingress-to-gateway-migration
 version: 1
 kind: transformer
 title: Ingress to Gateway API Dual-Run Migration
-description: >-
-  Translate ingress-nginx and GKE Ingress manifests (including BackendConfig,
-  FrontendConfig, and ManagedCertificate) into staged, dual-run GKE Gateway API
-  manifests with cutover, verification, and rollback checklists.
+description:
+  Translate ingress-nginx and GKE Ingress manifests (including BackendConfig, FrontendConfig,
+  and ManagedCertificate) into staged, dual-run GKE Gateway API manifests with cutover, verification,
+  and rollback checklists.
 skill: declarative-transformer
 references:
   - references/ingress-to-gateway.md
 triggers:
   chat: true
-  events: []
-  pr: false
+  events:
+    - kind: advisory
+  pr: true
+  schedule:
+    cron: 25 8 * * 2
+    enabled: true
 scope:
   default: namespace
   allow_override: true
@@ -44,9 +48,13 @@ red_lines:
   - id: read-only-cluster
     description: Never mutate live cluster resources; propose changes only as Git PRs.
   - id: preserve-legacy-phase-1
-    description: Never delete or destructively edit existing Ingress, BackendConfig, FrontendConfig, or ManagedCertificate objects in a phase 1 migration PR.
+    description:
+      Never delete or destructively edit existing Ingress, BackendConfig, FrontendConfig, or
+      ManagedCertificate objects in a phase 1 migration PR.
   - id: no-silent-feature-drop
-    description: Never silently drop unsupported annotations, Lua blocks, or configuration snippets; classify them explicitly and recommend an alternative.
+    description:
+      Never silently drop unsupported annotations, Lua blocks, or configuration snippets; classify
+      them explicitly and recommend an alternative.
   - id: no-secret-exfiltration
     description: Never emit raw TLS private keys, Secret data values, or plaintext credentials.
   - id: cite-command-receipts
@@ -62,3 +70,5 @@ risk_tier: medium
 tools_required:
   - fleet_query
   - verify
+metadata:
+  proactive_issue: true

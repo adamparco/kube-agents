@@ -1,0 +1,83 @@
+schema: kube-agents.signal-adapter/v1
+name: github-pr
+description: GitHub pull_request webhook payload for real-time pre-merge risk review.
+default_kind: pr-event
+default_state: info
+default_severity: warning
+default_snapshot_spec: ""
+
+auth:
+  mode: hmac-sha256
+  header: X-Hub-Signature-256
+  prefix: "sha256="
+  signed_format: "{body}"
+
+state_map:
+  opened: firing
+  synchronize: firing
+  reopened: firing
+  ready_for_review: firing
+  closed: resolved
+
+severity_map:
+  opened: warning
+  synchronize: warning
+  reopened: warning
+  ready_for_review: warning
+  closed: info
+
+fields:
+  kind:
+    literal: pr-event
+  state:
+    - action
+  severity:
+    - action
+  dedupe_id:
+    - template: "{{repository.full_name}}#{{number}}@{{pull_request.head.sha}}"
+      require_all: true
+    - template: "{{repository.full_name}}#{{pull_request.number}}@{{pull_request.head.sha}}"
+      require_all: true
+    - template: "{{repository.full_name}}#{{number}}"
+  title:
+    - template: "PR {{repository.full_name}}#{{number|pull_request.number}}: {{pull_request.title}}"
+    - pull_request.title
+  summary:
+    - pull_request.body
+    - pull_request.title
+  reason:
+    - action
+  started_at:
+    - pull_request.updated_at
+    - pull_request.created_at
+  untrusted_excerpt:
+    - pull_request.title
+    - pull_request.body
+  target:
+    kind:
+      literal: PullRequest
+    namespace:
+      - repository.full_name
+    name:
+      - template: "#{{number|pull_request.number}}"
+    workload:
+      - pull_request.head.ref
+  labels:
+    extra:
+      repo: repository.full_name
+      pr_number: number
+      action: action
+      head_sha: pull_request.head.sha
+      head_ref: pull_request.head.ref
+      base_ref: pull_request.base.ref
+      author: pull_request.user.login
+      author_type: pull_request.user.type
+      draft: pull_request.draft
+  annotations:
+    extra:
+      html_url: pull_request.html_url
+  external:
+    url:
+      - pull_request.html_url
+    incident_id:
+      - template: "{{repository.full_name}}#{{number|pull_request.number}}"

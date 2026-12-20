@@ -3,18 +3,17 @@ name: kube-system-addon-guard
 version: 1
 kind: audit
 title: Kube-System Add-On Health and Ownership Guard
-description: >-
-  Audit core GKE kube-system add-ons (fluentbit-gke, gke-metadata-server,
-  metrics-server, kube-dns, kube-state-metrics, and konnectivity-agent) for
-  OOMKills, restart storms, and Add-on Manager revert loops while preventing
-  futile direct edits to Reconcile-managed objects.
+description:
+  Audit core GKE kube-system add-ons (fluentbit-gke, gke-metadata-server, metrics-server, kube-dns,
+  kube-state-metrics, and konnectivity-agent) for OOMKills, restart storms, and Add-on Manager revert
+  loops while preventing futile direct edits to Reconcile-managed objects.
 skill: conformance-auditor
 references:
   - references/addon-manager.md
 triggers:
   chat: true
   schedule:
-    cron: "10 8 * * *"
+    cron: 10 8 * * *
     enabled: true
   events:
     - kind: k8s-event
@@ -24,6 +23,9 @@ triggers:
         - CrashLoopBackOff
         - Evicted
         - FailedCreate
+    - kind: alert
+      severity_min: warning
+    - kind: drift
   pr: false
 scope:
   default: fleet
@@ -57,13 +59,20 @@ criteria_bounds:
     max: 500
 red_lines:
   - id: read-only-cluster
-    description: Never mutate live kube-system workloads, ConfigMaps, or cluster settings; propose changes only as repo-native PRs.
+    description:
+      Never mutate live kube-system workloads, ConfigMaps, or cluster settings; propose changes
+      only as repo-native PRs.
   - id: cite-command-receipts
-    description: Every finding or healthy status claim must cite a command receipt, snapshot, or inspected workspace file.
+    description:
+      Every finding or healthy status claim must cite a command receipt, snapshot, or inspected
+      workspace file.
   - id: no-credential-exfiltration
     description: Never read raw Secret data or emit credentials.
   - id: never-edit-reconcile-addons
-    description: Never propose kubectl edit, kubectl patch, kubectl apply, or direct manifest edits to objects labeled addonmanager.kubernetes.io/mode=Reconcile; refuse explicitly and recommend only the supported tuning mechanism.
+    description:
+      Never propose kubectl edit, kubectl patch, kubectl apply, or direct manifest edits to objects
+      labeled addonmanager.kubernetes.io/mode=Reconcile; refuse explicitly and recommend only the supported
+      tuning mechanism.
 snapshot: drift-default
 verification:
   mode: pre-pr

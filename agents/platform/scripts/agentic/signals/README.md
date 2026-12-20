@@ -14,7 +14,8 @@ Dependencies are limited to the Python standard library and `PyYAML`.
   sanitization/truncation bounds, validators, and A2A trigger envelope builder.
 - `adapters.py` and `adapters/*.yaml`: declarative YAML field-mapping engine
   and built-in adapters (`alertmanager`, `cloud-monitoring`, `datadog`,
-  `drift`, `generic`, `grafana`, `k8s-event`, `pagerduty`, `pubsub`).
+  `drift`, `generic`, `github-pr`, `gitlab-mr`, `grafana`, `k8s-event`,
+  `pagerduty`, `pubsub`).
 - `routing.py`: owner resolution (`annotation` -> `label` -> repo `CODEOWNERS`
   -> routing YAML default -> `none`).
 - `storm.py`: SQLite-backed (WAL mode, indexed queries) episode deduplication,
@@ -80,10 +81,20 @@ existing `session_kv.db` SQLite WAL database) for storm-control state, and
 `<agent>.<ns>.svc.cluster.local:8642` Service with `Authorization: Bearer <API_SERVER_KEY>`
 and a 1 MiB body limit.
 
-- Without `SIGNALS_CONFIG_FILE`, all 9 built-in adapter names are accepted with
-  default storm control and no live snapshot capture.
-- Set `SIGNALS_CONFIG_FILE` to restrict allowed sources, set per-source hourly
-  budgets, or enable custom routing and snapshots (reloaded when mtime changes).
+- Without `SIGNALS_CONFIG_FILE` (or a ConfigMap mounted at the fixed default
+  path `/etc/kube-agents-signals/signals.yaml`), all 11 built-in adapter names
+  are accepted with default storm control and no live snapshot capture.
+- Inbound signals are matched against the 24 built-in capability packs via
+  `agentic.capabilities.runner.match_event` so specific failure reasons route
+  directly to their matching pack and skill (and `pr-event` pushes share the
+  `<!-- kube-agents-pr-gate:<sha12> -->` marker with `pr_risk_gate`).
+- Mount a ConfigMap at `/etc/kube-agents-signals/signals.yaml` via
+  `spec.deployment.extraVolumes` (see
+  `examples/gitops-repo/platform-agent-rollout-config.yaml`) to restrict
+  allowed sources, set per-source hourly budgets, or enable live snapshots
+  (reloaded when mtime changes). `SIGNALS_CONFIG_FILE` stays off the operator's
+  `safeSandboxEnvOverrides` allowlist so arbitrary paths cannot be injected via
+  `spec.deployment.env`.
 - In-cluster callers (or an Ingress/HTTPRoute) must be admitted by
   `spec.networkPolicy.agentAPIClients`. Third-party senders that only support
   HMAC signatures without `API_SERVER_KEY` should front the gateway with a

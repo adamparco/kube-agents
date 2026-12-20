@@ -1396,29 +1396,37 @@ image-owned key. Raise an entry's number when its SOP outgrows it; do not raise 
 
 ## Capability pack jobs
 
-Twelve entries run built-in declarative capability packs from
+Fifteen entries run built-in declarative capability packs from
 `/opt/data/profiles/platform/capabilities/<name>/capability.yaml` (`enabled: true`,
 `max_turns: 120`, `risk: low`, `deliver: chat`), staggered in UTC so none share a
-minute with existing enabled model-run audits:
+minute with existing enabled model-run audits. These schedules act as the safety-net
+sweep behind push triggers (Kubernetes events, drift, alerts, advisories, and PR
+webhooks):
 
 - Daily: `cert-and-secret-expiry` (`15 6 * * *`), `gitops-policy-health` (`30 6 * * *`),
   `storage-csi-guard` (`45 6 * * *`), `cve-advisory-triage` (`0 7 * * *`),
   `kube-system-addon-guard` (`10 8 * * *`), `networking-hygiene-audit` (`15 8 * * *`).
-- Weekly (Monday): `golden-blueprint-drift` (`5 7 * * 1`), `backup-dr-readiness`
-  (`35 7 * * 1`), `observability-bill-shock` (`0 9 * * 1`), `working-set-rightsizing`
-  (`30 9 * * 1`), `extended-channel-and-cuds` (`0 10 * * 1`),
-  `burst-aware-gpu-tpu-efficiency` (`30 10 * * 1`).
+- Weekly: `golden-blueprint-drift` (`5 7 * * 1`), `backup-dr-readiness` (`35 7 * * 1`),
+  `maintenance-policy-precedence` (`55 7 * * 1`), `observability-bill-shock`
+  (`0 9 * * 1`), `working-set-rightsizing` (`30 9 * * 1`), `extended-channel-and-cuds`
+  (`0 10 * * 1`), `burst-aware-gpu-tpu-efficiency` (`30 10 * * 1`),
+  `ingress-to-gateway-migration` (`25 8 * * 2`), `standard-to-autopilot-migration`
+  (`25 8 * * 3`).
 
-Ten of the twelve run in `pre-pr` mode and open verified draft pull requests for
-confirmed, fixable findings in managed repositories (respecting autonomy pause/killswitch
-and deduplicating open PRs); `extended-channel-and-cuds` and
-`burst-aware-gpu-tpu-efficiency` are report-only (`advisory`). Audit and optimizer jobs
-reply `[SILENT]` when clean; `cve-advisory-triage` always posts a short clean receipt.
-Operators can disable any entry with `PlatformAgent` `spec.schedules.overrides` or pause
-all built-in jobs with `spec.schedules.suspendAll: true`.
+Ten daily/Monday `pre-pr` jobs open verified draft pull requests for confirmed, fixable
+findings in managed repositories (respecting autonomy pause/killswitch and deduplicating
+open PRs). The three `advisory` jobs (`maintenance-policy-precedence`,
+`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) and two migration discovery
+jobs (`ingress-to-gateway-migration`, `standard-to-autopilot-migration`) open or update
+one deduplicated forge issue (`<!-- kube-agents-finding:<pack>:<fingerprint> -->`) when
+findings exist. All except `cve-advisory-triage` (short clean receipt) reply `[SILENT]`
+when clean. Disable any entry with `PlatformAgent` `spec.schedules.overrides` or pause all
+built-in jobs with `spec.schedules.suspendAll: true`.
 
-The `github-repo-watcher` job also runs the `pr_risk_gate` sweep (enabled by default,
-bounded by `PR_RISK_GATE_MAX_PER_TICK`, default `3`; disable with
-`PR_RISK_GATE_ENABLED=false`), which queues a `change-impact-reviewer` card once per new
-`head_sha` on open non-agent pull requests across all managed repositories and persists
-seen SHAs in `<PLATFORM_AGENT_HOME>/github-repo-watcher/pr-risk-gate-seen.json`.
+The `github-repo-watcher` job also runs the `pr_risk_gate` sweep every 10 minutes as a
+fallback when push webhooks (`POST /v1/signals/github-pr` or `gitlab-mr`) are not
+configured (enabled by default, bounded by `PR_RISK_GATE_MAX_PER_TICK`, default `3`;
+disable with `PR_RISK_GATE_ENABLED=false`). Both paths share the
+`<!-- kube-agents-pr-gate:<sha12> -->` marker so they never duplicate comments. To prevent
+fast GitHub auto-merge from bypassing review, configure the synchronous required status
+check in `examples/gitops-repo/.github/workflows/kube-agents-pr-gate.yml`.
