@@ -512,6 +512,7 @@ PR_RISK_GATE_RECORD_TMP_PREFIX = ".pr-risk-gate-seen."
 PR_RISK_GATE_RECORD_TMP_SUFFIX = ".tmp"
 PR_RISK_GATE_MAX_SEEN_ENTRIES = 500
 PR_RISK_GATE_SHA_LEN = 12
+PR_RISK_GATE_PUSH_GRACE_SECONDS = 900
 PR_RISK_GATE_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 # No repository's key can be this: a key holds LISTING_KEY_SEPARATOR.
 LISTING_NONE_RECORD_HELD_KEY = "held"
@@ -5279,7 +5280,7 @@ def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
         "for Helm/Kustomize/YAML/Terraform diffs, plus any other `triggers.pr: true` pack matching touched files "
         "(storage, networking, GitOps/policy, blueprint, backup, maintenance, CVE, WIF, migrations, or golden-path "
         "onboarding).\n\n"
-        f"Check existing PR comments first; if a comment already contains `{marker}`, stop without posting a duplicate. "
+        f"Check existing PR comments first (and re-check right before posting); if a comment already contains `{marker}`, stop without posting a duplicate. "
         f"Otherwise fetch the PR read-only, run `python3 -m agentic.verify preflight` (and `check` against the matching "
         f"pack contract), and post one concise review comment starting with `{marker}` containing the Verdict, "
         "Per-Change Breakdown, Blast Radius, Required Fixes, and Receipts.\n\n"
@@ -5291,6 +5292,26 @@ def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
         body=body,
         idempotency_key=f"pr-risk-gate-{_slug(repo)}-{pr.number}-{_key_part(short_sha)}",
         origin=CARD_ORIGIN_SCHEDULED,
+    )
+
+
+def _push_pr_review_in_flight(repo: str, pr_number: int | str, head_sha: str) -> bool:
+    """Return True when a push webhook already dispatched a review for this SHA recently."""
+    db_path = os.environ.get("SESSION_KV_DB_PATH", "").strip()
+    if not db_path:
+        return False
+    try:
+        from agentic.runtime_bridge import has_recent_pr_event
+    except Exception:
+        return False
+    return bool(
+        has_recent_pr_event(
+            db_path,
+            repo,
+            pr_number,
+            head_sha,
+            max_age_seconds=PR_RISK_GATE_PUSH_GRACE_SECONDS,
+        )
     )
 
 
@@ -5346,6 +5367,11 @@ def sweep_pr_risk_gate(dry_run: bool = False) -> SweepResult:
                 already_reviewed = False
             if already_reviewed:
                 updated[key] = pr.head_sha
+                continue
+            if _push_pr_review_in_flight(repo, pr.number, pr.head_sha):
+                # Do not record in ``seen`` yet: if the in-flight push card
+                # fails before posting a marker comment, the next poll after
+                # the grace window retries it as a fallback.
                 continue
             cards.append(_pr_risk_gate_card(repo, pr))
             updated[key] = pr.head_sha
