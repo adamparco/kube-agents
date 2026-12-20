@@ -6192,7 +6192,7 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
         short_sha = "".join(ch for ch in raw_sha if ch.isalnum())[:12]
         if short_sha:
             pr_marker_line = (
-                f"PR push review: check existing PR comments first; if one already contains "
+                f"PR push review: check existing PR comments first (and re-check right before posting); if one already contains "
                 f"`<!-- kube-agents-pr-gate:{short_sha} -->`, stop without posting a duplicate. "
                 f"Otherwise post one concise review comment starting with "
                 f"`<!-- kube-agents-pr-gate:{short_sha} -->` covering all matching `pr` packs, "
