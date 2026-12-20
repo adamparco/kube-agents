@@ -57,11 +57,11 @@ untrusted_output: true
 
 ## Example read-only connector profiles
 
-| Backend | Transport | Permitted read operations | Explicitly refused |
-| --- | --- | --- | --- |
-| Prometheus / VictoriaMetrics | `http` | `GET /api/v1/query`, `GET /api/v1/query_range`, `GET /api/v1/series`, `GET /api/v1/labels`, `GET /api/v1/rules` | `/api/v1/admin/*`, `/api/v1/import*`, `/api/v1/write`, `DELETE`, federation dumps |
-| Datadog | `mcp` (or `http`) | Read-only monitor search/get, metrics timeseries query, bounded log search, event list | Monitor create/mute/delete, downtimes, notebook writes, key management |
-| Wiz | `mcp` | Read-only issue list/get, vulnerability findings query, cloud configuration findings query | Issue status updates, automation rule writes, connector/service-account mutations |
+| Backend                      | Transport         | Permitted read operations                                                                                       | Explicitly refused                                                                |
+| ---------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Prometheus / VictoriaMetrics | `http`            | `GET /api/v1/query`, `GET /api/v1/query_range`, `GET /api/v1/series`, `GET /api/v1/labels`, `GET /api/v1/rules` | `/api/v1/admin/*`, `/api/v1/import*`, `/api/v1/write`, `DELETE`, federation dumps |
+| Datadog                      | `mcp` (or `http`) | Read-only monitor search/get, metrics timeseries query, bounded log search, event list                          | Monitor create/mute/delete, downtimes, notebook writes, key management            |
+| Wiz                          | `mcp`             | Read-only issue list/get, vulnerability findings query, cloud configuration findings query                      | Issue status updates, automation rule writes, connector/service-account mutations |
 
 ## Normalized response envelope
 
@@ -80,7 +80,7 @@ A connector adapter returns responses compatible with `kube-agents.fleet-query/v
   "items_scanned": 12,
   "items_matched": 12,
   "rows": [],
-  "aggregates": {"total": 12, "by_cluster": {}},
+  "aggregates": { "total": 12, "by_cluster": {} },
   "receipts": [
     {
       "command": "GET external:victoriametrics-prod/api/v1/query",

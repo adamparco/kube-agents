@@ -58,11 +58,11 @@ For **migrations**:
 - Inspect every source object, annotation, policy, and constraint.
 - Classify each item into one of three buckets in an inventory table:
 
-| Bucket | Meaning | Action |
-| --- | --- | --- |
-| `auto-translatable` | Direct, behavior-preserving mapping to the target API. | Generate target manifest alongside legacy resource. |
-| `manual-review` | Needs an operator choice or out-of-band cloud resource (static IP, Certificate Manager map, Cloud Armor policy, CUD alignment, DNS auth). | Emit manifest with `# TODO(human):` placeholder or document the required decision and prerequisite. |
-| `unsupported` | No native equivalent in the target API. | Leave legacy resource untouched; name the exact feature and recommend a concrete alternative. |
+| Bucket              | Meaning                                                                                                                                   | Action                                                                                              |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `auto-translatable` | Direct, behavior-preserving mapping to the target API.                                                                                    | Generate target manifest alongside legacy resource.                                                 |
+| `manual-review`     | Needs an operator choice or out-of-band cloud resource (static IP, Certificate Manager map, Cloud Armor policy, CUD alignment, DNS auth). | Emit manifest with `# TODO(human):` placeholder or document the required decision and prerequisite. |
+| `unsupported`       | No native equivalent in the target API.                                                                                                   | Leave legacy resource untouched; name the exact feature and recommend a concrete alternative.       |
 
 For **golden-path onboarding**:
 
