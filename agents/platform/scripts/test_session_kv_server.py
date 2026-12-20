@@ -1740,6 +1740,14 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/post-merge/clean-merges", None),
         ("POST", "/v1/board/stamp-tickets", {"origin": "issue"}),
         ("POST", "/v1/board/stamp-tickets/tk-1/redeem", None),
+        ("GET", "/v1/value", None),
+        ("GET", "/v1/value/export.csv", None),
+        ("GET", "/v1/value/export.md", None),
+        ("GET", "/v1/value/refinements", None),
+        ("GET", "/v1/value/runs/run-1/evidence", None),
+        ("POST", "/v1/value/runs", {"schema": "kube-agents.outcome/v1"}),
+        ("GET", "/v1/signals/stats", None),
+        ("POST", "/v1/signals/alertmanager", {"alerts": []}),
     )
 
     def setUp(self):
@@ -1791,6 +1799,8 @@ class TestSessionKvServerAuth(unittest.TestCase):
                 .replace("t-1", "{task_id}")
                 .replace("j-1", "{job_id}")
                 .replace("tk-1", "{ticket}")
+                .replace("run-1", "{run_id}")
+                .replace("/signals/alertmanager", "/signals/{source}")
                 .replace("publication/backlog", "publication/{publisher}")
                 .replace("/9999/", "/{row_id}/"),
             )

@@ -9,7 +9,9 @@
         "display": "20 6 * * *"
       },
       "prompt": "Run the daily fleet security and RBAC posture audit. Read the SOP at '/opt/data/profiles/platform/governance/compliance_audit_sop.md' — all 554 lines of it, before you run anything. Its twenty-two checks are section 2, lines 90-482, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py compliance-audit`) in the foreground with the terminal tool's timeout: 600 (the foreground maximum), --workspace set to the workspace start returned and --out /opt/data/scratch/manifest_compliance-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, and pass the same file to precheck and then to finish as --manifest-file (if the collector wrote none, section 2 says what to pass instead). This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -24,7 +26,9 @@
         "display": "50 6 * * *"
       },
       "prompt": "Run the daily workload reliability audit. Read the SOP at '/opt/data/profiles/platform/governance/obtainability_audit_sop.md' — all 737 lines of it, before you run anything. Its thirty-six checks are section 3, lines 136-640, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 runs the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py obtainability-audit`) in the foreground with a terminal timeout of at least 600 seconds, --workspace set to the workspace start returned and --out /opt/data/scratch/manifest_obtainability-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, and pass the same file to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -39,7 +43,9 @@
         "display": "20 7 * * 1"
       },
       "prompt": "Run the weekly GKE upgrade and patch readiness audit. Read the SOP at '/opt/data/profiles/platform/governance/security_patch_orchestrator_sop.md' — all 467 lines of it, before you run anything. Its thirteen checks are section 3, lines 96-384, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 3 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/patch_readiness.py --config-connector`), redirecting its stdout to /opt/data/scratch/manifest_security-patch-orchestrator.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 3 says, and pass the same file to precheck and then to finish as --manifest-file. Checks 3.11, 3.12, and 3.13 are the collector's too: for each cluster with a 3.1 or 3.2 candidate it runs the fleet-upgrade-verification reporter over that cluster alone and writes upgrade-blocked into commands, checks_not_applicable or checks_unevaluated; for each Standard cluster it reads regional GCE quotas (`gcloud compute regions describe`) to grade upgrade-surge-quota-insufficient (declaring it inapplicable on Autopilot); and for every cluster running or targeting GKE 1.35+ it checks admission webhooks and capacitybuffers.autoscaling.x-k8s.io for upgrade-system-crd-webhook-block; copy commands and checks_not_applicable like the rest, turn checks_unevaluated into limitations lines, and never run them by hand. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run. This audit is read-only: never upgrade a cluster.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -54,7 +60,9 @@
         "display": "50 7 * * 1"
       },
       "prompt": "Run the weekly fleet waste audit. Read the SOP at '/opt/data/profiles/platform/governance/fleet_wide_cost_analysis_sop.md' — all 404 lines of it, before you run anything. Its fourteen checks are section 3, lines 126-315, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_waste.py`) with --workspace set to the workspace start returned, redirecting its stdout to /opt/data/scratch/manifest_fleet-wide-cost-analysis.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, check by hand the sub-conditions it names as outside the collector, and pass the same file to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run. Report findings in resource units only — never invent prices; keep any collector Cloud Recommender corroboration intact.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -69,7 +77,9 @@
         "display": "20 8 * * 1"
       },
       "prompt": "Run the weekly fleet consistency drift audit. Read the SOP at '/opt/data/profiles/platform/governance/fleet_consistency_drift_sop.md' — all 382 lines of it, before you run anything. Its twenty-three checks are section 4, lines 121-305, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 4 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_drift.py --config-connector`), redirecting its stdout to /opt/data/scratch/manifest_fleet-consistency-drift.json: run it before comparing any facet by hand, run precheck on it, read the manifest the way section 4 says, and pass the same file to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run. The baseline is derived from the live fleet itself — never from an external blueprint.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -84,7 +94,9 @@
         "display": "50 8 * * *"
       },
       "prompt": "Run the daily AI workload security audit. Read the SOP at '/opt/data/profiles/platform/governance/ai_security_audit_sop.md' — all 310 lines of it, before you run anything. Its six checks are section 3, lines 133-230, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 3 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py ai-security-audit`) with --workspace set to the workspace start returned, redirecting its stdout to /opt/data/scratch/manifest_ai-security-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 3 says, and pass the same file to precheck and then to finish as --manifest-file. Section 2 defines which workloads count as AI workloads; on a cluster running none the six checks still ran and matched nothing, so record all six in checks_run with the collector's command — never leave checks_run empty, which the validator rejects. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -99,7 +111,9 @@
         "display": "20 9 * * *"
       },
       "prompt": "Run the daily fleet stockout prevention and capacity audit. Read the SOP at '/opt/data/profiles/platform/governance/stockout_prevention_sop.md' — all {sop-line-count} lines of it, before you run anything. Its seventeen checks are section 3, lines {section-line-range}, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 3 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py --config-connector`), redirecting its stdout to /opt/data/scratch/manifest_stockout-prevention.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 3 says, check by hand the sub-conditions it names as outside the collector, and pass the same file to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -114,7 +128,9 @@
         "display": "0 8 * * *"
       },
       "prompt": "Run the daily GCP networking fabric and VPC IPAM audit. Read the SOP at '/opt/data/profiles/platform/governance/gcp_networking_fabric_sop.md' — all 332 lines of it, before you run anything. Its ten checks are section 2, lines 38-184, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/gcp-networking-fabric-audit/scripts/networking_audit.py --output /opt/data/scratch/manifest_gcp-networking-fabric-audit.json`) and `audit_report.py draft` after start: run them before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, write the recommendations in the drafted findings document, and pass the manifest to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -129,7 +145,9 @@
         "display": "45 7 * * *"
       },
       "prompt": "Run the daily GCE Compute Engine and MIG fleet audit. Read the SOP at '/opt/data/profiles/platform/governance/gce_compute_fleet_sop.md' — all 225 lines of it, before you run anything. Its five checks are section 2, lines 33-118, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/gce-compute-fleet-audit/scripts/compute_fleet_audit.py`), redirecting its stdout to /opt/data/scratch/manifest_gce-compute-fleet-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, and pass the same file to precheck and then to finish as --manifest-file. This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -144,7 +162,9 @@
         "display": "0 18 * * 0"
       },
       "prompt": "Run the weekly upgrade retrospective. Read the SOP at '/opt/data/profiles/platform/governance/upgrade_retrospective_sop.md' — all 255 lines of it, before you run anything. Its seven checks are section 3, lines 104-189, so a read that stops early skips the grading and reports a clean fleet it never looked at. Section 1 resolves the scope with the platform_control fleet_scope tool; section 0 probes the collector's lock (`--probe-lock`), then opens the audit run with the fleet-audit skill where a repository is linked, and says when a run has none and reports in chat alone. Section 2 runs the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/upgrade_retrospective.py --full`) with the tool's collector_args verbatim and --manifest-file /opt/data/scratch/manifest_upgrade-retrospective.json, in the foreground with the terminal tool's timeout: 600 and never in the background: run it before grading anything by hand, draft the findings document from the manifest the way section 2 says, copy every candidate's grade by section 3, and pass the same manifest to finish as --manifest-file; a collector exit without a manifest after start takes section 0's recovery finish. This is a scheduled run, so pass --scheduled to finish (and to no other command): only a scheduled run can get silent_ok true. Then execute the SOP exactly. This review is read-only: never upgrade, roll back, cordon, delete or patch anything.",
-      "skills": ["fleet-audit"],
+      "skills": [
+        "fleet-audit"
+      ],
       "max_turns": 250,
       "risk": "low",
       "enabled": true,
@@ -350,11 +370,14 @@
         "expr": "0 7 * * 6",
         "display": "0 7 * * 6"
       },
-      "prompt": "Write this week's upgrade readiness brief. Read the SOP at '/opt/data/profiles/platform/governance/upgrade_readiness_brief_sop.md' \u2014 all 205 lines of it, before you write anything. Its composing rules are section 3, lines 91-153, so a read that stops early writes a brief in the wrong shape. The review job has already graded every cluster and registered its findings on the findings queue, and this job's pre-run script has read the queue: its output is above. Your turn reads the review's summary and that output and composes the one message a person reads: what needs their decision now, what else the week found, and where the full report is. Follow the shape and the ceiling in section 3 exactly. Never [SILENT]: the brief is owed every week. This turn is read-only: register nothing, decide nothing, upgrade nothing.",
+      "prompt": "Write this week's upgrade readiness brief. Read the SOP at '/opt/data/profiles/platform/governance/upgrade_readiness_brief_sop.md' — all 205 lines of it, before you write anything. Its composing rules are section 3, lines 91-153, so a read that stops early writes a brief in the wrong shape. The review job has already graded every cluster and registered its findings on the findings queue, and this job's pre-run script has read the queue: its output is above. Your turn reads the review's summary and that output and composes the one message a person reads: what needs their decision now, what else the week found, and where the full report is. Follow the shape and the ceiling in section 3 exactly. Never [SILENT]: the brief is owed every week. This turn is read-only: register nothing, decide nothing, upgrade nothing.",
       "skills": [],
       "max_turns": 250,
       "script": "upgrade_readiness_brief_queue.py",
-      "enabled_toolsets": ["terminal", "no_mcp"],
+      "enabled_toolsets": [
+        "terminal",
+        "no_mcp"
+      ],
       "risk": "high",
       "enabled": true,
       "deliver": "chat"
@@ -416,11 +439,217 @@
         "display": "30 7 * * *"
       },
       "prompt": "Run the scheduled GKE upgrade preflight check across all in-scope clusters using the upgrade-preflight-check skill. For each cluster, invoke the GKE OneMCP run_preflight_check tool, verify any returned findings against live cluster workloads (read-only), and report verified blockers or warnings with their remediation steps and recommended declarative fixes (do not open submit-suggestion pull requests on a scheduled run; link an existing open remediation PR if one already exists). If no issues are found across the checked clusters, reply with [SILENT]. Never mutate live clusters or start an upgrade.",
-      "skills": ["upgrade-preflight-check"],
+      "skills": [
+        "upgrade-preflight-check"
+      ],
       "max_turns": 100,
       "risk": "low",
       "enabled": false,
       "opt_in": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "cert-and-secret-expiry",
+      "name": "Certificate, ExternalSecret, and Webhook CA Expiry",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 6 * * *",
+        "display": "15 6 * * *"
+      },
+      "prompt": "Run the daily Certificate, ExternalSecret, and Webhook CA Expiry capability pack using the `impact-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/cert-and-secret-expiry/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/cert-and-secret-expiry/references/`, honoring any `.kube-agents/criteria/cert-and-secret-expiry.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "impact-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "gitops-policy-health",
+      "name": "GitOps, Policy, and Quota Health Audit",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 6 * * *",
+        "display": "30 6 * * *"
+      },
+      "prompt": "Run the daily GitOps, Policy, and Quota Health Audit capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/gitops-policy-health/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/gitops-policy-health/references/`, honoring any `.kube-agents/criteria/gitops-policy-health.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "storage-csi-guard",
+      "name": "Storage and CSI Hygiene Audit",
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 6 * * *",
+        "display": "45 6 * * *"
+      },
+      "prompt": "Run the daily Storage and CSI Hygiene Audit capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/storage-csi-guard/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/storage-csi-guard/references/`, honoring any `.kube-agents/criteria/storage-csi-guard.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "cve-advisory-triage",
+      "name": "CVE and Security Bulletin Fleet Impact",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 7 * * *",
+        "display": "0 7 * * *"
+      },
+      "prompt": "Run the daily CVE and Security Bulletin Fleet Impact capability pack using the `impact-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/cve-advisory-triage/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/cve-advisory-triage/references/`, honoring any `.kube-agents/criteria/cve-advisory-triage.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). Always post a short clean receipt even when zero targets are affected.",
+      "skills": [
+        "impact-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "kube-system-addon-guard",
+      "name": "Kube-System Add-On Health and Ownership Guard",
+      "schedule": {
+        "kind": "cron",
+        "expr": "10 8 * * *",
+        "display": "10 8 * * *"
+      },
+      "prompt": "Run the daily Kube-System Add-On Health and Ownership Guard capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/kube-system-addon-guard/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/kube-system-addon-guard/references/`, honoring any `.kube-agents/criteria/kube-system-addon-guard.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "networking-hygiene-audit",
+      "name": "Networking and Gateway API Hygiene Audit",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 8 * * *",
+        "display": "15 8 * * *"
+      },
+      "prompt": "Run the daily Networking and Gateway API Hygiene Audit capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/networking-hygiene-audit/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/networking-hygiene-audit/references/`, honoring any `.kube-agents/criteria/networking-hygiene-audit.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "golden-blueprint-drift",
+      "name": "Golden Blueprint Drift Audit",
+      "schedule": {
+        "kind": "cron",
+        "expr": "5 7 * * 1",
+        "display": "5 7 * * 1"
+      },
+      "prompt": "Run the weekly Golden Blueprint Drift Audit capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/golden-blueprint-drift/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/golden-blueprint-drift/references/`, honoring any `.kube-agents/criteria/golden-blueprint-drift.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "backup-dr-readiness",
+      "name": "Backup and Disaster Recovery Readiness Audit",
+      "schedule": {
+        "kind": "cron",
+        "expr": "35 7 * * 1",
+        "display": "35 7 * * 1"
+      },
+      "prompt": "Run the weekly Backup and Disaster Recovery Readiness Audit capability pack using the `conformance-auditor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/backup-dr-readiness/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/backup-dr-readiness/references/`, honoring any `.kube-agents/criteria/backup-dr-readiness.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "conformance-auditor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "observability-bill-shock",
+      "name": "Observability Bill Shock Optimizer",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 9 * * 1",
+        "display": "0 9 * * 1"
+      },
+      "prompt": "Run the weekly Observability Bill Shock Optimizer capability pack using the `economics-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/observability-bill-shock/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/observability-bill-shock/references/`, honoring any `.kube-agents/criteria/observability-bill-shock.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "economics-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "working-set-rightsizing",
+      "name": "Working-Set Workload Rightsizing",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 9 * * 1",
+        "display": "30 9 * * 1"
+      },
+      "prompt": "Run the weekly Working-Set Workload Rightsizing capability pack using the `economics-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/working-set-rightsizing/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/working-set-rightsizing/references/`, honoring any `.kube-agents/criteria/working-set-rightsizing.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. For each confirmed, fixable finding in a managed repository with no equivalent open pull request (and when autonomy is not paused or set to explain), write the minimal repo-native fix (using a matching edit-manifest recipe when applicable), verify it once with `agentic.verify check` against the pack contract (never opening a PR on fail or unknown), and open a draft pull request for human review via `submit-suggestion`. Leave unaffected, not_affected, unevaluated, guarded, or externally owned items report-only. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "economics-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "extended-channel-and-cuds",
+      "name": "Extended Release Channel and CUD Optimizer",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 10 * * 1",
+        "display": "0 10 * * 1"
+      },
+      "prompt": "Run the weekly Extended Release Channel and CUD Optimizer capability pack using the `economics-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/extended-channel-and-cuds/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/extended-channel-and-cuds/references/`, honoring any `.kube-agents/criteria/extended-channel-and-cuds.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. This pack is advisory and report-only: emit ranked findings with recommended actions without opening pull requests. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "economics-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
+      "deliver": "chat"
+    },
+    {
+      "id": "burst-aware-gpu-tpu-efficiency",
+      "name": "Burst-Aware GPU and TPU Efficiency",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 10 * * 1",
+        "display": "30 10 * * 1"
+      },
+      "prompt": "Run the weekly Burst-Aware GPU and TPU Efficiency capability pack using the `economics-advisor` skill. Read the pack manifest at `/opt/data/profiles/platform/capabilities/burst-aware-gpu-tpu-efficiency/capability.yaml` and its referenced files under `/opt/data/profiles/platform/capabilities/burst-aware-gpu-tpu-efficiency/references/`, honoring any `.kube-agents/criteria/burst-aware-gpu-tpu-efficiency.yaml`, `.kube-agents/blueprint.yaml`, and `.kube-agents/intent.yaml` overlays in the target repository (never weakening red lines or locked bounds). Keep all cluster and cloud operations strictly read-only and never read Kubernetes Secret payloads. This pack is advisory and report-only: emit ranked findings with recommended actions without opening pull requests. When `SESSION_KV_DB_PATH` is set or loopback Session KV (`http://127.0.0.1:8699/v1/value/runs`) is reachable, record a `kube-agents.outcome/v1` entry with receipts (best-effort; keep `verified_monthly_usd` at 0.0 until post-merge confirmation). If there are zero findings, zero unevaluated targets, and zero errors, reply with [SILENT].",
+      "skills": [
+        "economics-advisor"
+      ],
+      "max_turns": 120,
+      "risk": "low",
+      "enabled": true,
       "deliver": "chat"
     }
   ]

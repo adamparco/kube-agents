@@ -11,7 +11,7 @@ triggers:
   chat: true
   schedule:
     cron: "30 10 * * 1"
-    enabled: false
+    enabled: true
   events: []
   pr: false
 scope:

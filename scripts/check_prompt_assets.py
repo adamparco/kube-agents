@@ -195,6 +195,7 @@ PROFILE_HOME_ITEMS: dict[str, frozenset[str]] = {
             "cron",
             "skills",
             "governance",
+            "capabilities",
             "hindsight",
             "scripts",
         }
