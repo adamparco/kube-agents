@@ -82,6 +82,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
 
 1. **Kubernetes fleet reads (`agentic.fleet_query k8s`)** - Paginated,
    projected reads across clusters or kubeconfig contexts (refuses `secrets`):
+
    ```bash
    python3 -m agentic.fleet_query k8s \
      --resource pods \
@@ -90,6 +91,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
      --where 'status.phase==Running' \
      --page-size 100
    ```
+
    Pass `--clusters <project>/<location>/<cluster>` or `--namespace <ns>` to
    narrow scope. When copying `k8s` output into a workspace JSON file for
    `analyze` without shell redirection, write **only** compact, single-line
@@ -118,6 +120,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
 
 3. **Sandboxed math (`agentic.fleet_query analyze`)** - AST-restricted Python
    over JSON (`data` preloaded; assign output to `result`):
+
    ```bash
    python3 -m agentic.fleet_query analyze \
      --code 'result = {"p95_gib": round(percentile([parse_k8s_qty(x, "memory") for x in data["ws"]], 95), 4)}' \
@@ -137,7 +140,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
      `kind="memory"` for bare bytes).
    - Avoid `_`-prefixed attributes, `open()`, `format()`, `.format()`, and
      `.strftime()` / `.strptime()` (AST-refused or triggers `KeyError:
-     '__import__'` inside the restricted sandbox). For UTC RFC 3339 timestamps,
+'__import__'` inside the restricted sandbox). For UTC RFC 3339 timestamps,
      use `datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")`.
 
 4. **Compute and channel pricing (`agentic.fleet_query price`)** - Uses
@@ -148,6 +151,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
    `--release-channel <rapid|regular|stable|extended|none>`,
    `--clusters <int>`, `--include-management-fee`, `--hours-per-month <float>`,
    `--offline`, `--skus-json <file>`:
+
    ```bash
    python3 -m agentic.fleet_query price \
      --cpu-cores 0.1 --memory-gib 4 --region us-central1 --mode autopilot --offline
@@ -183,11 +187,13 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
    `--diff <file>`, or when the user explicitly requests `verify check`. Skip it
    in advisory-only analyses or plain non-Git workspaces (it defaults to
    `HEAD~1..HEAD` and cannot diff uncommitted non-Git directories):
+
    ```bash
    python3 -m agentic.verify check --contract <capability.yaml> \
      --repo <dir> --base <base-ref> --head <head-ref> \
      --receipts receipts.json --context-json '<json>'
    ```
+
    `unknown` never counts as `pass`.
 
 7. **Outcome ledger (`agentic.ledger`)** - Record `kube-agents.outcome/v1` when
@@ -215,10 +221,12 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
      "criteria_revision": "",
      "trigger_kind": "chat",
      "status": "proposed",
-     "scope": {"clusters": [], "namespaces": [], "repo": ""},
-     "command_receipts": [{"command": "fleet_query price ...", "exit_code": 0}],
+     "scope": { "clusters": [], "namespaces": [], "repo": "" },
+     "command_receipts": [
+       { "command": "fleet_query price ...", "exit_code": 0 }
+     ],
      "evidence_refs": [],
-     "pr": {"state": "none", "risk_level": "low"},
+     "pr": { "state": "none", "risk_level": "low" },
      "impact": {
        "modeled_monthly_usd": 0.0,
        "verified_monthly_usd": 0.0,

@@ -7,6 +7,7 @@ Use this guide with `node-prerepair-forensics` when triaging `NodeNotReady`, `Ke
 Inspect `kube-agents.snapshot/v1` (`spec_name: node-failure`) **before** querying live state, because auto-repair may delete the `Node` object and underlying VM mid-investigation.
 
 Record:
+
 - `snapshot_id`, `captured_at`, `node` name, `cluster`, `location`, `zone` (from `topology.kubernetes.io/zone` label), `project`, `nodepool` (from `cloud.google.com/gke-nodepool` label), OS image, kernel version, kubelet/containerd version, and whether the cluster is **Standard** or **Autopilot** (check `cloud.google.com/gke-provisioning` or cluster `autopilot.enabled`).
 - Every snapshot item's `status`, `exit_code`, and `stdout_sha256` (`node-object`, `node-describe`, `node-events`, `node-pods`).
 - Note `spec.unschedulable` and existing taints (`node.kubernetes.io/not-ready`, `node.kubernetes.io/disk-pressure`, etc.).
@@ -17,16 +18,16 @@ If the node is currently healthy (`Ready=True` and all pressure/deadlock conditi
 
 Check every signal below and report `PRESENT`, `ABSENT`, or `UNVERIFIED` with its timestamp and citation (keep the matrix compact by grouping all normal `ABSENT` conditions on one line when the node is healthy):
 
-| Signal | Where to check | What to look for |
-| :--- | :--- | :--- |
-| Node conditions | `node-object` `.status.conditions[]`, `node-describe` | `Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure`, `NetworkUnavailable`, `KernelDeadlock`, `ReadonlyFilesystem`, `FrequentUnregisterNetDevice`, `FrequentKubeletRestart`, `FrequentDockerRestart`, `FrequentContainerdRestart`, `ContainerGCE` |
-| `PLEG` / runtime stall | `Ready` condition message, `node-events`, `k8s_node` Cloud Logging | `PLEG is not healthy: pleg was last seen active ...`, `ContainerGCE` `True` alongside `PLEG` stall (points to kubelet/containerd saturation rather than total VM freeze), `container runtime status check may not have completed` |
-| `conntrack` saturation | `node-events`, serial port output, `k8s_node` logs | `nf_conntrack: table full, dropping packet`, `conntrack` insert failures |
-| Disk / inode / log-rotation pressure | `DiskPressure` condition, `node-events`, `k8s_node` logs, `node-pods` | `eviction manager: attempting to reclaim ephemeral-storage` / `imagefs` / `nodefs`, `Failed to rotate log for container`, `no space left on device`, small `pd-standard` boot disk throttling under heavy container logging |
-| PID pressure | `PIDPressure` condition, `node-events` | `PIDPressure=True`, `pid.available` below threshold, `fork: retry: Resource temporarily unavailable` |
-| Kernel / OOM / host freeze | `KernelDeadlock`, serial port output (`--port=1`) | `task <name> blocked for more than ... seconds`, `BUG: soft lockup`, `kernel panic`, `oom-kill` / `Out of memory: Killed process`, `task gcfsd ... blocked` |
-| Drain / PDB blocker | `FailedToDrainNode` events, `node-pods` | Remaining non-DaemonSet pods, restrictive `PodDisruptionBudget` (`disruptionsAllowed: 0`), `local-storage` or `safe-to-evict: "false"` pods |
-| Preemption / Spot / host maintenance / auto-repair | Cloud Audit Logs and GKE operations (when `criteria.check_preemption_logs` is `true`) | `compute.instances.preempted`, `compute.instances.terminateOnHostMaintenance`, `compute.instances.hostError`, `compute.instances.repair.recreateInstance`, `REPAIR_NODES` operation |
+| Signal                                             | Where to check                                                                        | What to look for                                                                                                                                                                                                                                      |
+| :------------------------------------------------- | :------------------------------------------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node conditions                                    | `node-object` `.status.conditions[]`, `node-describe`                                 | `Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure`, `NetworkUnavailable`, `KernelDeadlock`, `ReadonlyFilesystem`, `FrequentUnregisterNetDevice`, `FrequentKubeletRestart`, `FrequentDockerRestart`, `FrequentContainerdRestart`, `ContainerGCE` |
+| `PLEG` / runtime stall                             | `Ready` condition message, `node-events`, `k8s_node` Cloud Logging                    | `PLEG is not healthy: pleg was last seen active ...`, `ContainerGCE` `True` alongside `PLEG` stall (points to kubelet/containerd saturation rather than total VM freeze), `container runtime status check may not have completed`                     |
+| `conntrack` saturation                             | `node-events`, serial port output, `k8s_node` logs                                    | `nf_conntrack: table full, dropping packet`, `conntrack` insert failures                                                                                                                                                                              |
+| Disk / inode / log-rotation pressure               | `DiskPressure` condition, `node-events`, `k8s_node` logs, `node-pods`                 | `eviction manager: attempting to reclaim ephemeral-storage` / `imagefs` / `nodefs`, `Failed to rotate log for container`, `no space left on device`, small `pd-standard` boot disk throttling under heavy container logging                           |
+| PID pressure                                       | `PIDPressure` condition, `node-events`                                                | `PIDPressure=True`, `pid.available` below threshold, `fork: retry: Resource temporarily unavailable`                                                                                                                                                  |
+| Kernel / OOM / host freeze                         | `KernelDeadlock`, serial port output (`--port=1`)                                     | `task <name> blocked for more than ... seconds`, `BUG: soft lockup`, `kernel panic`, `oom-kill` / `Out of memory: Killed process`, `task gcfsd ... blocked`                                                                                           |
+| Drain / PDB blocker                                | `FailedToDrainNode` events, `node-pods`                                               | Remaining non-DaemonSet pods, restrictive `PodDisruptionBudget` (`disruptionsAllowed: 0`), `local-storage` or `safe-to-evict: "false"` pods                                                                                                           |
+| Preemption / Spot / host maintenance / auto-repair | Cloud Audit Logs and GKE operations (when `criteria.check_preemption_logs` is `true`) | `compute.instances.preempted`, `compute.instances.terminateOnHostMaintenance`, `compute.instances.hostError`, `compute.instances.repair.recreateInstance`, `REPAIR_NODES` operation                                                                   |
 
 Read-only follow-up commands (run only if not already in the snapshot and live access is permitted):
 
@@ -52,6 +53,7 @@ If any read-only command is refused or times out, stop retrying and include it i
 **NEVER execute any command in this section.** Always substitute the real `<node>`, `<pool>`, `<cluster>`, `<location>`, `<zone>`, and `<project>` from the snapshot (leave `<...>` only when unavailable and note it clearly). Always print a prominent heading: **`NOT EXECUTED - Operator Verification Required`**.
 
 Check cluster mode first:
+
 - **Standard clusters**: operator may cordon, annotate for Cluster Autoscaler, snapshot the boot disk, pause auto-repair at the **node-pool** level, and collect a `sosreport` over SSH.
 - **Autopilot clusters**: GKE manages node health automatically. Node auto-repair **cannot** be disabled, and SSH / `sosreport` are not supported. Rely on the frozen snapshot, Cloud Logging, and `get-serial-port-output` (if permitted), or open a Cloud Support case.
 

@@ -7,6 +7,7 @@ channel surcharges, plan safe upgrade exits, audit Committed Use Discounts
 ## 1. Extended Release Channel Surcharge
 
 ### Fee Structure (Public List Price, 730 h/mo)
+
 - Base GKE cluster management fee (Standard/Autopilot): `$0.10/cluster/hr`
   (`$73.00/cluster/mo` at `730` h/mo; excludes one free-tier credit where
   applicable).
@@ -20,6 +21,7 @@ channel surcharges, plan safe upgrade exits, audit Committed Use Discounts
   exposure rather than active surcharge when version support status is known.
 
 ### Detection and Calculation
+
 - Note that `agentic.fleet_query gcp` against `container.googleapis.com`
   projects only `name`, `location`, `status`, and `id` (`scripts/api_policy.py`).
   Always inspect live `releaseChannel.channel`, `autopilot.enabled`, and
@@ -50,7 +52,9 @@ channel surcharges, plan safe upgrade exits, audit Committed Use Discounts
   cost alongside it clearly labeled. Keep `verified_monthly_usd = 0.0`.
 
 ### Upgrade Exit Plan
+
 For each cluster on `EXTENDED`:
+
 1. Check available minor versions with `gcloud container get-server-config --project <p> --location <loc>`.
 2. Check `.kube-agents/intent.yaml` for pinned-version freeze exceptions.
 3. Plan incremental minor-version upgrades (one minor version at a time) until
@@ -66,6 +70,7 @@ For each cluster on `EXTENDED`:
 ## 2. Committed Use Discounts (CUDs)
 
 ### Read-Only Data Collection
+
 - Regional resource-based commitments:
   - `agentic.fleet_query gcp --path compute.googleapis.com/compute/v1/projects/<p>/aggregated/commitments`
   - Or `gcloud compute commitments list --project <p> --format=json`.
@@ -74,6 +79,7 @@ For each cluster on `EXTENDED`:
   - Or use provided commitment/utilization/coverage fixture data.
 
 ### Four Audit Checks (Compute Every Metric via `analyze`)
+
 1. **Expiry:** Compute `days_remaining = (end_date - as_of_date).days` with
    `analyze` (use `datetime.datetime.fromisoformat` or `datetime.date.fromisoformat`,
    no `import`).

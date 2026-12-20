@@ -5,11 +5,13 @@ Use this reference with `conformance-auditor` and `agentic.capabilities blueprin
 ## 1. Contract Schemas
 
 ### `blueprint.yaml` (`kube-agents.blueprint/v1`)
+
 - `defaults`: map of dot-path field names (for example `releaseChannel.channel`, `shieldedNodes.enabled`, `addonsConfig.dnsCacheConfig.enabled`, `networkConfig.datapathProvider`) to expected values.
 - `cohorts`: ordered list of `{name, match, set}` overrides. Later matching cohorts overwrite earlier cohort values for the same field. Supported `match` keys: `env`, `autopilot` (bool), `region` (matches both regional locations and zones in that region), `labels` (checks `resourceLabels` and `labels`), and `name_glob` (fnmatch string or list).
 - `required_fields`: list of dot-paths that must be present (non-null) on every cluster. Missing required fields appear in `unevaluated` (never silently treated as compliant).
 
 ### `intent.yaml` (`kube-agents.intent/v1` or `paths:`-compatible)
+
 - `paths`: optional list of relative path prefixes (preserved for repo compatibility).
 - `exceptions`: list of `{id, clusters, field, reason, value?, owner?, expires_at?}`.
   - `clusters`: exact name or fnmatch glob (string or list).
@@ -29,6 +31,7 @@ gcloud container clusters list \
 Expand the projection list if `blueprint.yaml` checks additional fields (such as `loggingConfig`, `monitoringConfig`, `binaryAuthorization`, `privateClusterConfig`, or `masterAuthorizedNetworksConfig`). Keep the projection tight so large fleets stay below output caps.
 
 Notes on GKE cluster JSON:
+
 - Standard clusters often omit `autopilot.enabled` (handled as `false` when matching `autopilot: false` in `blueprint-diff`).
 - Unset optional boolean fields (such as `addonsConfig.gkeBackupAgentConfig.enabled` when disabled, or `networkConfig.datapathProvider` on legacy dataplane clusters) resolve to `null` in `blueprint-diff`. Explain this clearly when reporting drift rather than implying a missing API read.
 

@@ -14,17 +14,17 @@ Always separate **live observed cluster configuration** (from read-only `gcloud`
    - **N-2 node-pool skew:** GKE enforces the Kubernetes version skew ceiling (nodes may lag the control plane by at most two minor versions, `N-2`). Before a control plane advances to `N+1` while a node pool sits at `N-2`, GKE forces the lagging node pool to upgrade first (even if `autoUpgrade` is disabled or an exclusion is active) to avoid violating supported skew. Always inspect both `currentMasterVersion` and every `nodePools[].version`.
 4. **Active maintenance exclusions** (`startTime <= now <= endTime` in UTC): override overlapping recurring maintenance windows for the scopes they block. If multiple exclusions overlap, the **most restrictive** active scope for that `(plane, upgrade-type)` wins.
 5. **Maintenance windows** (`recurringWindow` or `dailyMaintenanceWindow`): if no active exclusion blocks that `(plane, upgrade-type)`, automatic upgrades only **start** while the window is open. If **no** maintenance window is configured, automatic upgrades may start at any time.
-6. **Release channel and fleet rollout sequencing (lowest):** selects *which* version is offered and the default rollout cadence (`RAPID`, `REGULAR`, `STABLE`, `EXTENDED`, or unenrolled). Release-channel auto-upgrades always respect active exclusions and maintenance windows unless overridden by rules 1-3. Fleet rollout sequences can further hold a downstream cluster group until an upstream group finishes soaking.
+6. **Release channel and fleet rollout sequencing (lowest):** selects _which_ version is offered and the default rollout cadence (`RAPID`, `REGULAR`, `STABLE`, `EXTENDED`, or unenrolled). Release-channel auto-upgrades always respect active exclusions and maintenance windows unless overridden by rules 1-3. Fleet rollout sequences can further hold a downstream cluster group until an upstream group finishes soaking.
 
 ## 2. Maintenance Exclusion Scope Matrix
 
 API and KCC names are uppercase (`NO_UPGRADES`, `NO_MINOR_UPGRADES`, `NO_MINOR_OR_NODE_UPGRADES`); `gcloud` CLI flags accept lowercase equivalents (`no-upgrades`, `no-minor-upgrades`, `no-minor-or-node-upgrades`).
 
-| Scope | Control plane minor | Control plane patch | Node minor | Node patch | Max duration and EOS tracking |
-| --- | --- | --- | --- | --- | --- |
-| `NO_UPGRADES` (default) | Blocked | Blocked | Blocked | Blocked | Max **90 days**; fixed `endTime` only (cannot track EOS; recommended < 30 days). Still subject to critical repairs and EOS override. |
-| `NO_MINOR_UPGRADES` | Blocked | **Allowed** | Blocked | **Allowed** | Up to minor version EOS (fixed `endTime` or dynamic EOS tracking; recommended < 6 months). |
-| `NO_MINOR_OR_NODE_UPGRADES` | Blocked | **Allowed** | Blocked | Blocked | Up to minor version EOS (fixed `endTime` or dynamic EOS tracking; recommended < 6 months). |
+| Scope                       | Control plane minor | Control plane patch | Node minor | Node patch  | Max duration and EOS tracking                                                                                                        |
+| --------------------------- | ------------------- | ------------------- | ---------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `NO_UPGRADES` (default)     | Blocked             | Blocked             | Blocked    | Blocked     | Max **90 days**; fixed `endTime` only (cannot track EOS; recommended < 30 days). Still subject to critical repairs and EOS override. |
+| `NO_MINOR_UPGRADES`         | Blocked             | **Allowed**         | Blocked    | **Allowed** | Up to minor version EOS (fixed `endTime` or dynamic EOS tracking; recommended < 6 months).                                           |
+| `NO_MINOR_OR_NODE_UPGRADES` | Blocked             | **Allowed**         | Blocked    | Blocked     | Up to minor version EOS (fixed `endTime` or dynamic EOS tracking; recommended < 6 months).                                           |
 
 **Common trap (`NO_MINOR_UPGRADES`):** if a user asks "will a patch security upgrade still run while `NO_MINOR_UPGRADES` is active?", answer **YES** for both the control plane and nodes (within the recurring maintenance window if configured, or anytime if no window is configured, and subject to node-pool `autoUpgrade`). Only `NO_UPGRADES` blocks control-plane patches; only `NO_UPGRADES` or `NO_MINOR_OR_NODE_UPGRADES` blocks node patches.
 
@@ -45,6 +45,7 @@ On supported GKE minor upgrades (GKE 1.33+), control-plane minor upgrades use a 
 2. **Step 2 (Finalization):** after the soak duration expires (configurable `--control-plane-soak-duration` from 6 hours to 7 days; typical automated default around 24 hours; verify exact limits via `developer_knowledge` or `gke` MCP) or upon manual completion, GKE advances `emulatedVersion` to `N+1`. Once finalized, **minor-version rollback to `N` is no longer possible**.
 
 **Interactions with maintenance policy and EOSS:**
+
 - During normal operation, Step 2 finalization respects active maintenance windows and exclusions that cover the control-plane minor upgrade.
 - **EOSS override trap:** staying in an `emulatedVersion` soak at `N` does **not** extend `N`'s End of Standard Support date. When `N` hits EOSS (or the maximum soak/mandatory deadline expires), GKE can **force finalization** of `emulatedVersion` to `N+1` even during a maintenance exclusion or outside a maintenance window, immediately **closing the rollback window** and exposing `N+1` API removals/changes.
 - **Skew impact:** while `emulatedVersion` remains at `N`, node pools cannot rely on `N+1` APIs; once Step 2 promotes `emulatedVersion` to `N+1`, the `N-2` skew boundary moves forward (so pools at `N-2` relative to `N+1` become eligible for mandatory upgrade before the next minor jump).

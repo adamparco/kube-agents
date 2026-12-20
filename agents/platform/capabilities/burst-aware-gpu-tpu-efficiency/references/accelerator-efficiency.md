@@ -27,6 +27,7 @@ evaluation, or periodic inference pools as idle.
 ## 2. 14-Day Burst-Aware Analysis (`agentic.fleet_query analyze`)
 
 Compute per pool or slice:
+
 - `mean_pct`, `p50_pct`, `p95_pct`, `max_pct`
 - `active_buckets` / `active_hours` (buckets `>= active_threshold_pct`, default `20%`)
 - `active_fraction_pct = (active_hours / total_hours) * 100`
@@ -35,12 +36,12 @@ Compute per pool or slice:
 
 ### Classification Rules
 
-| Class | Condition (14-day window) | Flag as Idle? | Default Action |
-| --- | --- | --- | --- |
-| **Spiky / Bursty** | `max_pct >= burst_peak_threshold_pct` (50%) with recurring active burst windows (even if `mean_pct` is 5-15%, e.g., 95% for 6h every 3 days) | **NO - Keep** | Do NOT flag as idle or recommend deleting/shrinking. Place in **Protected / Skipped**. Optionally note non-destructive queue/provisioning ideas (such as DWS Flex Start or scale-to-zero) *only* if the workload tolerates scheduling latency, and only as a separate optional note, never as an idle finding. |
-| **Chronically Idle / Stranded** | `max_pct < idle_max_util_pct` (10%) AND `p95_pct < idle_p95_util_pct` (5%) across the full 14 days (e.g., ~1.2% flat) | **YES - Flag** | Recommend scale-to-zero (`min-nodes=0`), Dynamic Workload Scheduler (DWS) Flex Start, or consolidation via MIG / time-sharing (see Section 3). Quantify `modeled_monthly_usd`. |
-| **Chronically Underutilized** | `max_pct < burst_peak_threshold_pct` (50%) AND `p95_pct < underutilized_p95_pct` (40%), above the idle floor | **YES - Underutilized** | Recommend consolidation or sharing (MIG or time-sharing) or a smaller accelerator SKU. Quantify `modeled_monthly_usd`. |
-| **Active / Healthy** | Sustained or high p95 utilization (`p95_pct >= 40%`) | **NO** | No downsizing action. |
+| Class                           | Condition (14-day window)                                                                                                                    | Flag as Idle?           | Default Action                                                                                                                                                                                                                                                                                                 |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Spiky / Bursty**              | `max_pct >= burst_peak_threshold_pct` (50%) with recurring active burst windows (even if `mean_pct` is 5-15%, e.g., 95% for 6h every 3 days) | **NO - Keep**           | Do NOT flag as idle or recommend deleting/shrinking. Place in **Protected / Skipped**. Optionally note non-destructive queue/provisioning ideas (such as DWS Flex Start or scale-to-zero) _only_ if the workload tolerates scheduling latency, and only as a separate optional note, never as an idle finding. |
+| **Chronically Idle / Stranded** | `max_pct < idle_max_util_pct` (10%) AND `p95_pct < idle_p95_util_pct` (5%) across the full 14 days (e.g., ~1.2% flat)                        | **YES - Flag**          | Recommend scale-to-zero (`min-nodes=0`), Dynamic Workload Scheduler (DWS) Flex Start, or consolidation via MIG / time-sharing (see Section 3). Quantify `modeled_monthly_usd`.                                                                                                                                 |
+| **Chronically Underutilized**   | `max_pct < burst_peak_threshold_pct` (50%) AND `p95_pct < underutilized_p95_pct` (40%), above the idle floor                                 | **YES - Underutilized** | Recommend consolidation or sharing (MIG or time-sharing) or a smaller accelerator SKU. Quantify `modeled_monthly_usd`.                                                                                                                                                                                         |
+| **Active / Healthy**            | Sustained or high p95 utilization (`p95_pct >= 40%`)                                                                                         | **NO**                  | No downsizing action.                                                                                                                                                                                                                                                                                          |
 
 Note: If a pool spikes to `95%` for 6 hours every 3 days, over 14 days (336 hours)
 its mean is roughly `~7-9%` (compute exact value with `analyze` from the actual

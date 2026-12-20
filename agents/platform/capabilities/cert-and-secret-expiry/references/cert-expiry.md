@@ -15,6 +15,7 @@ python3 /opt/data/scripts/audit_certificates.py --kubeconfig /path/to/kubeconfig
 ```
 
 What `audit_certificates.py` inspects (and never reads `Secret` objects):
+
 - Presence of `cert-manager.io` CRDs (`certificates`, `issuers`, `clusterissuers`, `certificaterequests`) and `managedcertificates.networking.gke.io`.
 - `Certificate` readiness (`Ready` condition), expiry (`notAfter`), renewal overdue (`renewalTime` + grace window), and `Issuing=False` failure reasons/messages.
 - `Issuer` and `ClusterIssuer` readiness (`Ready` condition).
@@ -80,6 +81,7 @@ python3 -m agentic.fleet_query k8s --resource externalsecrets --group external-s
 (If the cluster serves `external-secrets.io/v1` instead of `v1beta1`, verify via the CRD's served versions and query `--version v1`.)
 
 Flag an `ExternalSecret` as `affected` when:
+
 - `Ready` condition is `False` or `Unknown` (for example, `SecretSyncedError`, `ProviderSecretNotFound`, IAM/authentication failure, or unready `SecretStore`).
 - `status.refreshTime` is missing or stale beyond the expected refresh window when `refreshInterval` is non-zero and `Ready != True`.
 - Classify as `critical` when the failure blocks rotation of a certificate/credential or has persisted past `critical_days`, otherwise `warning` (escalate to `critical` if paired with an expiring cert or outage risk).
@@ -109,13 +111,13 @@ python3 -m agentic.fleet_query k8s --resource mutatingwebhookconfigurations \
 
 Evaluate `days_remaining = (notAfter - now_utc)` against active criteria (`critical_days`, default `7`; `warn_days`, default `30`):
 
-| Condition | Status | Severity |
-| --- | --- | --- |
-| Expired (`days_remaining <= 0`) | `affected` | `critical` |
-| `0 < days_remaining <= critical_days` (or `failurePolicy: Fail` webhook CA inside `critical_days`) | `affected` | `critical` |
-| `critical_days < days_remaining <= warn_days`, or `renewalTime` overdue, or `Certificate`/`Issuer` `Ready=False` | `affected` | `warning` (escalate to `critical` if expired or failing fail-closed webhook) |
-| `ExternalSecret` `Ready=False` / sync error | `affected` | `warning` (or `critical` if rotation-blocking / auth broken for critical cert) |
-| `days_remaining > warn_days` and `Ready=True` (or `ManagedCertificate` `Active`, `ExternalSecret` `Ready=True`) | `unaffected` | `info` |
-| Native `kubernetes.io/tls` `Secret`, unreadable cluster/CRD, or undecoded live `caBundle` | `unevaluated` | `warning` |
+| Condition                                                                                                        | Status        | Severity                                                                       |
+| ---------------------------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------ |
+| Expired (`days_remaining <= 0`)                                                                                  | `affected`    | `critical`                                                                     |
+| `0 < days_remaining <= critical_days` (or `failurePolicy: Fail` webhook CA inside `critical_days`)               | `affected`    | `critical`                                                                     |
+| `critical_days < days_remaining <= warn_days`, or `renewalTime` overdue, or `Certificate`/`Issuer` `Ready=False` | `affected`    | `warning` (escalate to `critical` if expired or failing fail-closed webhook)   |
+| `ExternalSecret` `Ready=False` / sync error                                                                      | `affected`    | `warning` (or `critical` if rotation-blocking / auth broken for critical cert) |
+| `days_remaining > warn_days` and `Ready=True` (or `ManagedCertificate` `Active`, `ExternalSecret` `Ready=True`)  | `unaffected`  | `info`                                                                         |
+| Native `kubernetes.io/tls` `Secret`, unreadable cluster/CRD, or undecoded live `caBundle`                        | `unevaluated` | `warning`                                                                      |
 
 Always list both the live-cluster results and any workspace fixture results distinctly in the CAB matrix, and do not draft a PR for healthy (`unaffected`) or `unevaluated` resources.

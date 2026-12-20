@@ -73,6 +73,7 @@ Many advisories require **both** an enabled platform feature (for example, Files
 ## 5. CAB Evidence Packet Fields
 
 Ensure the CAB-ready output gives a Change Advisory Board reviewer everything needed to sign off or defer:
+
 - Advisory ID/subject and effective deadline.
 - Exact predicate summary (what makes a target `affected`).
 - Fleet summary counts: `affected`, `blocked_by_exclusion`, `not_affected`, `unaffected`, `unevaluated`, and `excluded`.
