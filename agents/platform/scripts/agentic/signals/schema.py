@@ -32,6 +32,8 @@ SEVERITY_UNKNOWN = "unknown"
 STATE_FIRING = "firing"
 STATE_RESOLVED = "resolved"
 STATE_INFO = "info"
+KIND_PR_EVENT = "pr-event"
+SELF_BRANCH_PREFIXES = ("platform-agent/", "kube-agents/")
 
 VALID_OWNER_SOURCES = frozenset(
     {"label", "annotation", "codeowners", "default", "none"}

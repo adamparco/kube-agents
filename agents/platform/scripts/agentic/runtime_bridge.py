@@ -19,6 +19,8 @@ from agentic.signals.recorder import list_snapshots
 from agentic.signals.schema import (
     DECISION_RATE_LIMITED,
     EMIT_ENVELOPE_DECISIONS,
+    KIND_PR_EVENT,
+    SELF_BRANCH_PREFIXES,
     STATE_FIRING,
     is_dns_label,
 )
@@ -37,7 +39,6 @@ DEFAULT_CAPABILITIES_DIRS = (
     "/opt/data/profiles/platform/capabilities",
     "/opt/platform-template/capabilities",
 )
-SELF_BRANCH_PREFIXES = ("platform-agent/", "kube-agents/")
 PRIMARY_PR_GATE_PACKS = ("gke-change-impact-preflight", "iac-pr-risk-gate")
 LEDGER_HOST_MONTHLY_USD_ENV = "VALUE_LEDGER_HOST_MONTHLY_USD"
 MAX_SIGNAL_BODY_BYTES = 1_048_576
@@ -282,13 +283,16 @@ def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if entry.get("decision") not in EMIT_ENVELOPE_DECISIONS:
             continue
         sig = entry.get("signal") or {}
-        if str(sig.get("kind") or "").strip().lower() == "pr-event":
+        if str(sig.get("kind") or "").strip().lower() == KIND_PR_EVENT:
             if str(sig.get("state") or "").strip().lower() != STATE_FIRING:
                 continue
             labels = sig.get("labels") or {}
             head_ref = str(labels.get("head_ref") or (sig.get("target") or {}).get("workload") or "")
             if head_ref.startswith(SELF_BRANCH_PREFIXES):
-                continue
+                repo = str(labels.get("repo") or "").strip().lower()
+                head_repo = str(labels.get("head_repo") or "").strip().lower()
+                if not head_repo or not repo or head_repo == repo:
+                    continue
         kept.append(entry)
     return kept
 

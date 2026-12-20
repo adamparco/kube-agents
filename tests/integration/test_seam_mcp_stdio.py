@@ -56,6 +56,7 @@ EXPECTED_TOOLS = {
     "get_first_run_report",
     "get_alert_history",
     "get_cron_runs",
+    "record_outcome",
 }
 
 
