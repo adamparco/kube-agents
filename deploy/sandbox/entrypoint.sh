@@ -742,7 +742,10 @@ SANDBOX_PATH=/opt/vcs/bin:/opt/credential-proxy/bin:/usr/local/bin:/usr/bin:/bin
 # nothing named kubectl, git or gh, so the order between the two decides
 # nothing. Login shells get the same prepend from /etc/profile.d/vcs-path.sh,
 # because /etc/profile overwrites this PATH before profile.d runs.
-setenv_args="PATH=\"$SANDBOX_PATH\" HERMES_HOME=\"$DATA\" PLATFORM_AGENT_HOME=\"$DATA\""
+# /opt/defaults/scripts is root-owned and read-only; putting it on PYTHONPATH
+# lets `python3 -m agentic.<module>` work from any workspace directory in SSH
+# sessions (trusted wrappers use `python3 -I` / `-P` and ignore PYTHONPATH).
+setenv_args="PATH=\"$SANDBOX_PATH\" HERMES_HOME=\"$DATA\" PLATFORM_AGENT_HOME=\"$DATA\" PYTHONPATH=\"$DEFAULTS/scripts\""
 # CREDENTIAL_PROXY_TOKEN_FILE is a path, not a token: the file it names is a
 # projected volume, and forwarding the name is what lets the client read it. It
 # has to cross with the URL rather than after it, because the broker authenticates

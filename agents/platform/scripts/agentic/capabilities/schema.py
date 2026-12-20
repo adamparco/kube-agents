@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -340,6 +341,13 @@ _UniqueKeySafeLoader.add_constructor(
 )
 
 
+INSTALLED_PLATFORM_ROOTS = (
+    Path("/opt/data/profiles/platform"),
+    Path("/opt/platform-template"),
+    Path("/opt/defaults"),
+)
+
+
 def default_platform_dir() -> Path:
     """Return the platform directory containing `capabilities/` and `skills/`."""
     return Path(__file__).resolve().parents[PLATFORM_ROOT_DEPTH]
@@ -347,12 +355,29 @@ def default_platform_dir() -> Path:
 
 def default_builtin_dir() -> Path:
     """Return the default built-in capabilities directory."""
-    return default_platform_dir() / CAPABILITIES_SUBDIR
+    env_dir = os.environ.get("CAPABILITIES_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    primary = default_platform_dir() / CAPABILITIES_SUBDIR
+    if primary.is_dir():
+        return primary
+    for root in INSTALLED_PLATFORM_ROOTS:
+        cand = root / CAPABILITIES_SUBDIR
+        if cand.is_dir():
+            return cand
+    return primary
 
 
 def default_skills_dir() -> Path:
     """Return the default platform skills directory."""
-    return default_platform_dir() / SKILLS_SUBDIR
+    primary = default_platform_dir() / SKILLS_SUBDIR
+    if primary.is_dir():
+        return primary
+    for root in INSTALLED_PLATFORM_ROOTS:
+        cand = root / SKILLS_SUBDIR
+        if cand.is_dir():
+            return cand
+    return primary
 
 
 def utc_now_iso(now: datetime.datetime | None = None) -> str:

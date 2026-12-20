@@ -9,9 +9,11 @@ merges are not blocked when "Pipelines must succeed" is enabled).
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -56,14 +58,44 @@ class KillSwitchError(RuntimeError):
     """Raised when the kill switch cannot resolve its forge or repository."""
 
 
+def _import_forge_modules() -> tuple[Any, Any]:
+    """Import sibling `providers` and `vcs_broker`, avoiding foreign `providers` shadowing (e.g. Hermes)."""
+    scripts_dir = str(Path(__file__).resolve().parents[2])
+    inserted = False
+    if scripts_dir not in sys.path or sys.path[0] != scripts_dir:
+        sys.path.insert(0, scripts_dir)
+        inserted = True
+    stashed: dict[str, Any] = {}
+    existing = sys.modules.get("providers")
+    if existing is not None and not hasattr(existing, "AVAILABLE"):
+        for key in list(sys.modules):
+            if key == "providers" or key.startswith("providers."):
+                stashed[key] = sys.modules.pop(key)
+    try:
+        providers_mod = importlib.import_module("providers")
+        if not hasattr(providers_mod, "AVAILABLE"):
+            raise KillSwitchError(f"shadowed providers module lacks AVAILABLE: {getattr(providers_mod, '__file__', '')}")
+        vcs_broker_mod = importlib.import_module("vcs_broker")
+        return providers_mod, vcs_broker_mod
+    finally:
+        if stashed:
+            for key in list(sys.modules):
+                if key == "providers" or key.startswith("providers."):
+                    sys.modules.pop(key, None)
+            sys.modules.update(stashed)
+        if inserted and sys.path and sys.path[0] == scripts_dir:
+            sys.path.pop(0)
+
+
 def build_forge_adapter(forge_name: str, *, host: str = "") -> Any:
     """Instantiate one of the 5 `providers` forge adapters by name."""
     name = str(forge_name or "").strip().lower()
     if name not in SUPPORTED_FORGES:
         raise KillSwitchError(f"unsupported forge {forge_name!r}; expected one of {', '.join(SUPPORTED_FORGES)}")
-    from providers import AVAILABLE
+    providers_mod, _ = _import_forge_modules()
+    available = providers_mod.AVAILABLE
 
-    cls = next((item for item in AVAILABLE if item.name == name), None)
+    cls = next((item for item in available if item.name == name), None)
     if cls is None:
         raise KillSwitchError(f"provider adapter {name!r} is not registered")
     resolved_host = (host or DEFAULT_HOSTS[name]).strip().lower()
@@ -193,7 +225,7 @@ def run_killswitch(
     numbers: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Execute or simulate (dry-run) the emergency auto-merge kill switch."""
-    import vcs_broker
+    _, vcs_broker = _import_forge_modules()
 
     name = str(getattr(forge_adapter, "name", "") or forge_name).strip().lower()
     slug = resolve_repo_slug(repo)

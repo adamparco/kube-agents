@@ -277,7 +277,7 @@ const (
 var (
 	// The /opt/defaults trees deploy/sandbox/Dockerfile ships and the
 	// entrypoint stages. See shellSandboxImageTreesMode.
-	shellSandboxImageTrees = []string{"skills", "scripts", "governance"}
+	shellSandboxImageTrees = []string{"skills", "scripts", "governance", "capabilities"}
 	// The home roots each tree is staged into, relative to
 	// shellSandboxDataPath, "" being the data root itself. Must equal the
 	// entrypoint's SANDBOX_HOME_ROOTS default.

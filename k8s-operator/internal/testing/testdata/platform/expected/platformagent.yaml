@@ -1397,6 +1397,10 @@ spec:
               name: data
               readOnly: true
               subPath: governance
+            - mountPath: /opt/data/capabilities
+              name: data
+              readOnly: true
+              subPath: capabilities
             - mountPath: /opt/data/profiles/platform/skills
               name: data
               readOnly: true
@@ -1409,6 +1413,10 @@ spec:
               name: data
               readOnly: true
               subPath: profiles/platform/governance
+            - mountPath: /opt/data/profiles/platform/capabilities
+              name: data
+              readOnly: true
+              subPath: profiles/platform/capabilities
       dnsConfig:
         options:
           - name: ndots
