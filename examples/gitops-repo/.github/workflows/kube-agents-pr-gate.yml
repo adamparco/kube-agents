@@ -12,7 +12,8 @@
 #   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker;
 #                                        when unset, any user.type == "Bot" comment is accepted)
 #   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 360; 0 = fire-and-forget)
-#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review times out or returns UNKNOWN; default false)
+#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review times out, returns UNKNOWN,
+#                                        or has an unparseable verdict; default false)
 name: kube-agents PR risk gate
 
 on:
@@ -63,7 +64,7 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import json, os, re, sys, time, urllib.request
+          import json, os, re, sys, time, urllib.parse, urllib.request
 
           repo = os.environ["REPO"]
           pr = os.environ["PR_NUMBER"]
@@ -77,10 +78,107 @@ jobs:
           url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments?per_page=100"
           headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
+          def strip_code_fences(text):
+              out = []
+              fence = None
+              for line in text.splitlines():
+                  m = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+                  if m:
+                      ch, length, rest = m.group(1)[0], len(m.group(1)), m.group(2)
+                      if fence is None and (ch == "~" or "`" not in rest):
+                          fence = (ch, length)
+                          continue
+                      if fence is not None and ch == fence[0] and length >= fence[1] and not rest.strip():
+                          fence = None
+                          continue
+                  if fence is None:
+                      out.append(line)
+              return out
+
+          def classify_verdict(body):
+              lines = strip_code_fences(body)
+              for line in lines:
+                  m = re.match(
+                      r"^\s*<!--\s*kube-agents-pr-verdict\s*:\s*(PASS|FAIL|BLOCK|UNKNOWN)\s*-->\s*$",
+                      line,
+                      re.I,
+                  )
+                  if m:
+                      tok = m.group(1).upper()
+                      return "FAIL" if tok == "BLOCK" else tok
+
+              label_re = (
+                  r"(?:PR\s+Risk\s+Gate"
+                  r"|(?:Gate\s+|Overall\s+|Final\s+)?(?:Verdict|Status|Result|Decision|Outcome))"
+              )
+              fail_val = r"(?:FAIL|FAILED|BLOCK|BLOCKED|REJECT|REJECTED|DENY|DENIED)\b"
+              unk_val = r"(?:UNKNOWN|INCONCLUSIVE|ERROR|ERRORED|UNVERIFIED)\b"
+              pass_val = r"(?:PASS|PASSED|ALLOW|ALLOWED|APPROVE|APPROVED|OK)\b"
+              neg_block_re = (
+                  r"\b(?:(?:do|does|did|will|should|must|can)\s+not|don't|doesn't|not\s+a|no)"
+                  r"\s+block\s+merge\b"
+              )
+
+              def match_val(val):
+                  v = re.sub(r"\s+", " ", val).strip()
+                  if re.match(fail_val, v, re.I):
+                      return "FAIL"
+                  if re.match(unk_val, v, re.I):
+                      return "UNKNOWN"
+                  if re.match(pass_val, v, re.I):
+                      return "PASS"
+                  return None
+
+              found = set()
+              for raw in lines:
+                  stripped = re.sub(r"<!--.*?-->", "", raw).strip()
+                  if not stripped:
+                      continue
+                  if stripped.startswith("|") and stripped.endswith("|"):
+                      cells = [re.sub(r"[`*_]", "", c).strip() for c in stripped.strip("|").split("|")]
+                      if len(cells) == 2 and re.fullmatch(label_re, cells[0], re.I):
+                          v = match_val(cells[1])
+                          if v:
+                              found.add(v)
+                      continue
+                  norm = re.sub(r"^\s*(?:>+\s*|#+\s*|[-*+]\s+|\d+[.)]\s+)+", "", stripped)
+                  norm = re.sub(r"[`*_]", "", norm)
+                  norm = re.sub(r"\s+", " ", norm).strip()
+                  m = re.match(rf"^{label_re}\s*:\s*(.+)$", norm, re.I)
+                  if m:
+                      v = match_val(m.group(1))
+                      if v:
+                          found.add(v)
+                      continue
+                  if re.search(r"\bFAIL\s*\(\s*BLOCK\s*\)", norm, re.I):
+                      found.add("FAIL")
+                  elif re.search(r"\bBLOCK\s+MERGE\b", norm, re.I) and not re.search(neg_block_re, norm, re.I):
+                      found.add("FAIL")
+
+              for verdict in ("FAIL", "UNKNOWN", "PASS"):
+                  if verdict in found:
+                      return verdict
+              return "UNPARSED"
+
+          def fetch_comments():
+              items = []
+              next_url = url
+              for _ in range(20):
+                  req = urllib.request.Request(next_url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      items.extend(json.loads(resp.read().decode("utf-8")))
+                      link = resp.headers.get("Link") or ""
+                  m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+                  if not m:
+                      break
+                  cand = m.group(1)
+                  if urllib.parse.urlparse(cand).netloc != "api.github.com":
+                      break
+                  next_url = cand
+              return items
+
           while True:
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=15) as resp:
-                  comments = json.loads(resp.read().decode("utf-8"))
+              comments = fetch_comments()
               for cm in reversed(comments):
                   body = cm.get("body") or ""
                   if marker not in body:
@@ -93,18 +191,16 @@ jobs:
                   elif user.get("type") != "Bot":
                       continue
                   print(f"Found kube-agents gate comment by {user.get('login')} for {sha12}.")
-                  if re.search(
-                      r"(?:PR\s+Risk\s+Gate|(?:Gate\s+)?Verdict)[\s*`]*:[\s*`]*(?:FAIL|BLOCK)\b|\bBLOCK\s+MERGE\b|\bFAIL\s*\(\s*BLOCK\s*\)",
-                      body,
-                      re.I,
-                  ):
+                  verdict = classify_verdict(body)
+                  if verdict == "FAIL":
                       print("::error::kube-agents PR risk gate blocked merge; see PR comment.")
                       sys.exit(1)
-                  if re.search(r"(?:PR\s+Risk\s+Gate|(?:Gate\s+)?Verdict)[\s*`]*:[\s*`]*UNKNOWN\b", body, re.I):
+                  if verdict in ("UNKNOWN", "UNPARSED"):
+                      reason = "returned UNKNOWN" if verdict == "UNKNOWN" else "had no parseable verdict"
                       if fail_open:
-                          print("::warning::kube-agents PR risk gate returned UNKNOWN (fail-open enabled); see PR comment.")
+                          print(f"::warning::kube-agents PR risk gate {reason} (fail-open enabled); see PR comment.")
                           sys.exit(0)
-                      print("::error::kube-agents PR risk gate returned UNKNOWN (fail-closed); see PR comment.")
+                      print(f"::error::kube-agents PR risk gate {reason} (fail-closed); see PR comment.")
                       sys.exit(1)
                   print("kube-agents PR risk gate passed.")
                   sys.exit(0)
