@@ -43,6 +43,9 @@ data:
 #         value: "3"
 #       - name: VALUE_LEDGER_HOST_MONTHLY_USD
 #         value: "185"
+#     # Note: when patching a Helm-rendered PlatformAgent directly, keep the
+#     # existing redaction-rules volume and mount (/etc/kube-agents-redaction)
+#     # alongside signals-config so redaction rules are not dropped.
 #     extraVolumes:
 #       - name: signals-config
 #         configMap:
@@ -55,5 +58,5 @@ data:
 #   schedules:
 #     suspendAll: false
 #     overrides:
-#       standard-to-autopilot-migration:
+#       - name: standard-to-autopilot-migration
 #         suspend: false
