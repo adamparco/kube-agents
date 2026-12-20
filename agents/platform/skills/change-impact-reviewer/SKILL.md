@@ -22,13 +22,13 @@ Answer "what will happen if I merge or run this?" using deterministic rendering,
 
 Classify every changed resource, field, or CLI flag into one of five exact verdicts:
 
-| Verdict | Meaning | Typical examples |
-| --- | --- | --- |
-| `in-place` | Updates metadata, labels, or control-plane settings without evicting pods or replacing nodes or resources. | `description`, `resource_labels`, `maintenance_policy`, `ConfigMap` key edit |
-| `drain` | Evicts or reschedules pods without replacing the cluster. | Node-pool version upgrade, scale-down, dropped `node_locations`, `NoExecute` taint |
-| `node-recreate` | Recreates existing node VMs via surge/blue-green upgrade or pool replacement, evicting pods and wiping ephemeral local storage. | `machine_type`, `image_type`, `disk_type`, `workload_metadata_config`, `gvnic` |
-| `forces-new` | Destroys and recreates the resource itself (or rejects the edit as immutable in KCC). Distinguish cluster replacement from node-pool replacement in prose. | Cluster `location`, `network`, `subnetwork`, `datapath_provider`, `enable_autopilot`; node pool `name`, `cluster` |
-| `unknown` | Schema, field, provider version, resource type, template render, or required live metric could not be verified. | Unrecognized provider resource, custom field without schema, failed render, missing p95 metric when lowering memory |
+| Verdict         | Meaning                                                                                                                                                    | Typical examples                                                                                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `in-place`      | Updates metadata, labels, or control-plane settings without evicting pods or replacing nodes or resources.                                                 | `description`, `resource_labels`, `maintenance_policy`, `ConfigMap` key edit                                        |
+| `drain`         | Evicts or reschedules pods without replacing the cluster.                                                                                                  | Node-pool version upgrade, scale-down, dropped `node_locations`, `NoExecute` taint                                  |
+| `node-recreate` | Recreates existing node VMs via surge/blue-green upgrade or pool replacement, evicting pods and wiping ephemeral local storage.                            | `machine_type`, `image_type`, `disk_type`, `workload_metadata_config`, `gvnic`                                      |
+| `forces-new`    | Destroys and recreates the resource itself (or rejects the edit as immutable in KCC). Distinguish cluster replacement from node-pool replacement in prose. | Cluster `location`, `network`, `subnetwork`, `datapath_provider`, `enable_autopilot`; node pool `name`, `cluster`   |
+| `unknown`       | Schema, field, provider version, resource type, template render, or required live metric could not be verified.                                            | Unrecognized provider resource, custom field without schema, failed render, missing p95 metric when lowering memory |
 
 Combine multiple changes using strict precedence: `in-place` < `drain` < `unknown` < `node-recreate` < `forces-new`. When a mixed change combines `node-recreate` or `forces-new` with an `unknown` item, report both so the unrecognized item stays visible.
 
@@ -43,6 +43,7 @@ Run commands with `scripts/` on `PYTHONPATH` (for example `PYTHONPATH=scripts py
 ## 1. Classify the Input
 
 Identify every input format present:
+
 - Git repository PR range or working tree (`--base` and `--head`)
 - Unified diff file (`--diff`)
 - Terraform or OpenTofu plan JSON (`--plan-json`) or provider schema JSON (`--provider-schema`)
@@ -67,6 +68,7 @@ python3 -m agentic.verify preflight --repo <dir> --base <base> --head <head> --f
 ```
 
 Check `agentic.verify` exit codes:
+
 - `0`: `pass` (zero `fail`, zero `unknown`)
 - `1`: `fail` (one or more assertions failed)
 - `2`: invalid arguments, unreadable file, or malformed contract
@@ -75,6 +77,7 @@ Check `agentic.verify` exit codes:
 Note: `preflight` already executes the four universal built-in invariants (`no_secret_values`, `no_privileged`, `system_namespaces_excluded`, `pdb_allows_disruption`) and does not accept a `--receipts` flag. Call `python3 -m agentic.verify check --contract <contract-path> --repo <dir> --base <base> --head <head> --receipts <receipts-path>` **only** when the caller explicitly provides a custom contract file or requests a contract check against `capability.yaml` (never create a throwaway contract to repeat the four default invariants, and note `check` needs `--receipts` or `receipts` in `--context-json` whenever `require_receipts: true`).
 
 Always inspect the full `render` output (`rendered_formats`, `changed_files`, `objects_before`, `objects_after`, `attribute_changes`, `errors`, `has_unknown`, `diff`) even when `preflight` exits `0` or `1`:
+
 - Catch defects outside the four default invariants (such as missing CPU/memory `resources.requests`, Autopilot 1:1 to 1:6.5 CPU-to-memory ratio, or memory headroom below `1.25x` p95 working set).
 - Catch plaintext credential literals in `ConfigMap`, `env[].value`, Helm values, or `.tf` files in addition to `Secret` manifests and token regexes.
 - Never stop after the first blocker; list every failing or unknown check in the PR.
@@ -100,6 +103,7 @@ Always inspect the full `render` output (`rendered_formats`, `changed_files`, `o
 ## 4. Apply Active Capability Pack Guidance
 
 Follow the active capability pack's attached references and criteria when present:
+
 - `gke-change-impact-preflight`: Terraform, OpenTofu, KCC, and `gcloud` disruption rules plus staged rollout plans.
 - `maintenance-policy-precedence`: release channel vs maintenance window vs exclusion scopes vs EOSS/N-2 overrides vs 2-step `emulatedVersion` soak vs `PAUSED` badge.
 - `iac-pr-risk-gate`: pre-flight gate for human and coding-agent PRs across Helm, Kustomize, YAML, and Terraform, formatted as a concise PR review comment.

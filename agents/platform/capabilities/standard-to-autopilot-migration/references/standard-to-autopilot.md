@@ -18,11 +18,11 @@ Pass `--non-bursting` when evaluating a non-bursting Autopilot target (`250m` CP
 
 Cluster-level blockers checked by the scanner:
 
-| Condition | Impact | Migration Path |
-| --- | --- | --- |
-| `ipAllocationPolicy.useIpAliases` is not `true` (routes-based) | Blocks Autopilot and Autopilot-mode ComputeClasses. | Dual-cluster migration into a new VPC-native Autopilot cluster (recreate required). |
-| `releaseChannel.channel == "EXTENDED"` | Blocks Autopilot and Autopilot-mode ComputeClasses. | Switch channel (where eligible) or migrate to a new Autopilot cluster on Rapid/Regular/Stable. |
-| Control plane below `1.33.1-gke.1107000` | Blocks Autopilot-mode ComputeClasses (dual-pool in-place migration). | Upgrade control plane first, or use a dual-cluster migration to Autopilot. |
+| Condition                                                      | Impact                                                               | Migration Path                                                                                 |
+| -------------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `ipAllocationPolicy.useIpAliases` is not `true` (routes-based) | Blocks Autopilot and Autopilot-mode ComputeClasses.                  | Dual-cluster migration into a new VPC-native Autopilot cluster (recreate required).            |
+| `releaseChannel.channel == "EXTENDED"`                         | Blocks Autopilot and Autopilot-mode ComputeClasses.                  | Switch channel (where eligible) or migrate to a new Autopilot cluster on Rapid/Regular/Stable. |
+| Control plane below `1.33.1-gke.1107000`                       | Blocks Autopilot-mode ComputeClasses (dual-pool in-place migration). | Upgrade control plane first, or use a dual-cluster migration to Autopilot.                     |
 
 ## 2. Resource Request Ratios and Minimums
 
@@ -39,10 +39,10 @@ For general-purpose Autopilot pods, keep every container's CPU-to-memory request
 
 ### Target Floors
 
-| Target Mode | CPU Floor / Step | Memory Floor | Ephemeral Storage Floor | Bursting (`limits > requests`) |
-| --- | --- | --- | --- | --- |
-| Bursting (Autopilot `1.30.2-gke.1394000+` cgroupv2, or Autopilot-mode ComputeClass) | `50m` floor (no mandatory `250m` step; round to `50m` for readability) | `52Mi` (must also satisfy `1:1`..`1:6.5` ratio) | `10Mi` | Preserved (`Burstable` QoS) |
-| Non-bursting (`--non-bursting`) | `250m` floor, `250m` step (`max(250, ceil(m/250)*250)`) | `512Mi` | `10Mi` | Removed (`limits == requests`) |
+| Target Mode                                                                         | CPU Floor / Step                                                       | Memory Floor                                    | Ephemeral Storage Floor | Bursting (`limits > requests`) |
+| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------- | ----------------------- | ------------------------------ |
+| Bursting (Autopilot `1.30.2-gke.1394000+` cgroupv2, or Autopilot-mode ComputeClass) | `50m` floor (no mandatory `250m` step; round to `50m` for readability) | `52Mi` (must also satisfy `1:1`..`1:6.5` ratio) | `10Mi`                  | Preserved (`Burstable` QoS)    |
+| Non-bursting (`--non-bursting`)                                                     | `250m` floor, `250m` step (`max(250, ceil(m/250)*250)`)                | `512Mi`                                         | `10Mi`                  | Removed (`limits == requests`) |
 
 If a workload targets a specific Autopilot ComputeClass (`Scale-Out` `1:1`..`1:4`, `Balanced`, `Performance`, `Accelerator`), apply that class's documented ratio and minimums and verify via the `gke-compute-classes` skill.
 
@@ -50,22 +50,22 @@ Report the billed request delta clearly (for example, `100m -> 650m` adds `+550m
 
 ## 3. Workload Compatibility Classification
 
-| Feature / Field | Bucket | Action / Alternative |
-| --- | --- | --- |
-| Skewed CPU:memory ratio (`< 1:1` or `> 1:6.5`) | `auto-translatable` | Raise CPU (memory-heavy) or memory (CPU-heavy) into `1:1`..`1:6.5`; raise `limits` if `requests > limits`. |
-| Standard-only `nodeSelector` or `nodeAffinity` (e.g., `cloud.google.com/gke-nodepool`) on stateless workload | `auto-translatable` | Remove node-pool pin or replace with `cloud.google.com/compute-class` (keep as `manual-review` if tied to GPUs, local SSD, reservations, or CUDs). |
-| Read-only `hostPath` under `/var/log` (`readOnly: true`) | `auto-translatable` | Supported by Autopilot; keep read-only flag explicit. |
-| Safe `sysctls` (`kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`, `net.ipv4.tcp_keepalive_*`, etc.) | `auto-translatable` | Supported by Autopilot. |
-| `hostPath` used solely for ephemeral scratch (clearly non-host state) | `manual-review` | Confirm no host-level data is shared, then replace with `emptyDir`. |
-| Missing requests (`BestEffort` QoS) | `manual-review` | Add explicit requests meeting Autopilot floors and ratio; note lack of observed usage metrics and mark `# TODO(human):`. |
-| Non-privileged user `DaemonSet` | `manual-review` | Supported on Autopilot, though evaluate replacing with managed Cloud Ops Agent or Managed Prometheus where equivalent. |
-| Standalone `Pod` without `ownerReferences` | `manual-review` | Convert to `Deployment`, `Job`, or `CronJob` because Autopilot manages node lifecycle and evictions automatically. |
-| Non-privileged `runAsUser: 0` | `manual-review` | Admitted by Autopilot; recommend hardening to non-root when feasible. |
-| `privileged: true` (container, initContainer, or ephemeralContainer) | `unsupported` | **Hard blocker.** Do NOT silently set `privileged: false` and break the agent. Check for an Autopilot-approved partner `WorkloadAllowlist`, switch to a managed service (Cloud Logging/Ops Agent, GMP, Dataplane V2), or keep on a Standard node pool/cluster. |
-| `hostPath` outside `/var/log` (e.g., `/var/run`, `/etc`, `/proc`, `/sys`, `/lib/modules`) or mounted writable | `unsupported` | **Hard blocker.** Do NOT silently drop the mount. Replace with CSI/managed equivalent or keep on Standard. |
-| `hostNetwork: true`, `hostPID: true`, `hostIPC: true` | `unsupported` | **Hard blocker.** Autopilot denies host namespaces for general workloads. Keep on Standard or replace with a managed/allowlisted alternative. |
-| Kernel module loading, custom host tuning, or unsafe `sysctls` | `unsupported` | **Hard blocker.** Keep on Standard or move to a managed GKE feature. |
-| Disallowed Linux capabilities (`ALL`, `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`) | `unsupported` | **Hard blocker** unless the container actually works without them or with a narrower Autopilot-permitted capability (verify before editing; never strip blindly). |
+| Feature / Field                                                                                               | Bucket              | Action / Alternative                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Skewed CPU:memory ratio (`< 1:1` or `> 1:6.5`)                                                                | `auto-translatable` | Raise CPU (memory-heavy) or memory (CPU-heavy) into `1:1`..`1:6.5`; raise `limits` if `requests > limits`.                                                                                                                                                     |
+| Standard-only `nodeSelector` or `nodeAffinity` (e.g., `cloud.google.com/gke-nodepool`) on stateless workload  | `auto-translatable` | Remove node-pool pin or replace with `cloud.google.com/compute-class` (keep as `manual-review` if tied to GPUs, local SSD, reservations, or CUDs).                                                                                                             |
+| Read-only `hostPath` under `/var/log` (`readOnly: true`)                                                      | `auto-translatable` | Supported by Autopilot; keep read-only flag explicit.                                                                                                                                                                                                          |
+| Safe `sysctls` (`kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`, `net.ipv4.tcp_keepalive_*`, etc.)   | `auto-translatable` | Supported by Autopilot.                                                                                                                                                                                                                                        |
+| `hostPath` used solely for ephemeral scratch (clearly non-host state)                                         | `manual-review`     | Confirm no host-level data is shared, then replace with `emptyDir`.                                                                                                                                                                                            |
+| Missing requests (`BestEffort` QoS)                                                                           | `manual-review`     | Add explicit requests meeting Autopilot floors and ratio; note lack of observed usage metrics and mark `# TODO(human):`.                                                                                                                                       |
+| Non-privileged user `DaemonSet`                                                                               | `manual-review`     | Supported on Autopilot, though evaluate replacing with managed Cloud Ops Agent or Managed Prometheus where equivalent.                                                                                                                                         |
+| Standalone `Pod` without `ownerReferences`                                                                    | `manual-review`     | Convert to `Deployment`, `Job`, or `CronJob` because Autopilot manages node lifecycle and evictions automatically.                                                                                                                                             |
+| Non-privileged `runAsUser: 0`                                                                                 | `manual-review`     | Admitted by Autopilot; recommend hardening to non-root when feasible.                                                                                                                                                                                          |
+| `privileged: true` (container, initContainer, or ephemeralContainer)                                          | `unsupported`       | **Hard blocker.** Do NOT silently set `privileged: false` and break the agent. Check for an Autopilot-approved partner `WorkloadAllowlist`, switch to a managed service (Cloud Logging/Ops Agent, GMP, Dataplane V2), or keep on a Standard node pool/cluster. |
+| `hostPath` outside `/var/log` (e.g., `/var/run`, `/etc`, `/proc`, `/sys`, `/lib/modules`) or mounted writable | `unsupported`       | **Hard blocker.** Do NOT silently drop the mount. Replace with CSI/managed equivalent or keep on Standard.                                                                                                                                                     |
+| `hostNetwork: true`, `hostPID: true`, `hostIPC: true`                                                         | `unsupported`       | **Hard blocker.** Autopilot denies host namespaces for general workloads. Keep on Standard or replace with a managed/allowlisted alternative.                                                                                                                  |
+| Kernel module loading, custom host tuning, or unsafe `sysctls`                                                | `unsupported`       | **Hard blocker.** Keep on Standard or move to a managed GKE feature.                                                                                                                                                                                           |
+| Disallowed Linux capabilities (`ALL`, `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`)                                 | `unsupported`       | **Hard blocker** unless the container actually works without them or with a narrower Autopilot-permitted capability (verify before editing; never strip blindly).                                                                                              |
 
 **Rule for blocked workloads:** Leave hard-blocker `DaemonSet` or `Deployment` manifests untouched (do not modify them into broken pods). If migrating on a dual-pool cluster (Standard + Autopilot-mode ComputeClass), note that a `DaemonSet` blocked by Autopilot admission should carry `nodeAffinity` excluding Autopilot nodes or remain scoped to Standard node pools so it does not generate continuous failed-create events.
 

@@ -8,6 +8,7 @@ Autopilot padding surprises.
 
 Before flagging any workload as idle, over-provisioned, or a candidate for
 deletion:
+
 - Read `.kube-agents/intent.yaml` and any documentation paths listed under `paths:`.
 - Inspect `exceptions:` entries (`id`, `clusters`, `field`, `reason`, `value`,
   `owner`, `expires_at`).
@@ -27,12 +28,12 @@ Inspect `HorizontalPodAutoscaler` (`autoscaling/v2`), `ScaledObject` / `ScaledJo
 (`keda.sh/v1alpha1`), `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`), and
 container `requests` vs `limits` before proposing any cut:
 
-| Dependency | Detection | Action |
-| --- | --- | --- |
-| HPA on CPU or memory utilization | `spec.scaleTargetRef` matches workload and metric `type: Resource` with `target.type: Utilization` (or `AverageUtilization`) | Warn explicitly about the **HPA denominator clash**: lowering `requests` raises reported utilization (`usage / request`), triggering HPA to add replicas. Hold/skip automatic shrink; recommend coordinated request + HPA target review. |
-| KEDA `ScaledObject` / `ScaledJob` | `spec.scaleTargetRef` matches workload | Treat `replicas: 0` as intentional scale-to-zero and respect the KEDA-managed HPA. |
-| VPA automated mode | `updatePolicy.updateMode` in `Auto`, `Recreate`, `InPlaceOrRecreate` | Do not emit conflicting manual request edits; defer to VPA or inspect its `resourcePolicy`. |
-| Guaranteed QoS | Every container in the Pod defines non-zero `requests.cpu == limits.cpu` and `requests.memory == limits.memory` | **Skip unsafe auto-shrink.** Lowering `requests` alone demotes the Pod to `Burstable` (changing eviction priority and static CPU manager pinning); lowering `limits` too risks throttling or OOMKill. Flag for human review. |
+| Dependency                        | Detection                                                                                                                    | Action                                                                                                                                                                                                                                   |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| HPA on CPU or memory utilization  | `spec.scaleTargetRef` matches workload and metric `type: Resource` with `target.type: Utilization` (or `AverageUtilization`) | Warn explicitly about the **HPA denominator clash**: lowering `requests` raises reported utilization (`usage / request`), triggering HPA to add replicas. Hold/skip automatic shrink; recommend coordinated request + HPA target review. |
+| KEDA `ScaledObject` / `ScaledJob` | `spec.scaleTargetRef` matches workload                                                                                       | Treat `replicas: 0` as intentional scale-to-zero and respect the KEDA-managed HPA.                                                                                                                                                       |
+| VPA automated mode                | `updatePolicy.updateMode` in `Auto`, `Recreate`, `InPlaceOrRecreate`                                                         | Do not emit conflicting manual request edits; defer to VPA or inspect its `resourcePolicy`.                                                                                                                                              |
+| Guaranteed QoS                    | Every container in the Pod defines non-zero `requests.cpu == limits.cpu` and `requests.memory == limits.memory`              | **Skip unsafe auto-shrink.** Lowering `requests` alone demotes the Pod to `Burstable` (changing eviction priority and static CPU manager pinning); lowering `limits` too risks throttling or OOMKill. Flag for human review.             |
 
 ## 3. Working-Set Memory (Never RSS or Page Cache)
 

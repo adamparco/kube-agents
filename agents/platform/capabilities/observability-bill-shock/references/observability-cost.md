@@ -6,6 +6,7 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
 ## 1. Cloud Logging Ingestion
 
 ### Detection
+
 - Inspect existing sinks and exclusions first:
   - `agentic.fleet_query gcp --path logging.googleapis.com/v2/projects/<p>/sinks`
     (or `gcloud logging sinks list --project <p> --format=json`).
@@ -20,6 +21,7 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
   to check whether `stderr` is being tagged as `ERROR`.
 
 ### `stderr` Mapped to `ERROR`
+
 - GKE's default Fluent Bit pipeline assigns `severity=ERROR` to unstructured
   lines written to `stderr`, even when the payload is `INFO`, `DEBUG`, or a
   library access/progress log.
@@ -33,6 +35,7 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
      preserving genuine `ERROR` entries.
 
 ### Pricing (Always Compute with `agentic.fleet_query analyze`)
+
 - Public list-price benchmark (verify against `billing_export_queries.py` when
   enabled, or a user-supplied rate):
   - Cloud Logging ingestion: `$0.50/GiB` above the `50 GiB/project/month` free
@@ -53,12 +56,14 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
   ```
 
 ### GitOps Exclusion Filter Manifest
+
 Write a repo-native Config Connector (`LoggingLogSink` on `_Default` or
 `LoggingLogExclusion` if supported in the repo) or Terraform
 (`google_logging_project_exclusion`) patch. Never exclude `cloudaudit.googleapis.com`
 (audit logs), security logs, or unverified `ERROR` logs.
 
 Config Connector example (`logging-exclusion.yaml`):
+
 ```yaml
 apiVersion: logging.cnrm.cloud.google.com/v1beta1
 kind: LoggingLogSink
@@ -85,6 +90,7 @@ spec:
 ```
 
 Terraform alternative (`google_logging_project_exclusion`):
+
 ```hcl
 resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
   name        = "exclude-noisy-debug-logs"
@@ -97,6 +103,7 @@ resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
 ## 2. GMP High-Cardinality Metrics and Scrape Intervals
 
 ### Detection
+
 - Inspect `PodMonitoring` and `ClusterPodMonitoring` objects (`monitoring.googleapis.com/v1`)
   using `agentic.fleet_query k8s` for tight `endpoints[].interval` (such as `15s`
   or `10s`) and missing `metricRelabeling`.
@@ -112,6 +119,7 @@ resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
   least `4m` or `5m` for a `60s` scrape interval).
 
 ### Pricing (Always Compute with `agentic.fleet_query analyze`)
+
 - Public GMP list-price sample tiers (us-central1 reference benchmark; check
   region multipliers, live Cloud Billing Catalog SKUs, or billing export when
   available):
@@ -130,6 +138,7 @@ resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
     or compute separate interval-only vs label-drop estimates).
 
 ### GitOps `PodMonitoring` Patch
+
 ```yaml
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
@@ -147,5 +156,6 @@ spec:
         - action: labeldrop
           regex: "(user_id|request_id|trace_id|session_id)"
 ```
+
 Use `action: drop` on `sourceLabels: [__name__]` for unused histogram buckets or
 noisy debug metrics after confirming no alert or dashboard depends on them.
