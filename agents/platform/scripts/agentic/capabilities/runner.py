@@ -201,6 +201,8 @@ def _event_rule_matches(rule: Mapping[str, Any], signal: Mapping[str, Any]) -> b
     if schema.KEY_STATE in rule:
         if not _matches_scalar_or_list(rule[schema.KEY_STATE], signal.get(schema.KEY_STATE)):
             return False
+    elif str(signal.get(schema.KEY_STATE) or "").strip().lower() == "resolved":
+        return False
     if schema.KEY_ADAPTER in rule:
         if not _matches_scalar_or_list(rule[schema.KEY_ADAPTER], signal.get(schema.KEY_ADAPTER)):
             return False

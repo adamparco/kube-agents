@@ -5751,7 +5751,7 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
     namespace = _defang_drift_field(payload.get("namespace") or "")[:64]
     owner = _defang_drift_field(payload.get("owner") or "")[:64]
     snapshot_ref = _defang_drift_field(payload.get("snapshot_ref") or "")[:200]
-    matched_packs = [p for p in (payload.get("matched_packs") or []) if isinstance(p, dict)][:12]
+    matched_packs = [p for p in (payload.get("matched_packs") or []) if isinstance(p, dict)][:20]
     pack_names = ", ".join(
         f"`{_defang_drift_field(p.get('name') or '')}` ({_defang_drift_field(p.get('mode') or 'advisory')})"
         for p in matched_packs

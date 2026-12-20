@@ -18,7 +18,7 @@ the shell works, every skill works. It fails only when something creates a sibli
 of `platform` — which is what sandbox_mirror.py does for each of the agent pod's
 other profiles, so the migration aborts and the model's files never arrive.
 
-The image trees (skills, scripts, governance) are the opposite case: they must
+The image trees (skills, scripts, governance, capabilities) are the opposite case: they must
 never be handed to the sandboxed account. So the chown stub records the owner
 beside each path, and the tests below say which owner each path gets. Whether a
 tree is a read-only mount is read from a mount table, which the tests replace
@@ -61,7 +61,7 @@ done
 exit 0
 """
 
-_TREES = ("skills", "scripts", "governance")
+_TREES = ("skills", "scripts", "governance", "capabilities")
 _PREPARE = "--prepare-image-trees"
 
 # Drops -o/-g -- the real ones need root -- and keeps the directory creation the
@@ -110,6 +110,8 @@ class _SandboxEntrypointHarness(unittest.TestCase):
         )
         (self.defaults / "governance").mkdir()
         (self.defaults / "governance" / "compliance_audit_sop.md").write_text("# SOP\n")
+        (self.defaults / "capabilities" / "sample-pack").mkdir(parents=True)
+        (self.defaults / "capabilities" / "sample-pack" / "capability.yaml").write_text("name: sample-pack\n")
 
         self.chown_log = self.tmp / "chown.log"
         bin_dir = self.tmp / "bin"
