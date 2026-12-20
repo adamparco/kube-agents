@@ -187,7 +187,7 @@ agent:
 # value. SOUL.md here sits just under Hermes's 20,000 fallback, so without the pin
 # the next edit to it would start cutting its middle. Cluster profiles already on
 # the volume get this key from the entrypoint's back-fill in the cluster loop.
-context_file_max_chars: 100000
+context_file_max_chars: 120000
 
 # Auxiliary tasks: disable Hermes auxiliary title generation (issue #2523).
 # After turn 1, Hermes fires a background _generate_session_title call with

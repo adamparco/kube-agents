@@ -495,7 +495,7 @@ plugins:
 # persona would be cut. Rationale lives in agents/platform/config.yaml, which pins
 # the same value. A key this file adds reaches an existing install through step
 # 2d's back-fill.
-context_file_max_chars: 100000
+context_file_max_chars: 120000
 
 # Auxiliary tasks: disable Hermes auxiliary title generation (issue #2523).
 # After turn 1, Hermes fires a background _generate_session_title call with
