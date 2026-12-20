@@ -111,7 +111,7 @@ agent:
     - tts
     - vision
 
-context_file_max_chars: 100000
+context_file_max_chars: 120000
 
 auxiliary:
   title_generation:
