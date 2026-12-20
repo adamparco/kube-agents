@@ -797,6 +797,12 @@ class RunnerAndCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(json.loads(proc.stdout)), 3)
 
+    def test_default_builtin_dir_honors_env_override(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"CAPABILITIES_DIR": str(self.builtin)}):
+            self.assertEqual(schema.default_builtin_dir(), self.builtin)
+
 
 if __name__ == "__main__":
     unittest.main()

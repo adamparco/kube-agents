@@ -5,9 +5,14 @@
 # so fast GitHub auto-merge cannot bypass review between 10-minute pr_risk_gate
 # polling ticks.
 #
-# Optional secrets/variables for immediate full LLM review on push:
-#   vars.KUBE_AGENTS_API_URL   (e.g. https://kube-agents-api.example.com)
-#   secrets.KUBE_AGENTS_API_KEY (Bearer API_SERVER_KEY)
+# Required for real-time webhook + verdict enforcement:
+#   vars.KUBE_AGENTS_API_URL            (e.g. https://kube-agents-api.example.com)
+#   secrets.KUBE_AGENTS_API_KEY         (Bearer API_SERVER_KEY)
+# Optional tuning:
+#   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker;
+#                                        when unset, any user.type == "Bot" comment is accepted)
+#   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 240; 0 = fire-and-forget)
+#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review does not arrive before timeout; default false)
 name: kube-agents PR risk gate
 
 on:
@@ -16,28 +21,33 @@ on:
 
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 
 jobs:
   kube-agents-preflight:
     runs-on: ubuntu-latest
-    # Skip PRs opened by kube-agents itself to avoid self-gating loops.
+    # Skip same-repo PRs opened by kube-agents itself (never skip fork PRs that mimic the branch prefix).
     if: >-
-      !startsWith(github.head_ref, 'platform-agent/') &&
-      !startsWith(github.head_ref, 'kube-agents/')
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      (!startsWith(github.head_ref, 'platform-agent/') &&
+       !startsWith(github.head_ref, 'kube-agents/'))
     steps:
-      - name: Checkout PR head with base history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Push PR event to kube-agents gateway (optional)
+      - name: Push PR event to kube-agents gateway and wait for verdict
         if: ${{ vars.KUBE_AGENTS_API_URL != '' }}
         env:
           API_URL: ${{ vars.KUBE_AGENTS_API_URL }}
           API_KEY: ${{ secrets.KUBE_AGENTS_API_KEY }}
           EVENT_PATH: ${{ github.event_path }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BOT_LOGIN: ${{ vars.KUBE_AGENTS_BOT_LOGIN }}
+          WAIT_SEC: ${{ vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '240' }}
+          FAIL_OPEN: ${{ vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false' }}
         run: |
+          set -euo pipefail
           if [ -z "${API_KEY}" ]; then
             echo "KUBE_AGENTS_API_KEY secret is unset; skipping push webhook."
             exit 0
@@ -47,3 +57,58 @@ jobs:
             -H "Authorization: Bearer ${API_KEY}" \
             -H "Content-Type: application/json" \
             --data-binary "@${EVENT_PATH}"
+          echo ""
+          if [ "${WAIT_SEC}" = "0" ]; then
+            echo "WAIT_SEC=0; webhook delivered in fire-and-forget mode."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.request
+
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+          sha12 = os.environ["HEAD_SHA"][:12]
+          marker = f"<!-- kube-agents-pr-gate:{sha12} -->"
+          token = os.environ["GH_TOKEN"]
+          want_login = os.environ.get("BOT_LOGIN", "").strip().lower().removesuffix("[bot]")
+          wait_sec = max(0, int(os.environ.get("WAIT_SEC", "240")))
+          fail_open = os.environ.get("FAIL_OPEN", "false").strip().lower() == "true"
+          deadline = time.time() + wait_sec
+          url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments?per_page=100"
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+          while True:
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  comments = json.loads(resp.read().decode("utf-8"))
+              for cm in reversed(comments):
+                  body = cm.get("body") or ""
+                  if marker not in body:
+                      continue
+                  user = cm.get("user") or {}
+                  login = str(user.get("login") or "").lower().removesuffix("[bot]")
+                  if want_login:
+                      if login != want_login:
+                          continue
+                  elif user.get("type") != "Bot":
+                      continue
+                  print(f"Found kube-agents gate comment by {user.get('login')} for {sha12}.")
+                  if re.search(r"(\bBLOCK\s+MERGE\b|\bVerdict\b[:*`\s]+(FAIL|BLOCK)\b)", body, re.I):
+                      print("::error::kube-agents PR risk gate blocked merge; see PR comment.")
+                      sys.exit(1)
+                  print("kube-agents PR risk gate passed.")
+                  sys.exit(0)
+              if time.time() >= deadline:
+                  msg = f"Timed out waiting {wait_sec}s for {marker}."
+                  if fail_open:
+                      print(f"::warning::{msg} (fail-open enabled)")
+                      sys.exit(0)
+                  print(f"::error::{msg}")
+                  sys.exit(1)
+              time.sleep(10)
+          PY
+
+      - name: Warn when gateway URL is not configured
+        if: ${{ vars.KUBE_AGENTS_API_URL == '' }}
+        run: |
+          echo "::warning::vars.KUBE_AGENTS_API_URL is unset; PR risk gate ran in no-op mode (relying on 10-minute pr_risk_gate poll)."

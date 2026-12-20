@@ -18,11 +18,14 @@ from agentic.signals.schema import (
     DECISION_RATE_LIMITED,
     DECISION_RESOLVED_UPDATE,
     FOLD_KEY_SEPARATOR,
+    KIND_PR_EVENT,
     OWNER_SOURCE_NONE,
+    SELF_BRANCH_PREFIXES,
     SEVERITY_CRITICAL,
     SEVERITY_RANK,
     SEVERITY_UNKNOWN,
     STATE_FIRING,
+    STATE_INFO,
     STATE_RESOLVED,
 )
 
@@ -236,6 +239,29 @@ def is_platform_signal(signal: dict[str, Any], config: StormConfig) -> tuple[boo
     return True, "unscoped platform signal"
 
 
+def _pr_event_filter_reason(signal: dict[str, Any]) -> str | None:
+    """Return a filter reason when a `pr-event` is non-actionable or self-authored.
+
+    Evaluated before episode lookup and hourly budget accounting so metadata-only
+    actions (such as `labeled` or `edited`) never consume rate-limit quota or dedup
+    a subsequent `ready_for_review` / `opened` webhook at the same commit SHA, and
+    so fork PRs carrying a `platform-agent/` branch name are never skipped.
+    """
+    if str(signal.get("kind") or "").strip().lower() != KIND_PR_EVENT:
+        return None
+    state = str(signal.get("state") or "").strip().lower()
+    if state == STATE_INFO:
+        return f"ignored pr-event state {state!r}"
+    labels = signal.get("labels") or {}
+    head_ref = str(labels.get("head_ref") or (signal.get("target") or {}).get("workload") or "")
+    if head_ref.startswith(SELF_BRANCH_PREFIXES):
+        repo = str(labels.get("repo") or "").strip().lower()
+        head_repo = str(labels.get("head_repo") or "").strip().lower()
+        if not head_repo or not repo or head_repo == repo:
+            return "self-authored pr-event branch"
+    return None
+
+
 def _is_foldable_key(fold_key: str) -> bool:
     parts = fold_key.split(FOLD_KEY_SEPARATOR)
     return bool(parts and parts[0])
@@ -378,6 +404,12 @@ class StormController:
 
         conn.execute("BEGIN IMMEDIATE")
         try:
+            pr_filter = _pr_event_filter_reason(signal)
+            if pr_filter is not None:
+                self._record_decision_stats(conn, DECISION_FILTERED, source)
+                conn.execute("COMMIT")
+                return StormDecision(decision=DECISION_FILTERED, reason=pr_filter)
+
             if platform_only:
                 keep, filter_reason = is_platform_signal(signal, self.config)
                 if not keep:

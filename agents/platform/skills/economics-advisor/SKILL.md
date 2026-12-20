@@ -283,16 +283,15 @@ requested file writes complete.
    `burst-aware-gpu-tpu-efficiency`) never open pull requests; on proactive or
    scheduled runs with confirmed findings (when autonomy is not paused or set
    to `explain`), open or update one deduplicated forge issue via the
-   `version-control` skill (`issue-list`, `label-ensure`, `issue-create`,
-   `issue-comment`, label `kube-agents:advisory`) containing
+   `version-control` skill (`issue list`, `label ensure`, `issue create`,
+   `issue comment`, label `kube-agents:advisory`) containing
    `<!-- kube-agents-finding:<pack>:<fingerprint> -->` so findings surface
    without anyone asking in chat.
-6. **Record ledger outcome.** When `SESSION_KV_DB_PATH` or an explicit ledger
-   DB path is supplied or configured, write `outcome.json` with
-   `modeled_monthly_usd` set to the computed pre-merge estimate and
-   `verified_monthly_usd: 0.0`, call `agentic.ledger record` (or `POST
-/v1/value/runs` on loopback Session KV), and confirm with
-   `agentic.ledger summary`.
+6. **Record ledger outcome.** When the `record_outcome` MCP tool is available
+   (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is supplied or
+   configured), build `outcome.json` with `modeled_monthly_usd` set to the
+   computed pre-merge estimate and `verified_monthly_usd: 0.0`, call
+   `record_outcome` in-cluster (or `agentic.ledger record` + `summary` locally).
 
 # Output Format
 

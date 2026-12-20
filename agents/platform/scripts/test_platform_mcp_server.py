@@ -2542,5 +2542,15 @@ class SessionKvServerLaunchTest(unittest.TestCase):
         self.assertNotIn("stderr", kwargs)  # the wrapper's own errors go to our stderr
 
 
+class RecordOutcomeTests(unittest.TestCase):
+    def test_record_outcome_forwards_to_value_runs_and_rejects_empty(self):
+        self.assertTrue(platform_mcp_server.record_outcome({}).startswith("ERROR:"))
+        sample = {"schema": "kube-agents.outcome/v1", "run_id": "r-1", "capability": "storage-csi-guard"}
+        with patch.object(platform_mcp_server, "_findings_request", return_value={"recorded": True, "run_id": "r-1"}) as req:
+            out = json.loads(platform_mcp_server.record_outcome(sample))
+        req.assert_called_once_with("POST", "/v1/value/runs", sample)
+        self.assertEqual(out["run_id"], "r-1")
+
+
 if __name__ == '__main__':
     unittest.main()

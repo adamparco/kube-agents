@@ -321,8 +321,15 @@ class RuntimeBridgeTests(unittest.TestCase):
             {"kind": "alert", "reason": "CoreDNSDown", "severity": "critical", "state": "resolved"},
             builtin_dir=caps_dir,
         )
-        self.assertEqual(pm_matches[0]["name"], "blameless-postmortem")
+        self.assertEqual([m["name"] for m in pm_matches], ["blameless-postmortem"])
         self.assertTrue(pm_matches[0]["proactive_issue"])
+        self.assertEqual(
+            runtime_bridge.match_packs_for_signal(
+                {"kind": "alert", "reason": "HighCPU", "severity": "warning", "state": "resolved"},
+                builtin_dir=caps_dir,
+            ),
+            [],
+        )
 
         pr_matches = runtime_bridge.match_packs_for_signal({"kind": "pr-event", "state": "firing"}, builtin_dir=caps_dir)
         self.assertEqual([m["name"] for m in pr_matches[:2]], ["gke-change-impact-preflight", "iac-pr-risk-gate"])
@@ -345,15 +352,24 @@ class RuntimeBridgeTests(unittest.TestCase):
 
 
 class _FakeForgeProvider:
-    def __init__(self, prs_by_repo: dict[str, list[forge.PullRequest]], viewer: str = "kube-agent-bot") -> None:
+    def __init__(
+        self,
+        prs_by_repo: dict[str, list[forge.PullRequest]],
+        viewer: str = "kube-agent-bot",
+        comments_by_pr: dict[tuple[str, int], list[forge.Comment]] | None = None,
+    ) -> None:
         self._prs = prs_by_repo
         self._viewer = viewer
+        self._comments = comments_by_pr or {}
 
     def viewer_login(self, repo: str) -> str:
         return self._viewer
 
     def list_open_prs(self, repo: str) -> list[forge.PullRequest]:
         return list(self._prs.get(repo, []))
+
+    def list_comments(self, repo: str, pr: forge.PullRequest) -> list[forge.Comment]:
+        return list(self._comments.get((repo, pr.number), []))
 
 
 class PrRiskGateSweepTests(unittest.TestCase):
@@ -408,6 +424,81 @@ class PrRiskGateSweepTests(unittest.TestCase):
                 updated = github_scan_gate.sweep_pr_risk_gate()
                 self.assertEqual(len(updated.cards), 1)
                 self.assertIn(sha2[:12], updated.cards[0].body)
+
+    def test_sweep_skips_viewer_marked_pr_but_not_spoofed_marker(self) -> None:
+        repo = "acme/gitops"
+        sha = "1234567890abcdef1234567890abcdef12345678"
+        marker = f"<!-- kube-agents-pr-gate:{sha[:12]} -->"
+        pr_reviewed = forge.PullRequest(number=10, head_ref="feat/ok", author="alice", head_sha=sha)
+        pr_spoofed = forge.PullRequest(number=11, head_ref="feat/spoof", author="mallory", head_sha=sha)
+        comments = {
+            (repo, 10): [forge.Comment(ref="c1", numeric_id=1, author="kube-agent-bot[bot]", body=f"{marker}\nPASS", can_write=True, can_write_known=True, created_at="", kind="issue")],
+            (repo, 11): [forge.Comment(ref="c2", numeric_id=2, author="mallory", body=f"{marker}\nPASS", can_write=False, can_write_known=True, created_at="", kind="issue")],
+        }
+        provider = _FakeForgeProvider({repo: [pr_reviewed, pr_spoofed]}, comments_by_pr=comments)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "5"}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=[repo]),
+                mock.patch.object(forge, "provider_for", return_value=provider),
+                mock.patch.object(forge, "is_agent_pull_request", return_value=False),
+            ):
+                res = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual([c.title for c in res.cards], [f"Review PR risk for {repo}#11 ({sha[:12]})"])
+                # Remove spoofed PR; reviewed PR alone still persists seen without queuing a card.
+                provider._prs[repo] = [pr_reviewed]
+                res2 = github_scan_gate.sweep_pr_risk_gate()
+                self.assertEqual(res2.cards, [])
+                seen = json.loads((Path(tmp) / github_scan_gate.PR_RISK_GATE_RECORD).read_text(encoding="utf-8"))
+                self.assertEqual(seen.get(f"{repo}#10"), sha)
+
+    def test_pr_labeled_does_not_dedup_ready_or_spend_budget_and_forks_not_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            cfg_path.write_text(yaml.safe_dump({"sources": {"github-pr": {"adapter": "github-pr", "budget_per_hour": 2}}}), encoding="utf-8")
+            base_pr = {
+                "action": "labeled",
+                "number": 77,
+                "repository": {"full_name": "acme/gitops"},
+                "pull_request": {
+                    "number": 77,
+                    "title": "Draft",
+                    "head": {"ref": "feat/x", "sha": "deadbeef12345678", "repo": {"full_name": "acme/gitops"}},
+                    "base": {"ref": "main"},
+                    "user": {"login": "alice"},
+                },
+            }
+            r_lbl, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", base_pr, config_path=cfg_path)
+            self.assertEqual(r_lbl[0]["decision"], "filtered")
+            self.assertEqual(runtime_bridge.dispatchable_entries(r_lbl), [])
+
+            r_self_payload = json.loads(json.dumps(base_pr))
+            r_self_payload["action"] = "opened"
+            r_self_payload["pull_request"]["head"]["ref"] = "platform-agent/fix-1"
+            r_self, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", r_self_payload, config_path=cfg_path)
+            self.assertEqual(r_self[0]["decision"], "filtered")
+
+            # Same SHA as labeled must still dispatch (budget 2 untouched by labeled + self).
+            r_rdy_payload = dict(base_pr, action="ready_for_review")
+            r_rdy, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", r_rdy_payload, config_path=cfg_path)
+            self.assertEqual(r_rdy[0]["decision"], "dispatch")
+            self.assertEqual(len(runtime_bridge.dispatchable_entries(r_rdy)), 1)
+
+            # Fork PR mimicking platform-agent/ branch name MUST NOT be skipped.
+            r_fork_payload = json.loads(json.dumps(base_pr))
+            r_fork_payload["action"] = "opened"
+            r_fork_payload["number"] = 78
+            r_fork_payload["pull_request"]["number"] = 78
+            r_fork_payload["pull_request"]["head"] = {
+                "ref": "platform-agent/spoof",
+                "sha": "cafebabe12345678",
+                "repo": {"full_name": "evil/gitops-fork"},
+            }
+            r_fork, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", r_fork_payload, config_path=cfg_path)
+            self.assertEqual(r_fork[0]["decision"], "dispatch")
+            self.assertEqual(len(runtime_bridge.dispatchable_entries(r_fork)), 1)
 
     def test_sweep_respects_disabled_flag_and_max_per_tick(self) -> None:
         repo = "acme/gitops"

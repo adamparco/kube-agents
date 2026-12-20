@@ -5334,10 +5334,25 @@ def sweep_pr_risk_gate(dry_run: bool = False) -> SweepResult:
             key = f"{repo}#{pr.number}"
             if updated.get(key) == pr.head_sha:
                 continue
+            marker = f"<!-- kube-agents-pr-gate:{pr.head_sha[:PR_RISK_GATE_SHA_LEN]} -->"
+            viewer_key = forge.normalise_login(viewer)
+            already_reviewed = False
+            try:
+                for comment in provider.list_comments(repo, pr):
+                    if viewer_key and forge.normalise_login(comment.author) == viewer_key and marker in (comment.body or ""):
+                        already_reviewed = True
+                        break
+            except forge.ForgeError:
+                already_reviewed = False
+            if already_reviewed:
+                updated[key] = pr.head_sha
+                continue
             cards.append(_pr_risk_gate_card(repo, pr))
             updated[key] = pr.head_sha
 
     if not cards:
+        if updated != seen and not dry_run:
+            _save_pr_risk_gate_seen(updated)
         return SweepResult()
 
     def _settle(filed: bool) -> None:

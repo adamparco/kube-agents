@@ -97,7 +97,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
    - On scheduled or proactive runs of a `pre-pr` pack, open a verified draft PR via `submit-suggestion` (or the matched `edit-manifest` recipe) for each confirmed, fixable finding in a managed repo when no equivalent open PR already exists, honoring autonomy `explain`/killswitch and never mutating `Reconcile`-managed add-ons.
 
 5. **Record outcome and report**.
-   - When `SESSION_KV_DB_PATH` or an explicit ledger DB path is configured, record a `kube-agents.outcome/v1` entry with `python3 -m agentic.ledger record --input <outcome.json>` (or `POST /v1/value/runs` on loopback Session KV) containing exact command receipts and finding counts. Keep `verified_monthly_usd` at `0.0` (conformance audits do not claim verified savings before post-merge confirmation).
+   - When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is configured), record a `kube-agents.outcome/v1` entry via `record_outcome` or `python3 -m agentic.ledger record --input <outcome.json>` containing exact command receipts and finding counts. Keep `verified_monthly_usd` at `0.0` (conformance audits do not claim verified savings before post-merge confirmation).
    - Only on `schedule` or `event` triggers with zero findings and zero errors, call `python3 -m agentic.capabilities should-report --pack <name> --status clean --trigger <trigger>` and stay silent unless `report` is `true` (for example `criteria_changed` or `force_report`). Skip `should-report` on `chat` triggers or whenever findings exist.
 
 ## Output Format

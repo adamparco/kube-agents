@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 import shlex
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -57,6 +59,9 @@ HTTP_OK_MIN = int(HTTPStatus.OK)
 HTTP_OK_MAX = int(HTTPStatus.MULTIPLE_CHOICES)
 MAX_KNOWLEDGE_BYTES = 20 * 1024 * 1024
 HTTP_CHUNK_BYTES = 65_536
+HTTP_CONNECT_TIMEOUT_SECONDS = 3.0
+SANDBOX_FETCH_BUDGET_SECONDS = 10.0
+CREDENTIAL_PROXY_URL_ENV = "CREDENTIAL_PROXY_URL"
 CACHE_NAMESPACE_KNOWLEDGE = "knowledge"
 RULE_URL_REFUSED = "knowledge.url-refused"
 
@@ -116,6 +121,34 @@ def _default_http_session_factory() -> Any:
     return session
 
 
+def _session_get_bounded(session: Any, url: str, *, timeout_seconds: float, custom_session: bool) -> Any:
+    """Issue a streaming GET bounded by total wall time (guards multi-IP SYN drops in egress-restricted sandboxes)."""
+    if custom_session:
+        return session.get(url, timeout=timeout_seconds, allow_redirects=False, stream=True)
+    in_sandbox = bool(os.environ.get(CREDENTIAL_PROXY_URL_ENV, "").strip())
+    budget = min(timeout_seconds, SANDBOX_FETCH_BUDGET_SECONDS) if in_sandbox else timeout_seconds
+    connect_timeout = min(HTTP_CONNECT_TIMEOUT_SECONDS, budget)
+    outcome: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            outcome["resp"] = session.get(url, timeout=(connect_timeout, budget), allow_redirects=False, stream=True)
+        except Exception as exc:
+            outcome["exc"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=budget)
+    if worker.is_alive():
+        hint = " (direct outbound HTTPS is blocked in the sandbox; use developer_knowledge MCP or --input <file>)" if in_sandbox else ""
+        raise FleetQueryError(f"TimeoutError fetching {url} after {budget:.1f}s{hint}")
+    if "exc" in outcome:
+        exc = outcome["exc"]
+        hint = " (if running in an egress-restricted sandbox, use developer_knowledge MCP or --input <file>)" if in_sandbox else ""
+        raise FleetQueryError(f"{type(exc).__name__} fetching {url}{hint}") from exc
+    return outcome["resp"]
+
+
 def _fetch_allowlisted_url(
     url: str,
     *,
@@ -127,7 +160,11 @@ def _fetch_allowlisted_url(
     started = time.monotonic()
     for _hop in range(MAX_REDIRECTS + 1):
         try:
-            response = session.get(current, timeout=timeout_seconds, allow_redirects=False, stream=True)
+            response = _session_get_bounded(
+                session, current, timeout_seconds=timeout_seconds, custom_session=session_factory is not None
+            )
+        except FleetQueryError:
+            raise
         except Exception as exc:
             raise FleetQueryError(f"{type(exc).__name__} fetching {current}") from exc
         status = int(getattr(response, "status_code", 0))

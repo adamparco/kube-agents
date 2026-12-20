@@ -69,6 +69,7 @@ fields:
       action: action
       head_sha: pull_request.head.sha
       head_ref: pull_request.head.ref
+      head_repo: pull_request.head.repo.full_name
       base_ref: pull_request.base.ref
       author: pull_request.user.login
       author_type: pull_request.user.type

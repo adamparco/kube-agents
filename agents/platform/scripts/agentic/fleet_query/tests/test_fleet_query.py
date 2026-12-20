@@ -773,5 +773,40 @@ class CliExitCodeTest(unittest.TestCase):
         self.assertEqual(EXIT_ERROR, code)
 
 
+    def test_k8s_extract_path_dotted_keys_and_numeric_segment(self):
+        from agentic.fleet_query.k8s import extract_path, parse_dot_path
+
+        obj = {
+            "metadata": {"labels": {"app.kubernetes.io/version": "v1.21.3", "app": "cm"}},
+            "spec": {"containers": [{"image": "quay.io/jetstack/cert-manager:v1.21.3"}]},
+        }
+        ok, val, _ = extract_path(obj, parse_dot_path("metadata.labels.app.kubernetes.io/version"))
+        self.assertTrue(ok)
+        self.assertEqual("v1.21.3", val)
+        ok_i, val_i, _ = extract_path(obj, parse_dot_path("spec.containers.0.image"))
+        self.assertTrue(ok_i)
+        self.assertEqual("quay.io/jetstack/cert-manager:v1.21.3", val_i)
+        ok_m, _, _ = extract_path(obj, parse_dot_path("metadata.labels.missing.key"))
+        self.assertFalse(ok_m)
+
+    def test_knowledge_sandbox_fetch_bounded_timeout(self):
+        import threading
+        from agentic.fleet_query import FleetQueryError
+
+        gate = threading.Event()
+
+        class SlowSession:
+            def get(self, url, **kwargs):
+                gate.wait(5.0)
+                raise AssertionError("should have timed out first")
+
+        with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://proxy:8765"}):
+            with mock.patch.object(knowledge, "SANDBOX_FETCH_BUDGET_SECONDS", 0.05):
+                with self.assertRaises(FleetQueryError) as ctx:
+                    knowledge._session_get_bounded(SlowSession(), "https://docs.cloud.google.com/x", timeout_seconds=30.0, custom_session=False)
+        gate.set()
+        self.assertIn("developer_knowledge", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
