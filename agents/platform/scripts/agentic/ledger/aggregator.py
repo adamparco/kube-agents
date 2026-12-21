@@ -50,6 +50,7 @@ VALUE_METHODOLOGY = (
     "Returns null when total_agent_cost_usd == 0 or verified_monthly_usd == 0. "
     "modeled_monthly_usd is never merged into verified_monthly_usd or ROI. "
     "Reverted runs are excluded from verified_monthly_usd. "
+    "Non-mutating PR-gate reviews (trigger_kind=pr) are excluded from prs_opened and PR merge rates. "
     "pr_merge_rate = prs_merged / prs_opened; pr_unedited_rate = prs_merged_unedited / prs_merged. "
     "Per-capability host cost is prorated by run share."
 )
@@ -124,15 +125,18 @@ def _aggregate_bucket(
         ):
             incidents_triaged += 1
         pr_state = str(row["pr_state"])
-        if pr_state != schema.PR_STATE_NONE:
+        is_pr_review = row["trigger_kind"] == schema.TRIGGER_PR and not str(
+            row["run_id"]
+        ).startswith("legacy-postmerge-")
+        if pr_state != schema.PR_STATE_NONE and not is_pr_review:
             prs_opened += 1
-        if pr_state == schema.PR_STATE_MERGED:
-            if int(row["pr_edited_by_human"]):
-                prs_merged_edited += 1
-            else:
-                prs_merged_unedited += 1
-        elif pr_state == schema.PR_STATE_CLOSED:
-            prs_closed += 1
+            if pr_state == schema.PR_STATE_MERGED:
+                if int(row["pr_edited_by_human"]):
+                    prs_merged_edited += 1
+                else:
+                    prs_merged_unedited += 1
+            elif pr_state == schema.PR_STATE_CLOSED:
+                prs_closed += 1
         modeled_monthly_usd += float(row["modeled_monthly_usd"])
         if status != schema.STATUS_REVERTED:
             verified_monthly_usd += float(row["verified_monthly_usd"])

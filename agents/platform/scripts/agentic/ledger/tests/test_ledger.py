@@ -449,6 +449,54 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.assertEqual(float(rows[-1]["modeled_monthly_usd"]), 1300.0)
         self.assertEqual(float(rows[-1]["verified_monthly_usd"]), 600.0)
 
+    def test_incoming_pr_review_does_not_inflate_prs_opened(self) -> None:
+        self.store.record(
+            make_outcome(
+                "review-1",
+                capability="iac-pr-risk-gate",
+                trigger_kind="pr",
+                status="blocked",
+                pr_state="open",
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "review-2",
+                capability="iac-pr-risk-gate",
+                trigger_kind="pr",
+                status="clean",
+                pr_state="closed",
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "legacy-postmerge-abc123",
+                capability="blocking-pdb",
+                trigger_kind="pr",
+                status="verified",
+                pr_state="merged",
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "sched-1",
+                capability="gitops-policy-health",
+                trigger_kind="schedule",
+                status="proposed",
+                pr_state="open",
+            )
+        )
+        summary = summarize_outcomes(self.store, days=15, host_monthly_usd=100.0, now=FIXED_NOW)
+        totals = summary["totals"]
+        self.assertEqual(totals["runs_total"], 4)
+        self.assertEqual(totals["prs_opened"], 2)
+        self.assertEqual(totals["prs_merged_unedited"], 1)
+        self.assertEqual(totals["prs_closed"], 0)
+        self.assertAlmostEqual(totals["pr_merge_rate"], 0.5)
+        gate = summary["by_capability"]["iac-pr-risk-gate"]
+        self.assertEqual(gate["prs_opened"], 0)
+        self.assertIsNone(gate["pr_merge_rate"])
+
         card = format_card(summary)
         chat = card["chat"]
         self.assertEqual(chat["schema"], CHAT_SCHEMA)
