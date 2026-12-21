@@ -116,7 +116,7 @@ When invoked proactively by a push `pr-event` webhook (`github-pr` or `gitlab-mr
 
 When running `maintenance-policy-precedence` (`advisory`) proactively on schedule or event with findings (such as unexpected auto-upgrades or maintenance exclusions expiring within 14 days), open or update one deduplicated forge issue via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:advisory`) carrying `<!-- kube-agents-finding:maintenance-policy-precedence:<fingerprint> -->` (never open a PR or duplicate an existing open issue).
 
-When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger SQLite database path is configured), record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary` (via `record_outcome` in-cluster, or locally via CLI):
+When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger SQLite database path is configured), record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary` (for incoming PR-gate reviews where `trigger_kind` is `pr`, keep `pr.state` as `none` and reference the reviewed PR in `trigger_id`/`evidence_refs` because non-`none` `pr.state` tracks agent-opened PRs; via `record_outcome` in-cluster, or locally via CLI):
 
 ```bash
 python3 -m agentic.ledger record --db <ledger-db> --input <outcome-path>
