@@ -1677,7 +1677,10 @@ def record_outcome(outcome: dict) -> str:
             (list of `{command, exit_code}`), `evidence_refs`, `finding_ids`,
             `token_usage`, `latency_ms`, `time_to_triage_s`, `pr` (`{forge, repo,
             number, url, state: none|open|merged|closed, edited_by_human,
-            risk_level: ""|low|medium|high|critical|unknown}`), `impact`
+            risk_level: ""|low|medium|high|critical|unknown}`; only set non-`none`
+            `state` for PRs opened by kube-agents, keeping `"none"` on incoming
+            `trigger_kind: pr` reviews and putting the reviewed PR in
+            `trigger_id`/`evidence_refs`), `impact`
             (`{modeled_monthly_usd, verified_monthly_usd, findings_count,
             findings_fixed, incidents_avoided, unit_notes}`), `verdict_summary`.
             Keep `impact.verified_monthly_usd` at `0.0` until post-merge
