@@ -53,11 +53,30 @@ jobs:
             echo "KUBE_AGENTS_API_KEY secret is unset; skipping push webhook."
             exit 0
           fi
+          PAYLOAD_FILE="${EVENT_PATH}"
+          if python3 - "${EVENT_PATH}" "/tmp/kube-agents-pr-event.json" <<'PY'
+          import json, os, sys, urllib.request
+          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          if "changed_files" not in ev and os.environ.get("GH_TOKEN"):
+              url = f"https://api.github.com/repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files?per_page=100"
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      files = json.loads(r.read().decode("utf-8"))
+                  if isinstance(files, list) and len(files) < 100:
+                      ev["changed_files"] = [f["filename"] for f in files if isinstance(f, dict) and f.get("filename")]
+              except Exception:
+                  pass
+          json.dump(ev, open(sys.argv[2], "w", encoding="utf-8"))
+          PY
+          then
+            PAYLOAD_FILE="/tmp/kube-agents-pr-event.json"
+          fi
           curl --fail-with-body --silent --show-error --max-time 15 \
             -X POST "${API_URL%/}/v1/signals/github-pr" \
             -H "Authorization: Bearer ${API_KEY}" \
             -H "Content-Type: application/json" \
-            --data-binary "@${EVENT_PATH}"
+            --data-binary "@${PAYLOAD_FILE}"
           echo ""
           if [ "${WAIT_SEC}" = "0" ]; then
             echo "WAIT_SEC=0; webhook delivered in fire-and-forget mode."

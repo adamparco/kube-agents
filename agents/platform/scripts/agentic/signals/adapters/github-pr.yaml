@@ -53,6 +53,8 @@ fields:
   untrusted_excerpt:
     - pull_request.title
     - pull_request.body
+  changed_files:
+    - changed_files
   target:
     kind:
       literal: PullRequest

@@ -21684,6 +21684,7 @@ class TestSignalScaleAndUx(unittest.TestCase):
                 "signal": {"labels": {"head_sha": "abcdef1234567890"}},
             }
         )
+        self.assertEqual(pr_query.splitlines()[0], "PR #1")
         self.assertIn("<!-- kube-agents-pr-gate:abcdef123456 -->", pr_query)
         self.assertIn("<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->", pr_query)
         self.assertIn("<!-- kube-agents-finding:<pack>:<fingerprint> -->", pr_query)
@@ -21703,6 +21704,7 @@ class TestSignalScaleAndUx(unittest.TestCase):
                 "signal": {},
             }
         )
+        self.assertEqual(corr_query.splitlines()[0], "Incoming alert (critical): NodeNotReady")
         self.assertIn("12 clusters", corr_query)
         self.assertIn("rollup", corr_query.lower())
         self.assertNotIn("\u2014", corr_query)

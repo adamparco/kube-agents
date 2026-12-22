@@ -27,7 +27,8 @@ triggers:
       - .kube-agents/intent.yaml
       - "**/*blueprint*"
       - "**/*cluster*"
-      - "**/*cluster*/**"
+      - "**/clusters/*/*.yaml"
+      - "**/clusters/*/*.yml"
       - "**/*.tf"
       - "**/*.tofu"
 scope:

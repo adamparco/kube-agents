@@ -19,7 +19,8 @@ triggers:
       - "**/*exclusion*"
       - "**/*upgrade*"
       - "**/*cluster*"
-      - "**/*cluster*/**"
+      - "**/clusters/*/*.yaml"
+      - "**/clusters/*/*.yml"
       - "**/*.tf"
       - "**/*.tofu"
   events:
