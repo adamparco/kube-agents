@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -76,6 +77,7 @@ from vcs_client import VcsError  # noqa: E402
 # The bound is the broker client's: `vcs_call` holds each broker body to it
 # first, so this step meets a deeper document only when a verb builds one itself.
 JSON_INDENT = 2
+SCRATCH_DIR = "/opt/data/scratch"
 MAX_PRINT_DEPTH = credential_proxy_client.MAX_VCS_BODY_DEPTH
 ANSWER_TOO_DEEP_TEXT = (
     "the answer is nested too deep to print; the request reached the broker and may have taken effect"
@@ -115,8 +117,45 @@ def verb_discard(arguments) -> dict:
     return client.discard(arguments.repo, key=arguments.branch)
 
 
+def _read_body_file(path: str) -> str:
+    """Read a `--body-file`, confined to `SCRATCH_DIR` when `HERMES_HOME` or `SCRATCH_DIR` exists."""
+    real = os.path.realpath(path)
+    if os.environ.get("HERMES_HOME") or os.path.exists(SCRATCH_DIR):
+        scratch = os.path.realpath(SCRATCH_DIR)
+        if not real.startswith(scratch + os.sep):
+            raise VcsError(f"--body-file {path} resolves outside {scratch}.")
+    if not os.path.isfile(real):
+        raise VcsError(f"--body-file {path} does not exist.")
+    try:
+        text = Path(real).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VcsError(f"could not read --body-file {path}: {exc}") from exc
+    if not text.strip():
+        raise VcsError(f"--body-file {path} is empty.")
+    return text
+
+
+def _resolve_body(arguments, *, required: bool = False, default: str | None = "") -> str | None:
+    body_file = getattr(arguments, "body_file", None)
+    body = getattr(arguments, "body", None)
+    if body_file and body is not None:
+        raise VcsError("pass either --body or --body-file, not both.")
+    if body_file:
+        return _read_body_file(body_file)
+    if body is not None:
+        return body
+    if required:
+        raise VcsError("one of --body or --body-file is required.")
+    return default
+
+
 def _collaboration(arguments, verb: str, payload: dict) -> dict:
-    return client.forge(verb, payload, arguments.repo)
+    job = getattr(arguments, "job", None) or ""
+    if not job:
+        return client.forge(verb, payload, arguments.repo)
+    sent = {key: value for key, value in payload.items() if value is not None}
+    sent["repository"] = arguments.repo or client.resolve_session(None)["spec"]
+    return client.call(verb, sent, job=job)
 
 
 def verb_log(arguments) -> dict:
@@ -222,6 +261,7 @@ def verb_status(arguments) -> dict:
 
 
 def verb_proposal_create(arguments) -> dict:
+    body = _resolve_body(arguments, default="")
     source, target = arguments.source, arguments.target
     if not source or not target:
         session = client.resolve_session(arguments.repo)
@@ -232,7 +272,7 @@ def verb_proposal_create(arguments) -> dict:
         "proposal-create",
         {
             "title": arguments.title,
-            "body": arguments.body,
+            "body": body,
             "source": source,
             "target": target,
             "draft": arguments.draft or None,
@@ -272,7 +312,7 @@ def verb_proposal_comment(arguments) -> dict:
     return _collaboration(
         arguments,
         "proposal-comment",
-        {"number": arguments.number, "body": arguments.body},
+        {"number": arguments.number, "body": _resolve_body(arguments, required=True)},
     )
 
 
@@ -283,6 +323,7 @@ def verb_issue_list(arguments) -> dict:
         {
             "state": arguments.state,
             "limit": arguments.limit,
+            "page": arguments.page,
             "labels": arguments.labels or None,
             "excludeLabels": arguments.without_labels or None,
             "query": arguments.query or None,
@@ -308,7 +349,7 @@ def verb_issue_create(arguments) -> dict:
         "issue-create",
         {
             "title": arguments.title,
-            "body": arguments.body,
+            "body": _resolve_body(arguments, default=""),
             "labels": arguments.labels or None,
         },
     )
@@ -318,7 +359,7 @@ def verb_issue_comment(arguments) -> dict:
     return _collaboration(
         arguments,
         "issue-comment",
-        {"number": arguments.number, "body": arguments.body},
+        {"number": arguments.number, "body": _resolve_body(arguments, required=True)},
     )
 
 
@@ -329,7 +370,7 @@ def verb_proposal_update(arguments) -> dict:
         {
             "number": arguments.number,
             "title": arguments.title,
-            "body": arguments.body,
+            "body": _resolve_body(arguments, default=None),
             "labelsAdd": arguments.add_label or None,
             "labelsRemove": arguments.remove_label or None,
         },
@@ -366,7 +407,7 @@ def verb_issue_update(arguments) -> dict:
         {
             "number": arguments.number,
             "title": arguments.title,
-            "body": arguments.body,
+            "body": _resolve_body(arguments, default=None),
             "labelsAdd": arguments.add_label or None,
             "labelsRemove": arguments.remove_label or None,
         },
@@ -540,7 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     create = actions.add_parser("create", aliases=["open"])
     create.add_argument("--title", required=True)
-    create.add_argument("--body", default="")
+    create.add_argument("--body", default=None)
+    create.add_argument("--body-file", help=f"read the body from a file (confined to {SCRATCH_DIR} in-pod)")
     create.add_argument("--source", help="the branch to merge (default: current)")
     create.add_argument(
         "--target",
@@ -556,6 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     plist.add_argument("--labels", nargs="*", help="only proposals carrying all of these")
     plist.add_argument("-n", "--limit", type=int)
     plist.add_argument("--page", type=int, help="the next page, when the last answer said truncated")
+    plist.add_argument("--job", help="optional forge-budget job name (e.g. conversation-sweep, pr-risk-gate)")
     repo_option(plist).set_defaults(run=verb_proposal_list)
 
     pview = actions.add_parser("view")
@@ -567,13 +610,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     pcomment = actions.add_parser("comment")
     pcomment.add_argument("number", type=int)
-    pcomment.add_argument("--body", required=True)
+    pcomment.add_argument("--body", default=None)
+    pcomment.add_argument("--body-file", help=f"read the comment body from a file (confined to {SCRATCH_DIR} in-pod)")
     repo_option(pcomment).set_defaults(run=verb_proposal_comment)
 
     pupdate = actions.add_parser("update", aliases=["edit"])
     pupdate.add_argument("number", type=int)
     pupdate.add_argument("--title")
-    pupdate.add_argument("--body")
+    pupdate.add_argument("--body", default=None)
+    pupdate.add_argument("--body-file", help=f"read the body from a file (confined to {SCRATCH_DIR} in-pod)")
     pupdate.add_argument("--add-label", nargs="*")
     pupdate.add_argument("--remove-label", nargs="*")
     repo_option(pupdate).set_defaults(run=verb_proposal_update)
@@ -607,6 +652,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ilist.add_argument("--query", help="free text to search for")
     ilist.add_argument("-n", "--limit", type=int)
+    ilist.add_argument("--page", type=int, help="the next page, when the last answer said truncated")
+    ilist.add_argument("--job", help="optional forge-budget job name (e.g. issue-poll, pr-risk-gate)")
     repo_option(ilist).set_defaults(run=verb_issue_list)
 
     iview = iactions.add_parser("view")
@@ -617,19 +664,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     icreate = iactions.add_parser("create", aliases=["open"])
     icreate.add_argument("--title", required=True)
-    icreate.add_argument("--body", default="")
+    icreate.add_argument("--body", default=None)
+    icreate.add_argument("--body-file", help=f"read the body from a file (confined to {SCRATCH_DIR} in-pod)")
     icreate.add_argument("--labels", nargs="*")
     repo_option(icreate).set_defaults(run=verb_issue_create)
 
     icomment = iactions.add_parser("comment")
     icomment.add_argument("number", type=int)
-    icomment.add_argument("--body", required=True)
+    icomment.add_argument("--body", default=None)
+    icomment.add_argument("--body-file", help=f"read the comment body from a file (confined to {SCRATCH_DIR} in-pod)")
     repo_option(icomment).set_defaults(run=verb_issue_comment)
 
     iupdate = iactions.add_parser("update", aliases=["edit"])
     iupdate.add_argument("number", type=int)
     iupdate.add_argument("--title")
-    iupdate.add_argument("--body")
+    iupdate.add_argument("--body", default=None)
+    iupdate.add_argument("--body-file", help=f"read the body from a file (confined to {SCRATCH_DIR} in-pod)")
     iupdate.add_argument("--add-label", nargs="*")
     iupdate.add_argument("--remove-label", nargs="*")
     repo_option(iupdate).set_defaults(run=verb_issue_update)

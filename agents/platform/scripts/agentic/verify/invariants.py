@@ -39,6 +39,8 @@ BYTES_PER_MIB = float(BINARY_BASE**2)
 PERCENT_DIVISOR = 100.0
 MIN_MULTI_REPLICA = 2
 MAX_REGEX_CHARS = 512
+MAX_VIOLATION_ITEMS = 20
+MAX_DETAIL_CHARS = 4000
 
 DEFAULT_EXCLUDED_SYSTEM_NAMESPACES = ("kube-system",)
 WEBHOOK_KINDS = frozenset({"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"})
@@ -77,6 +79,23 @@ CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _MISSING = object()
 _PATH_TOKEN_RE = re.compile(r"[^.\[\]]+|\[\d+\]")
+
+
+def _format_items(items: Sequence[str], sep: str = "; ", *, max_items: int = MAX_VIOLATION_ITEMS) -> str:
+    """Join up to `max_items` items, appending `(+N more)` when truncated."""
+    if len(items) > max_items:
+        return f"{sep.join(items[:max_items])}{sep}(+{len(items) - max_items} more)"
+    return sep.join(items)
+
+
+def _cap_detail(detail: str, *, max_chars: int = MAX_DETAIL_CHARS) -> str:
+    """Bound assertion detail length to `max_chars`."""
+    if len(detail) <= max_chars:
+        return detail
+    suffix = "... (truncated)"
+    if max_chars <= len(suffix):
+        return suffix[:max_chars]
+    return detail[: max_chars - len(suffix)] + suffix
 
 
 def _object_label(obj: Mapping[str, Any]) -> str:
@@ -304,7 +323,7 @@ def _eval_command_receipts_present(
     if require_zero:
         nonzero = [str(r["command"]) for r in valid if int(r["exit_code"]) != 0]
         if nonzero:
-            return AssertionResult(name, VERDICT_FAIL, f"non-zero exit receipt(s): {', '.join(nonzero)}")
+            return AssertionResult(name, VERDICT_FAIL, f"non-zero exit receipt(s): {_format_items(nonzero, ', ')}")
     required_cmds = spec.get("required_commands") or []
     for needle in required_cmds:
         if not any(str(needle) in str(r["command"]) for r in valid):
@@ -369,7 +388,7 @@ def _eval_path_allowlist(
         return AssertionResult(name, VERDICT_UNKNOWN, "changed_files list is unavailable")
     outside = [f for f in files if not any(fnmatch.fnmatch(str(f), str(pat)) for pat in patterns)]
     if outside:
-        return AssertionResult(name, VERDICT_FAIL, f"path(s) outside allowlist: {', '.join(sorted(map(str, outside)))}")
+        return AssertionResult(name, VERDICT_FAIL, f"path(s) outside allowlist: {_format_items(sorted(map(str, outside)), ', ')}")
     return AssertionResult(name, VERDICT_PASS, f"all {len(files)} changed file(s) match allowlist")
 
 
@@ -389,7 +408,7 @@ def _eval_path_denylist(
         return AssertionResult(name, VERDICT_UNKNOWN, "changed_files list is unavailable")
     blocked = [f for f in files if any(fnmatch.fnmatch(str(f), str(pat)) for pat in patterns)]
     if blocked:
-        return AssertionResult(name, VERDICT_FAIL, f"path(s) hit denylist: {', '.join(sorted(map(str, blocked)))}")
+        return AssertionResult(name, VERDICT_FAIL, f"path(s) hit denylist: {_format_items(sorted(map(str, blocked)), ', ')}")
     return AssertionResult(name, VERDICT_PASS, f"none of {len(files)} changed file(s) hit denylist")
 
 
@@ -420,7 +439,7 @@ def _eval_yaml_field_expr(
         if not matched:
             failures.append(f"{_object_label(obj)} ({detail})")
     if failures:
-        return AssertionResult(name, VERDICT_FAIL, f"{path} failed on: {', '.join(failures)}")
+        return AssertionResult(name, VERDICT_FAIL, f"{path} failed on: {_format_items(failures, ', ')}")
     return AssertionResult(name, VERDICT_PASS, f"{path} {op} satisfied on {len(objs)} object(s)")
 
 
@@ -469,10 +488,10 @@ def _eval_objects_match(
             misses.append(f"{_object_label(obj)} ({detail})")
     if expect_all:
         if misses:
-            return AssertionResult(name, VERDICT_FAIL, f"object(s) did not match: {', '.join(misses)}")
+            return AssertionResult(name, VERDICT_FAIL, f"object(s) did not match: {_format_items(misses, ', ')}")
         return AssertionResult(name, VERDICT_PASS, f"all {len(objs)} object(s) matched")
     if hits:
-        return AssertionResult(name, VERDICT_FAIL, f"forbidden match on: {', '.join(hits)}")
+        return AssertionResult(name, VERDICT_FAIL, f"forbidden match on: {_format_items(hits, ', ')}")
     return AssertionResult(name, VERDICT_PASS, f"none of {len(objs)} object(s) matched")
 
 
@@ -553,7 +572,7 @@ def _eval_system_namespaces_excluded(
                 hook_name = str(hook.get("name") or "unnamed")
                 violations.append(f"{_object_label(obj)}[{hook_name}] missing exclusion for {', '.join(missing)}")
     if violations:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(violations))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(violations))
     if webhooks_seen == 0:
         return AssertionResult(name, VERDICT_PASS, "no fail-closed admission webhooks in rendered output")
     return AssertionResult(name, VERDICT_PASS, f"all {webhooks_seen} fail-closed webhook(s) exclude {', '.join(required)}")
@@ -599,7 +618,7 @@ def _eval_no_cred_values(
         if tag not in findings:
             findings.append(tag)
     if findings:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(sorted(set(findings))))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(sorted(set(findings))))
     return AssertionResult(name, VERDICT_PASS, "no inline credential values detected")
 
 
@@ -646,7 +665,7 @@ def _eval_no_privileged(
                     if added:
                         violations.append(f"{label}[{cname}] adds capabilities {', '.join(added)}")
     if violations:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(violations))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(violations))
     return AssertionResult(name, VERDICT_PASS, f"checked {checked} pod-bearing object(s), none privileged")
 
 
@@ -700,7 +719,7 @@ def _eval_edit_manifest_match(
             )
         except (automerge_edit.EditRefused, registry.RecipeError) as exc:
             refusals.append(f"{recipe.kind}: {exc}")
-    return AssertionResult(name, VERDICT_FAIL, "; ".join(refusals))
+    return AssertionResult(name, VERDICT_FAIL, _format_items(refusals))
 
 
 def _lookup_p95_working_set(
@@ -782,39 +801,92 @@ def _eval_memory_headroom(
                     f"{multiplier}x p95 ({required / BYTES_PER_MIB:.1f}Mi)"
                 )
     if failures:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(failures))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(failures))
     if unknowns:
-        return AssertionResult(name, VERDICT_UNKNOWN, "; ".join(unknowns))
+        return AssertionResult(name, VERDICT_UNKNOWN, _format_items(unknowns))
     if checked == 0:
         return AssertionResult(name, VERDICT_UNKNOWN, "no containers with memory requests found")
     return AssertionResult(name, VERDICT_PASS, f"{checked} container(s) meet {multiplier}x p95 memory headroom")
+
+
+def _source_root_of(obj: Mapping[str, Any]) -> str:
+    raw = obj.get("_source_root")
+    return str(raw) if isinstance(raw, str) else ""
+
+
+def _build_workload_index(
+    objects: Sequence[Mapping[str, Any]],
+    context: Mapping[str, Any],
+) -> tuple[
+    dict[tuple[str, str], list[tuple[Mapping[str, Any], int]]],
+    dict[str, list[tuple[Mapping[str, Any], int]]],
+    dict[str, list[tuple[Mapping[str, Any], int]]],
+    list[tuple[Mapping[str, Any], int]],
+]:
+    """Index workload objects once by `(source_root, namespace)` and `source_root`."""
+    by_root_ns: dict[tuple[str, str], list[tuple[Mapping[str, Any], int]]] = {}
+    by_root: dict[str, list[tuple[Mapping[str, Any], int]]] = {}
+    for obj in objects:
+        if obj.get("kind") not in WORKLOAD_REPLICA_KINDS:
+            continue
+        raw_rep = (obj.get("spec") or {}).get("replicas", 1)
+        if not is_strict_int(raw_rep):
+            continue
+        ometa = obj.get("metadata") if isinstance(obj.get("metadata"), Mapping) else {}
+        ns = str(ometa.get("namespace") or "")
+        root = _source_root_of(obj)
+        entry = (_pod_labels_of(obj), int(raw_rep))
+        by_root_ns.setdefault((root, ns), []).append(entry)
+        by_root.setdefault(root, []).append(entry)
+
+    ctx_by_ns: dict[str, list[tuple[Mapping[str, Any], int]]] = {}
+    ctx_all: list[tuple[Mapping[str, Any], int]] = []
+    ctx_workloads = context.get("workloads")
+    if isinstance(ctx_workloads, list):
+        for obj in ctx_workloads:
+            if not isinstance(obj, Mapping) or obj.get("kind") not in WORKLOAD_REPLICA_KINDS:
+                continue
+            raw_rep = (obj.get("spec") or {}).get("replicas", 1)
+            if not is_strict_int(raw_rep):
+                continue
+            ometa = obj.get("metadata") if isinstance(obj.get("metadata"), Mapping) else {}
+            ns = str(ometa.get("namespace") or "")
+            entry = (_pod_labels_of(obj), int(raw_rep))
+            ctx_by_ns.setdefault(ns, []).append(entry)
+            ctx_all.append(entry)
+    return by_root_ns, by_root, ctx_by_ns, ctx_all
 
 
 def _matching_replicas(
     pdb: Mapping[str, Any],
     objects: Sequence[Mapping[str, Any]],
     context: Mapping[str, Any],
+    *,
+    workload_index: Mapping[tuple[str, str], Sequence[tuple[Mapping[str, Any], int]]] | None = None,
+    workloads_by_root: Mapping[str, Sequence[tuple[Mapping[str, Any], int]]] | None = None,
+    ctx_by_ns: Mapping[str, Sequence[tuple[Mapping[str, Any], int]]] | None = None,
+    ctx_all: Sequence[tuple[Mapping[str, Any], int]] | None = None,
 ) -> list[int]:
     meta = pdb.get("metadata") if isinstance(pdb.get("metadata"), Mapping) else {}
     pdb_ns = str(meta.get("namespace") or "")
     pdb_name = str(meta.get("name") or "")
+    pdb_root = _source_root_of(pdb)
     selector = (pdb.get("spec") or {}).get("selector")
     replicas: list[int] = []
-    pool: list[Mapping[str, Any]] = list(objects)
-    ctx_workloads = context.get("workloads")
-    if isinstance(ctx_workloads, list):
-        pool.extend(w for w in ctx_workloads if isinstance(w, Mapping))
+    if workload_index is None:
+        workload_index, workloads_by_root, ctx_by_ns, ctx_all = _build_workload_index(objects, context)
     if isinstance(selector, Mapping) and selector:
-        for obj in pool:
-            if obj.get("kind") not in WORKLOAD_REPLICA_KINDS:
-                continue
-            ometa = obj.get("metadata") if isinstance(obj.get("metadata"), Mapping) else {}
-            if pdb_ns and str(ometa.get("namespace") or "") != pdb_ns:
-                continue
-            if _selector_matches(selector, _pod_labels_of(obj)):
-                raw_rep = (obj.get("spec") or {}).get("replicas", 1)
-                if is_strict_int(raw_rep):
-                    replicas.append(int(raw_rep))
+        if pdb_ns:
+            candidates: list[tuple[Mapping[str, Any], int]] = list(workload_index.get((pdb_root, pdb_ns), ()))
+            if ctx_by_ns:
+                candidates.extend(ctx_by_ns.get(pdb_ns, ()))
+        else:
+            candidates = list((workloads_by_root or {}).get(pdb_root, ()))
+            if ctx_all:
+                candidates.extend(ctx_all)
+        for labels, rep in candidates:
+            if _selector_matches(selector, labels):
+                replicas.append(rep)
     if not replicas:
         ctx_rep = context.get("replicas")
         if is_strict_int(ctx_rep):
@@ -836,6 +908,7 @@ def _eval_pdb_allows_disruption(
     pdbs = [obj for obj in objects if obj.get("kind") == "PodDisruptionBudget"]
     if not pdbs:
         return AssertionResult(name, VERDICT_PASS, "no PodDisruptionBudget objects in rendered output")
+    by_root_ns, by_root, ctx_by_ns, ctx_all = _build_workload_index(objects, context)
     failures: list[str] = []
     unknowns: list[str] = []
     for pdb in pdbs:
@@ -865,7 +938,15 @@ def _eval_pdb_allows_disruption(
         if pct == MAX_PERCENT:
             failures.append(f"{label} sets minAvailable=100%")
             continue
-        matched_replicas = _matching_replicas(pdb, objects, context)
+        matched_replicas = _matching_replicas(
+            pdb,
+            objects,
+            context,
+            workload_index=by_root_ns,
+            workloads_by_root=by_root,
+            ctx_by_ns=ctx_by_ns,
+            ctx_all=ctx_all,
+        )
         multi = [r for r in matched_replicas if r >= MIN_MULTI_REPLICA]
         if not multi:
             if not matched_replicas and (is_strict_int(raw_min) or pct is not None):
@@ -882,9 +963,9 @@ def _eval_pdb_allows_disruption(
             else:
                 unknowns.append(f"{label} has unreadable minAvailable={raw_min!r}")
     if failures:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(failures))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(failures))
     if unknowns:
-        return AssertionResult(name, VERDICT_UNKNOWN, "; ".join(unknowns))
+        return AssertionResult(name, VERDICT_UNKNOWN, _format_items(unknowns))
     return AssertionResult(name, VERDICT_PASS, f"all {len(pdbs)} PodDisruptionBudget(s) allow disruption")
 
 
@@ -931,9 +1012,9 @@ def _eval_autopilot_ratio(
                     f"(allowed 1:{min_ratio:g}..1:{max_ratio:g})"
                 )
     if failures:
-        return AssertionResult(name, VERDICT_FAIL, "; ".join(failures))
+        return AssertionResult(name, VERDICT_FAIL, _format_items(failures))
     if unknowns:
-        return AssertionResult(name, VERDICT_UNKNOWN, "; ".join(unknowns))
+        return AssertionResult(name, VERDICT_UNKNOWN, _format_items(unknowns))
     if checked == 0:
         return AssertionResult(name, VERDICT_UNKNOWN, "no containers found to check Autopilot ratio")
     return AssertionResult(name, VERDICT_PASS, f"{checked} container(s) within Autopilot 1:{min_ratio:g}..1:{max_ratio:g} ratio")
@@ -982,7 +1063,11 @@ def evaluate_invariant(
     evaluator = EVALUATORS.get(inv_type)
     if evaluator is None:
         return AssertionResult(name, VERDICT_UNKNOWN, f"unknown invariant type {inv_type!r}")
-    return evaluator(name, spec, rendered, receipts, ctx)
+    result = evaluator(name, spec, rendered, receipts, ctx)
+    capped = _cap_detail(result.detail)
+    if capped != result.detail:
+        return AssertionResult(result.name, result.status, capped)
+    return result
 
 
 def evaluate_all(

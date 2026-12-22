@@ -133,21 +133,21 @@ Generated from [`agents/chat/defaults/cron/jobs.json`](https://github.com/gke-la
 | `sa-role-watch` | Platform Agent | `25 * * * *` | Hourly at :25 | yes | `sa_role_watch.py` |
 | `leeway-watch` | Platform Agent | `30 8 * * *` | Daily 08:30 | yes | `leeway_watch.py` |
 | `chat-delivery-watch` | Platform Agent | `*/30 * * * *` | Every 30 minutes | yes | `chat_delivery_watch.py` |
-| `cert-and-secret-expiry` | Platform Agent | `15 6 * * *` | — | yes | Run the daily Certificate, ExternalSecret, and Webhook CA Expiry capability pack using the `impact-advisor`... |
-| `gitops-policy-health` | Platform Agent | `30 6 * * *` | — | yes | Run the daily GitOps, Policy, and Quota Health Audit capability pack using the `conformance-auditor` skill.... |
-| `storage-csi-guard` | Platform Agent | `45 6 * * *` | — | yes | Run the daily Storage and CSI Hygiene Audit capability pack using the `conformance-auditor` skill. Read the... |
-| `cve-advisory-triage` | Platform Agent | `0 7 * * *` | — | yes | Run the daily CVE and Security Bulletin Fleet Impact capability pack using the `impact-advisor` skill. Read... |
-| `kube-system-addon-guard` | Platform Agent | `10 8 * * *` | — | yes | Run the daily Kube-System Add-On Health and Ownership Guard capability pack using the `conformance-auditor`... |
-| `networking-hygiene-audit` | Platform Agent | `15 8 * * *` | — | yes | Run the daily Networking and Gateway API Hygiene Audit capability pack using the `conformance-auditor` skil... |
-| `golden-blueprint-drift` | Platform Agent | `5 7 * * 1` | — | yes | Run the weekly Golden Blueprint Drift Audit capability pack using the `conformance-auditor` skill. Read the... |
-| `backup-dr-readiness` | Platform Agent | `35 7 * * 1` | — | yes | Run the weekly Backup and Disaster Recovery Readiness Audit capability pack using the `conformance-auditor`... |
-| `observability-bill-shock` | Platform Agent | `0 9 * * 1` | — | yes | Run the weekly Observability Bill Shock Optimizer capability pack using the `economics-advisor` skill. Read... |
-| `working-set-rightsizing` | Platform Agent | `30 9 * * 1` | — | yes | Run the weekly Working-Set Workload Rightsizing capability pack using the `economics-advisor` skill. Read t... |
-| `extended-channel-and-cuds` | Platform Agent | `0 10 * * 1` | — | yes | Run the weekly Extended Release Channel and CUD Optimizer capability pack using the `economics-advisor` ski... |
-| `burst-aware-gpu-tpu-efficiency` | Platform Agent | `30 10 * * 1` | — | yes | Run the weekly Burst-Aware GPU and TPU Efficiency capability pack using the `economics-advisor` skill. Read... |
-| `maintenance-policy-precedence` | Platform Agent | `55 7 * * 1` | — | yes | Run the weekly Maintenance Policy Precedence capability pack using the `change-impact-reviewer` skill. Read... |
-| `ingress-to-gateway-migration` | Platform Agent | `25 8 * * 2` | — | yes | Run the weekly Ingress to Gateway API migration discovery pass using the `declarative-transformer` skill. R... |
-| `standard-to-autopilot-migration` | Platform Agent | `25 8 * * 3` | — | yes | Run the weekly Standard to Autopilot readiness discovery pass using the `declarative-transformer` skill. Re... |
+| `cert-and-secret-expiry` | Platform Agent | `12 1 * * *` | — | yes | Run the daily Certificate, ExternalSecret, and Webhook CA Expiry capability pack using the `impact-advisor`... |
+| `gitops-policy-health` | Platform Agent | `17 4 * * *` | — | yes | Run the daily GitOps, Policy, and Quota Health Audit capability pack using the `conformance-auditor` skill.... |
+| `storage-csi-guard` | Platform Agent | `17 14 * * *` | — | yes | Run the daily Storage and CSI Hygiene Audit capability pack using the `conformance-auditor` skill. Read the... |
+| `cve-advisory-triage` | Platform Agent | `12 11 * * *` | — | yes | Run the daily CVE and Security Bulletin Fleet Impact capability pack using the `impact-advisor` skill. Read... |
+| `kube-system-addon-guard` | Platform Agent | `12 17 * * *` | — | yes | Run the daily Kube-System Add-On Health and Ownership Guard capability pack using the `conformance-auditor`... |
+| `networking-hygiene-audit` | Platform Agent | `17 22 * * *` | — | yes | Run the daily Networking and Gateway API Hygiene Audit capability pack using the `conformance-auditor` skil... |
+| `golden-blueprint-drift` | Platform Agent | `42 12 * * 1` | — | yes | Run the weekly Golden Blueprint Drift Audit capability pack using the `conformance-auditor` skill. Read the... |
+| `backup-dr-readiness` | Platform Agent | `42 12 * * 2` | — | yes | Run the weekly Backup and Disaster Recovery Readiness Audit capability pack using the `conformance-auditor`... |
+| `observability-bill-shock` | Platform Agent | `42 12 * * 4` | — | yes | Run the weekly Observability Bill Shock Optimizer capability pack using the `economics-advisor` skill. Read... |
+| `working-set-rightsizing` | Platform Agent | `47 19 * * 4` | — | yes | Run the weekly Working-Set Workload Rightsizing capability pack using the `economics-advisor` skill. Read t... |
+| `extended-channel-and-cuds` | Platform Agent | `42 12 * * 5` | — | yes | Run the weekly Extended Release Channel and CUD Optimizer capability pack using the `economics-advisor` ski... |
+| `burst-aware-gpu-tpu-efficiency` | Platform Agent | `47 19 * * 5` | — | yes | Run the weekly Burst-Aware GPU and TPU Efficiency capability pack using the `economics-advisor` skill. Read... |
+| `maintenance-policy-precedence` | Platform Agent | `42 12 * * 3` | — | yes | Run the weekly Maintenance Policy Precedence capability pack using the `change-impact-reviewer` skill. Read... |
+| `ingress-to-gateway-migration` | Platform Agent | `47 19 * * 2` | — | yes | Run the weekly Ingress to Gateway API migration discovery pass using the `declarative-transformer` skill. R... |
+| `standard-to-autopilot-migration` | Platform Agent | `47 19 * * 3` | — | yes | Run the weekly Standard to Autopilot readiness discovery pass using the `declarative-transformer` skill. Re... |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-jobs -->

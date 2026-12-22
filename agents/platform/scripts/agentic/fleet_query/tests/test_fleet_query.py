@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import datetime
+import gzip
+import hashlib
 import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -70,8 +75,9 @@ class CacheTest(unittest.TestCase):
 
             cache.set(key, {"rows": [1, 2, 3]})
             self.assertEqual((True, {"rows": [1, 2, 3]}), cache.get(key))
-            # No stray temp files left behind.
-            self.assertEqual([f"{key}.json"], os.listdir(tmp))
+            # Sharded under 2-hex-char prefix with no stray temp files left behind.
+            self.assertEqual([key[:2]], os.listdir(tmp))
+            self.assertEqual([f"{key}.json"], os.listdir(Path(tmp) / key[:2]))
 
             now[0] = 1061.0
             self.assertEqual((False, None), cache.get(key))
@@ -402,8 +408,9 @@ class GcpQueryTest(unittest.TestCase):
             self.assertEqual({"clusters": [{"name": "c1", "location": "us-central1", "status": "RUNNING", "id": "1"}]}, res["data"])
             serialized = json.dumps(res)
             self.assertNotIn(sentinel_tok, serialized)
-            for fname in os.listdir(tmp):
-                self.assertNotIn(sentinel_tok, (Path(tmp) / fname).read_text(encoding="utf-8"))
+            for fpath in Path(tmp).rglob("*"):
+                if fpath.is_file():
+                    self.assertNotIn(sentinel_tok, fpath.read_text(encoding="utf-8"))
 
     def test_broker_mode_and_logging_entries_list_post(self):
         posted: list[tuple[str, object]] = []
@@ -842,6 +849,706 @@ class CliExitCodeTest(unittest.TestCase):
         self.assertEqual(res["status"], "ok")
         self.assertEqual(len(res["result"]["parts"]), 2)
         self.assertEqual(res["result"]["ids"], ["GCP-2"])
+
+
+class ScalePhase1Test(unittest.TestCase):
+    def test_cache_sharding_flat_fallback_fsync_and_prune(self):
+        now = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            flat_cache = FileTTLCache(tmp, default_ttl_seconds=60.0, sharded=False, clock=lambda: now[0])
+            k_flat = flat_cache.make_key("ns", {"id": "legacy"})
+            flat_cache.set(k_flat, {"legacy": True})
+            self.assertTrue((Path(tmp) / f"{k_flat}.json").is_file())
+
+            with mock.patch("os.fsync") as mock_fsync:
+                sharded = FileTTLCache(tmp, default_ttl_seconds=60.0, fsync=False, sharded=True, clock=lambda: now[0])
+                # Reads existing flat file via fallback.
+                self.assertEqual((True, {"legacy": True}), sharded.get(k_flat))
+                # Writing migrates to sharded path without fsync and removes stale flat file.
+                sharded.set(k_flat, {"legacy": False})
+                self.assertFalse(mock_fsync.called)
+                self.assertTrue((Path(tmp) / k_flat[:2] / f"{k_flat}.json").is_file())
+                self.assertFalse((Path(tmp) / f"{k_flat}.json").exists())
+                self.assertEqual((True, {"legacy": False}), sharded.get(k_flat))
+
+            with mock.patch("os.fsync") as mock_fsync:
+                synced = FileTTLCache(tmp, default_ttl_seconds=60.0, fsync=True, clock=lambda: now[0])
+                synced.set(synced.make_key("ns", {"id": "sync"}), {"ok": 1})
+                self.assertTrue(mock_fsync.called)
+
+        # Prune evicts expired entries first, then oldest mtime, for max_entries and max_bytes.
+        now = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = FileTTLCache(tmp, default_ttl_seconds=100.0, max_entries=2, clock=lambda: now[0])
+            k_exp = cache.make_key("ns", {"i": 0})
+            k_old = cache.make_key("ns", {"i": 1})
+            k_mid = cache.make_key("ns", {"i": 2})
+            k_new = cache.make_key("ns", {"i": 3})
+            cache.set(k_exp, "expired", ttl_seconds=10.0)
+            cache.set(k_old, "old", ttl_seconds=500.0)
+            # Advance past k_exp TTL before adding k_mid, k_new.
+            now[0] = 1050.0
+            cache.set(k_mid, "mid", ttl_seconds=500.0)
+            cache.set(k_new, "new", ttl_seconds=500.0)
+            # Set explicit mtimes so k_old is strictly oldest.
+            for key, mtime in ((k_old, 100.0), (k_mid, 200.0), (k_new, 300.0)):
+                p = Path(tmp) / key[:2] / f"{key}.json"
+                if p.is_file():
+                    os.utime(p, (mtime, mtime))
+            cache.prune()
+            self.assertEqual((False, None), cache.get(k_exp))
+            self.assertEqual((False, None), cache.get(k_old))
+            self.assertEqual((True, "mid"), cache.get(k_mid))
+            self.assertEqual((True, "new"), cache.get(k_new))
+            # Empty shard directories cleaned up (only k_mid/k_new shard dirs remain).
+            self.assertEqual(set(os.listdir(tmp)), {k_mid[:2], k_new[:2]})
+
+        # max_bytes eviction.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = FileTTLCache(tmp, default_ttl_seconds=300.0, max_entries=100, max_bytes=300)
+            k1 = cache.make_key("b", 1)
+            k2 = cache.make_key("b", 2)
+            cache.set(k1, "x" * 180)
+            cache.set(k2, "y" * 180)
+            os.utime(Path(tmp) / k1[:2] / f"{k1}.json", (10.0, 10.0))
+            os.utime(Path(tmp) / k2[:2] / f"{k2}.json", (20.0, 20.0))
+            removed = cache.prune()
+            self.assertGreaterEqual(removed, 1)
+            self.assertEqual((False, None), cache.get(k1))
+            self.assertEqual((True, "y" * 180), cache.get(k2))
+
+    def test_discovery_load_clusters_file_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            # Newline-delimited with comments and blanks.
+            nl = tp / "clusters.txt"
+            nl.write_text("# comment\n\nctx-1\nproj-a/us-central1/c1\nctx-1\n", encoding="utf-8")
+            got_nl = discovery.load_clusters_file(str(nl))
+            self.assertEqual(["ctx-1", "gke_proj-a_us-central1_c1"], [t.context for t in got_nl])
+
+            # JSON list of strings and objects with labels.
+            jl = tp / "clusters.json"
+            jl.write_text(
+                json.dumps([
+                    "ctx-str",
+                    {"projectId": "proj-b", "location": "us-east1-b", "clusterName": "c2", "labels": {"env": "prod"}},
+                    {"context": "ctx-obj", "project": "proj-c", "resourceLabels": {"tier": "core"}},
+                ]),
+                encoding="utf-8",
+            )
+            got_jl = discovery.load_clusters_file(str(jl))
+            self.assertEqual(["ctx-str", "gke_proj-b_us-east1-b_c2", "ctx-obj"], [t.context for t in got_jl])
+            self.assertEqual((("env", "prod"),), got_jl[1].labels)
+            self.assertEqual((("tier", "core"),), got_jl[2].labels)
+
+            # scope-clusters.json.gz
+            gz = tp / "scope-clusters.json.gz"
+            gz_payload = {
+                "proj-a": {"at": "2026-12-20T00:00:00Z", "clusters": [["us-central1", "c1"]]},
+                "proj-b": {"at": "2026-12-20T00:00:00Z", "clusters": [["europe-west1", "c9"]]},
+            }
+            gz.write_bytes(gzip.compress(json.dumps(gz_payload).encode("utf-8")))
+            got_gz = discovery.load_clusters_file(str(gz))
+            self.assertEqual(
+                ["gke_proj-a_us-central1_c1", "gke_proj-b_europe-west1_c9"],
+                [t.context for t in got_gz],
+            )
+
+            # Stdin '-'
+            fake_stdin = SimpleNamespace(buffer=io.BytesIO(b"stdin-ctx-1\nstdin-ctx-2\n"))
+            with mock.patch("sys.stdin", fake_stdin):
+                got_stdin = discovery.load_clusters_file("-")
+            self.assertEqual(["stdin-ctx-1", "stdin-ctx-2"], [t.context for t in got_stdin])
+
+    def test_discovery_scope_filter_shard_paginate_and_projects(self):
+        import fleet_scope_targets
+
+        fake_scope = fleet_scope_targets.ScopeClusters(
+            source=fleet_scope_targets.SOURCE_RESOLVED_SCOPE,
+            projects=(
+                fleet_scope_targets.ProjectClusters("proj-a", fleet_scope_targets.STATUS_LISTED, (("proj-a", "us-central1", "c1"),)),
+                fleet_scope_targets.ProjectClusters("proj-b", fleet_scope_targets.STATUS_UNREAD, None, reason="denied"),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            scope_path = Path(tmp) / "resolved-scope.json"
+            scope_path.write_text("{}", encoding="utf-8")
+            with mock.patch.object(fleet_scope_targets, "list_scope_clusters", return_value=fake_scope) as m_list:
+                targets = discovery.discover_scope_targets(scope_file=str(scope_path))
+                self.assertTrue(m_list.called)
+            self.assertEqual(["gke_proj-a_us-central1_c1"], [t.context for t in targets])
+
+        sample_targets = [
+            discovery.ClusterTarget("a", "gke_foo_us-central1-a_prod-1", "foo", "us-central1-a", "prod-1", (("env", "prod"),)),
+            discovery.ClusterTarget("b", "gke_foo_us-east1_dev-1", "foo", "us-east1", "dev-1", (("env", "dev"),)),
+            discovery.ClusterTarget("c", "gke_bar_us-central1_prod-2", "bar", "us-central1", "prod-2", (("env", "prod"),)),
+        ]
+        filtered = discovery.filter_targets(sample_targets, clusters_matching=("*prod*",), cohort="project=foo,region=us-central1,env=prod")
+        self.assertEqual(["gke_foo_us-central1-a_prod-1"], [t.context for t in filtered])
+        with self.assertRaises(InvalidQueryError):
+            discovery.filter_targets(sample_targets, cohort="noequals")
+
+        # Deterministic disjoint sharding.
+        many = [discovery.parse_context_name(f"ctx-{i:04d}") for i in range(100)]
+        shards = [discovery.shard_targets(many, f"{k}/5") for k in range(5)]
+        self.assertEqual(shards[0], discovery.shard_targets(many, "0/5"))
+        all_sharded = [t.context for s in shards for t in s]
+        self.assertEqual(100, len(all_sharded))
+        self.assertEqual(100, len(set(all_sharded)))
+        for bad in ("5/5", "-1/3", "0/0", "bad"):
+            with self.assertRaises(InvalidQueryError):
+                discovery.shard_targets(many, bad)
+
+        # Pagination over sorted contexts.
+        unsorted = list(reversed(many[:11]))
+        seen: list[str] = []
+        cursor = ""
+        pages = 0
+        while True:
+            page, cursor = discovery.paginate_targets(unsorted, cursor=cursor, page_clusters=4)
+            seen.extend(t.context for t in page)
+            pages += 1
+            if not cursor:
+                break
+        self.assertEqual(3, pages)
+        self.assertEqual([f"ctx-{i:04d}" for i in range(11)], seen)
+
+        # Multi-project discovery with per-project cache and partial failure.
+        calls: list[str] = []
+        fail_b = [True]
+
+        def runner(argv, timeout):
+            proj = [a.split("=", 1)[1] for a in argv if a.startswith("--project=")][0]
+            calls.append(proj)
+            if proj == "proj-b" and fail_b[0]:
+                return 1, b"", b"permission denied", 2
+            return _ok_json([{"name": f"{proj}-c1", "location": "us-central1"}])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inc1, exc1, rec1, err1 = discovery.discover_projects_clusters(
+                ["proj-a", "proj-b"], exclude=["proj-a/us-central1/proj-a-c1"], max_workers=2, cache_dir=tmp, runner=runner
+            )
+            self.assertEqual([], inc1)
+            self.assertEqual(["proj-a/us-central1/proj-a-c1"], exc1)
+            self.assertEqual(1, len(err1))
+            self.assertEqual("proj-b", err1[0]["project"])
+
+            fail_b[0] = False
+            calls.clear()
+            inc2, exc2, _rec2, err2 = discovery.discover_projects_clusters(
+                ["proj-a", "proj-b"], max_workers=2, cache_dir=tmp, runner=runner
+            )
+            self.assertEqual(["proj-b"], calls)
+            self.assertEqual([], err2)
+            self.assertEqual([], exc2)
+            self.assertEqual(["gke_proj-a_us-central1_proj-a-c1", "gke_proj-b_us-central1_proj-b-c1"], [t.context for t in inc2])
+
+    def test_k8s_per_cluster_cache_resource_cache_and_404_fallback(self):
+        fail_b = [True]
+        pod_calls: list[str] = []
+        disc_calls: list[str] = []
+
+        def runner(argv, timeout):
+            ctx = argv[1].split("=", 1)[1]
+            if "api-resources" in argv:
+                disc_calls.append(ctx)
+                if ctx == "ctx-old":
+                    return 0, b"widgets wdg example.io/v1beta1 true Widget\n", b"", 1
+                return 0, b"widgets wdg example.io/v1alpha1 true Widget\n", b"", 1
+            pod_calls.append(f"{ctx}:{argv[-1]}")
+            if ctx == "ctx-b" and fail_b[0]:
+                return 1, b"", b"boom", 1
+            if ctx == "ctx-old" and "v1alpha1" in argv[-1]:
+                return 1, b"", b"Error from server (NotFound): 404 the server could not find the requested resource", 1
+            return _ok_json({"kind": "WidgetList", "items": [{"metadata": {"name": f"w-{ctx}"}}]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = query_k8s(
+                resource="widgets",
+                contexts=["ctx-a", "ctx-b"],
+                field_selector="metadata.name!=skip",
+                resource_version="0",
+                max_workers=1,
+                cache_dir=tmp,
+                runner=runner,
+            )
+            self.assertEqual(1, r1["clusters_succeeded"])
+            self.assertEqual(1, r1["clusters_failed"])
+            # api-resources cached after ctx-a, not repeated for ctx-b.
+            self.assertEqual(["ctx-a"], disc_calls)
+            self.assertIn("fieldSelector=", pod_calls[0])
+            self.assertIn("resourceVersion=0", pod_calls[0])
+
+            # Second run hits per-cluster cache for ctx-a and only queries ctx-b.
+            fail_b[0] = False
+            pod_calls.clear()
+            disc_calls.clear()
+            r2 = query_k8s(
+                resource="widgets",
+                contexts=["ctx-a", "ctx-b"],
+                field_selector="metadata.name!=skip",
+                resource_version="0",
+                max_workers=1,
+                cache_dir=tmp,
+                runner=runner,
+            )
+            self.assertEqual(2, r2["clusters_succeeded"])
+            self.assertEqual(1, r2["aggregates"]["cache_hits"])
+            self.assertEqual(1, r2["aggregates"]["cache_misses"])
+            self.assertEqual([], disc_calls)
+            self.assertEqual(1, len(pod_calls))
+            self.assertTrue(pod_calls[0].startswith("ctx-b:"))
+
+            # Third cluster with v1beta1 hits cached v1alpha1 -> 404 -> falls back to per-cluster discovery.
+            r3 = query_k8s(resource="widgets", contexts=["ctx-old"], cache_dir=tmp, runner=runner)
+            self.assertEqual(1, r3["clusters_succeeded"])
+            self.assertEqual(["ctx-old"], disc_calls)
+            self.assertEqual("w-ctx-old", r3["rows"][0]["name"])
+
+    def test_k8s_broker_workers_retries_410_circuit_breaker_and_timeout(self):
+        import broker_admission
+
+        self.assertEqual(0, k8s.DEFAULT_MAX_WORKERS)
+        self.assertEqual(8, k8s.resolve_max_workers(0, environ={}))
+        self.assertEqual(k8s.MAX_MAX_WORKERS, k8s.resolve_max_workers(999, environ={}))
+        with mock.patch.object(broker_admission, "sweep_width", return_value=5):
+            self.assertEqual(5, k8s.resolve_max_workers(0, environ={"CREDENTIAL_PROXY_URL": "http://broker:8080"}))
+
+        # Retries on 503 and 410 page loop restart (without duplicating page 1 rows).
+        attempts = [0]
+        sleeps: list[float] = []
+
+        def retry_runner(argv, timeout):
+            attempts[0] += 1
+            raw = argv[-1]
+            if attempts[0] == 1:
+                return 1, b"", b"HTTP 503 ServiceUnavailable", 1
+            if "continue=p2" not in raw:
+                return _ok_json({"kind": "PodList", "metadata": {"continue": "p2"}, "items": [{"metadata": {"name": "a"}}]})
+            if attempts[0] == 3:
+                return 1, b"", b"Error from server (Expired): 410 too old to display", 1
+            return _ok_json({"kind": "PodList", "metadata": {}, "items": [{"metadata": {"name": "b"}}]})
+
+        res = query_k8s(
+            resource="pods",
+            contexts=["ctx-1"],
+            resource_version="0",
+            max_retries=2,
+            sleep_fn=sleeps.append,
+            runner=retry_runner,
+        )
+        self.assertEqual(1, res["clusters_succeeded"])
+        self.assertEqual(["a", "b"], [r["name"] for r in res["rows"]])
+        self.assertEqual(2, res["items_scanned"])
+        self.assertEqual(2, len(sleeps))
+
+        # Circuit breaker after 10 consecutive 429s marks remaining deferred and emits next_cursor.
+        cb_calls: list[str] = []
+
+        def cb_runner(argv, timeout):
+            ctx = argv[1].split("=", 1)[1]
+            cb_calls.append(ctx)
+            return 1, b"", b"429 TooManyRequests RESOURCE_PRESSURE", 1
+
+        ctxs = [f"ctx-{i:02d}" for i in range(15)]
+        cb_res = query_k8s(resource="pods", contexts=ctxs, max_workers=1, max_retries=0, runner=cb_runner)
+        self.assertEqual(10, len(cb_calls))
+        self.assertEqual(10, cb_res["clusters_failed"])
+        self.assertEqual(5, cb_res["clusters_deferred"])
+        self.assertTrue(cb_res["circuit_breaker_tripped"])
+        self.assertEqual("ctx-09", cb_res["next_cursor"])
+
+        # Total timeout marks remaining deferred.
+        fake_now = [100.0]
+
+        def slow_clock_runner(argv, timeout):
+            fake_now[0] += 5.0
+            return _ok_json({"kind": "PodList", "items": []})
+
+        to_res = query_k8s(
+            resource="pods",
+            contexts=["ctx-0", "ctx-1", "ctx-2"],
+            max_workers=1,
+            total_timeout_seconds=4.0,
+            clock=lambda: fake_now[0],
+            runner=slow_clock_runner,
+        )
+        self.assertEqual(1, to_res["clusters_succeeded"])
+        self.assertEqual(2, to_res["clusters_deferred"])
+        self.assertTrue(to_res["deadline_exceeded"])
+        self.assertEqual("ctx-0", to_res["next_cursor"])
+
+    def test_k8s_preparsed_predicates_reduction_receipts_and_cli_bounds(self):
+        preds = k8s.parse_predicates(["status.restarts>=3", "metadata.labels.env in prod,stage", "metadata.name contains web"])
+        item = {"metadata": {"name": "web-1", "labels": {"env": "prod"}}, "status": {"restarts": 5}}
+        with mock.patch.object(k8s, "_parse_scalar_literal", side_effect=AssertionError("must not re-parse")), \
+             mock.patch.object(k8s, "_parse_list_literal", side_effect=AssertionError("must not re-parse")):
+            self.assertTrue(all(k8s.evaluate_predicate(p, item, {}) for p in preds))
+
+        # row_limit_reached vs api_truncated.
+        def runner_complete(argv, timeout):
+            ctx = argv[1].split("=", 1)[1]
+            if ctx == "ctx-empty":
+                return _ok_json({"kind": "PodList", "items": []})
+            return _ok_json({
+                "kind": "PodList",
+                "items": [{"metadata": {"name": f"{ctx}-{i}", "labels": {"g": f"g{i}"}}} for i in range(4)],
+            })
+
+        lim = query_k8s(resource="pods", contexts=["ctx-a", "ctx-b"], limit=3, runner=runner_complete)
+        self.assertEqual(3, len(lim["rows"]))
+        self.assertTrue(lim["row_limit_reached"])
+        self.assertFalse(lim["api_truncated"])
+        self.assertFalse(lim["truncated"])
+
+        # Balanced deterministic sample across matching clusters.
+        samp = query_k8s(resource="pods", contexts=["ctx-b", "ctx-a", "ctx-empty"], sample=4, runner=runner_complete)
+        self.assertEqual(["ctx-a", "ctx-b", "ctx-a", "ctx-b"], [r["cluster"] for r in samp["rows"]])
+        self.assertTrue(samp["row_limit_reached"])
+        self.assertFalse(samp["truncated"])
+
+        # Summary & count & receipt_summary & receipts-out & auto-omit > 100 receipts.
+        many_ctxs = [f"c-{i:03d}" for i in range(105)]
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_file = Path(tmp) / "receipts.json"
+            sum_res = query_k8s(
+                resource="pods",
+                contexts=many_ctxs,
+                group_by="metadata.labels.g",
+                summary=True,
+                receipts_out=str(rec_file),
+                runner=runner_complete,
+            )
+            self.assertNotIn("rows", sum_res)
+            self.assertNotIn("receipts", sum_res)
+            self.assertTrue(sum_res["receipts_omitted"])
+            self.assertEqual(105, sum_res["receipt_summary"]["count"])
+            self.assertEqual(105, sum_res["receipt_summary"]["ok"])
+            self.assertEqual(0, sum_res["receipt_summary"]["failed"])
+            self.assertEqual(64, len(sum_res["receipt_summary"]["sha256"]))
+            self.assertEqual(105, len(json.loads(rec_file.read_text(encoding="utf-8"))))
+            # Default top=50 in summary mode.
+            self.assertEqual(50, len(sum_res["aggregates"]["by_cluster"]))
+            self.assertTrue(sum_res["aggregates"]["by_cluster_truncated"])
+
+            cnt_res = query_k8s(resource="pods", contexts=["ctx-a"], group_by="metadata.labels.g", count=True, runner=runner_complete)
+            self.assertNotIn("by_cluster", cnt_res["aggregates"])
+            self.assertEqual(4, cnt_res["aggregates"]["total"])
+            self.assertIn("by_group", cnt_res["aggregates"])
+
+            nz_res = query_k8s(resource="pods", contexts=["ctx-a", "ctx-empty"], only_nonzero=True, runner=runner_complete)
+            self.assertEqual({"ctx-a": 4}, nz_res["aggregates"]["by_cluster"])
+
+            # >100 receipts omitted by default even without --summary; included with --include-receipts.
+            big_res = query_k8s(resource="pods", contexts=many_ctxs, limit=1, runner=runner_complete)
+            self.assertNotIn("receipts", big_res)
+            inc_res = query_k8s(resource="pods", contexts=many_ctxs, limit=1, include_receipts=True, runner=runner_complete)
+            self.assertEqual(105, len(inc_res["receipts"]))
+
+            # CLI --out, --max-output-bytes, and auto-compact.
+            out_file = Path(tmp) / "full.json"
+            with mock.patch(
+                "agentic.fleet_query.cli.query_k8s",
+                side_effect=lambda **kw: query_k8s(**{**kw, "runner": runner_complete}),
+            ) as w_qk:
+                code, stdout, stderr = _run_cli([
+                    "k8s", "--resource", "pods", "--contexts", ",".join(many_ctxs[:55]),
+                    "--out", str(out_file),
+                ])
+                self.assertEqual(EXIT_OK, code, stdout + stderr)
+                self.assertTrue(w_qk.call_args.kwargs["auto_total_timeout"])
+            parsed_out = json.loads(stdout)
+            self.assertEqual(1, len(stdout.strip().splitlines()))
+            self.assertNotIn("rows", parsed_out)
+            self.assertEqual(str(out_file), parsed_out["output_file"])
+            self.assertEqual(hashlib.sha256(out_file.read_bytes()).hexdigest(), parsed_out["output_sha256"])
+
+            # --clusters-file + --cohort + --shard + --page-clusters via CLI.
+            cf = Path(tmp) / "fleet.txt"
+            cf.write_text("\n".join(f"proj-a/us-central1/c{i:02d}" for i in range(10)) + "\n", encoding="utf-8")
+            with mock.patch(
+                "agentic.fleet_query.cli.query_k8s",
+                side_effect=lambda **kw: query_k8s(**{**kw, "runner": runner_complete}),
+            ):
+                code, stdout, stderr = _run_cli([
+                    "k8s", "--resource", "pods", "--clusters-file", str(cf),
+                    "--cohort", "project=proj-a,region=us-central1",
+                    "--page-clusters", "3", "--summary",
+                ])
+            self.assertEqual(EXIT_OK, code, stdout + stderr)
+            paged_cli = json.loads(stdout)
+            self.assertEqual(3, paged_cli["clusters_total"])
+            self.assertTrue(paged_cli["next_cursor"])
+
+            # Summary and limited per-cluster cache entries do not poison full reads.
+            cdir = Path(tmp) / "iso-cache"
+            s_only = query_k8s(resource="pods", contexts=["ctx-a"], summary=True, cache_dir=str(cdir), runner=runner_complete)
+            self.assertNotIn("rows", s_only)
+            l_only = query_k8s(resource="pods", contexts=["ctx-a"], limit=1, cache_dir=str(cdir), runner=runner_complete)
+            self.assertEqual(1, len(l_only["rows"]))
+            full_after = query_k8s(resource="pods", contexts=["ctx-a"], cache_dir=str(cdir), runner=runner_complete)
+            self.assertEqual(4, len(full_after["rows"]))
+
+            # --max-output-bytes truncates stdout rows with guidance.
+            def big_row_runner(argv, timeout):
+                return _ok_json({"kind": "PodList", "items": [{"metadata": {"name": f"pod-{i}-" + "x" * 100}} for i in range(50)]})
+
+            with mock.patch("agentic.fleet_query.cli.query_k8s", side_effect=lambda **kw: query_k8s(**{**kw, "runner": big_row_runner})):
+                code, stdout, stderr = _run_cli([
+                    "k8s", "--resource", "pods", "--contexts", "ctx-a", "--max-output-bytes", "1024",
+                ])
+            self.assertEqual(EXIT_OK, code, stderr)
+            self.assertLessEqual(len(stdout.encode("utf-8")), 1024)
+            trunc = json.loads(stdout)
+            self.assertNotIn("rows", trunc)
+            self.assertTrue(trunc["output_truncated"])
+            self.assertIn("output_guidance", trunc)
+
+    def test_gcp_projects_pagination_size_cap_retry_and_adc_cache(self):
+        gcp.clear_adc_token_cache()
+        self.assertEqual(16 * 1024 * 1024, gcp.MAX_RESPONSE_BYTES)
+
+        # ADC token 45-min TTL cache.
+        token_calls = [0]
+        now = [100.0]
+
+        def tok_runner(argv, timeout):
+            token_calls[0] += 1
+            return 0, f"tok-{token_calls[0]}".encode("utf-8"), b"", 1
+
+        seen_auth: list[str] = []
+
+        class OkSession:
+            def get(self, url, *, headers, timeout, allow_redirects, stream=True):
+                seen_auth.append(headers["Authorization"])
+                return SimpleNamespace(status_code=200, iter_content=lambda chunk_size: [b'{"services":[]}'])
+
+        for _ in range(2):
+            query_gcp(
+                path="cloudbilling.googleapis.com/v1/services",
+                auth_mode="adc",
+                runner=tok_runner,
+                adc_session_factory=OkSession,
+                clock=lambda: now[0],
+            )
+        self.assertEqual(1, token_calls[0])
+        now[0] += 46 * 60.0
+        query_gcp(
+            path="cloudbilling.googleapis.com/v1/services",
+            auth_mode="adc",
+            runner=tok_runner,
+            adc_session_factory=OkSession,
+            clock=lambda: now[0],
+        )
+        self.assertEqual(2, token_calls[0])
+
+        # Streaming MAX_RESPONSE_BYTES cap.
+        chunks_read = [0]
+
+        def huge_iter(chunk_size):
+            for _ in range(10):
+                chunks_read[0] += 1
+                yield b"x" * 1024
+
+        with mock.patch.object(gcp, "MAX_RESPONSE_BYTES", 2500):
+            with self.assertRaises(gcp.FleetQueryError):
+                query_gcp(
+                    path="cloudbilling.googleapis.com/v1/services",
+                    auth_mode="broker",
+                    environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+                    broker_session_factory=lambda: SimpleNamespace(
+                        get=lambda url, timeout: SimpleNamespace(status_code=200, iter_content=huge_iter)
+                    ),
+                )
+        self.assertEqual(3, chunks_read[0])
+
+        # Retry on 429/503 + GET pagination with max_items.
+        req_count = [0]
+        sleeps: list[float] = []
+
+        class PageSession:
+            def get(self, url, timeout):
+                req_count[0] += 1
+                if req_count[0] == 1:
+                    return SimpleNamespace(status_code=429, headers={"Retry-After": "0.1"}, content=b"{}")
+                if "pageToken=t2" in url:
+                    return SimpleNamespace(status_code=200, content=b'{"services":[{"id":"3"},{"id":"4"}],"nextPageToken":"t3"}')
+                return SimpleNamespace(status_code=200, content=b'{"services":[{"id":"1"},{"id":"2"}],"nextPageToken":"t2"}')
+
+        paged = query_gcp(
+            path="cloudbilling.googleapis.com/v1/services",
+            paginate=True,
+            max_pages=5,
+            max_items=3,
+            auth_mode="broker",
+            environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+            broker_session_factory=PageSession,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual([{"id": "1"}, {"id": "2"}, {"id": "3"}], paged["data"]["services"])
+        self.assertTrue(paged["truncated"])
+        self.assertEqual(2, paged["pages_fetched"])
+        self.assertEqual(1, len(sleeps))
+
+        # Multi-project fan-out expanding {project}.
+        with tempfile.TemporaryDirectory() as tmp:
+            pfile = Path(tmp) / "projects.txt"
+            pfile.write_text("proj-a\nproj-b\n", encoding="utf-8")
+
+            class MultiSession:
+                def get(self, url, timeout):
+                    if "proj-b" in url:
+                        return SimpleNamespace(status_code=403, content=b'{"error":"denied"}')
+                    return SimpleNamespace(status_code=200, content=b'{"sinks":[{"name":"s1"}]}')
+
+            multi = query_gcp(
+                path="logging.googleapis.com/v2/projects/{project}/sinks",
+                projects_file=str(pfile),
+                max_workers=2,
+                auth_mode="broker",
+                environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+                broker_session_factory=MultiSession,
+            )
+            self.assertEqual(2, multi["projects_total"])
+            self.assertEqual(1, multi["projects_succeeded"])
+            self.assertEqual(1, multi["projects_failed"])
+            self.assertEqual(200, multi["status_code"])
+            self.assertEqual([{"name": "s1"}], multi["results"]["proj-a"]["data"]["sinks"])
+
+    def test_pricing_shared_sku_and_compact_region_cache(self):
+        import cloud_billing_pricing as cbp
+
+        skus = [
+            *cbp.build_reference_skus_for_region("us-central1"),
+            *cbp.build_reference_skus_for_region("europe-west1"),
+        ]
+        fetch_calls = [0]
+
+        def fake_fetch(session, service_id):
+            fetch_calls[0] += 1
+            return skus if service_id == cbp.COMPUTE_ENGINE_SERVICE_ID else []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cbp, "resolve_catalog_service_ids", return_value=(cbp.COMPUTE_ENGINE_SERVICE_ID, cbp.KUBERNETES_ENGINE_SERVICE_ID)), \
+                 mock.patch.object(cbp, "fetch_service_skus", side_effect=fake_fetch):
+                r1 = estimate_price(cpu_cores=2, memory_gib=8, region="us-central1", cache_dir=tmp, session=object())
+            self.assertEqual(2, fetch_calls[0])
+            self.assertEqual(cbp.PRICING_SOURCE_CATALOG_LIVE, r1["source"])
+
+            # Second region reuses the single shared SKU cache with zero live calls.
+            with mock.patch.object(cbp, "fetch_service_skus", side_effect=AssertionError("should use shared SKU cache")):
+                r2 = estimate_price(cpu_cores=2, memory_gib=8, region="europe-west1", cache_dir=tmp)
+            self.assertEqual(cbp.PRICING_SOURCE_CATALOG_LIVE, r2["source"])
+            self.assertGreater(r2["monthly_usd"], r1["monthly_usd"])
+
+            # Verify exactly 3 cache files: 1 shared SKU file + 2 compact region rate files.
+            cache_files = sorted(p for p in Path(tmp).rglob("*.json") if p.is_file())
+            self.assertEqual(3, len(cache_files))
+            sku_files = [p for p in cache_files if '"skus"' in p.read_text(encoding="utf-8")]
+            self.assertEqual(1, len(sku_files))
+
+            # Third call to us-central1 hits the compact region cache without calling extract_catalog_rates.
+            with mock.patch.object(cbp, "extract_catalog_rates", side_effect=AssertionError("should hit region rate cache")):
+                r3 = estimate_price(cpu_cores=2, memory_gib=8, region="us-central1", cache_dir=tmp)
+            self.assertEqual(r1["monthly_usd"], r3["monthly_usd"])
+
+    def test_analyzer_and_knowledge_scale_bounds(self):
+        self.assertEqual(262_144, analyzer.DEFAULT_MAX_OUTPUT_BYTES)
+        self.assertEqual(512 * 1024 * 1024, analyzer.CHILD_MEMORY_LIMIT_BYTES)
+        self.assertEqual(100 * 1024 * 1024, knowledge.MAX_LOCAL_SCHEMA_BYTES)
+        self.assertEqual(20 * 1024 * 1024, knowledge.MAX_KNOWLEDGE_BYTES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "huge.json"
+            big.write_text("{}", encoding="utf-8")
+            fake_stat = SimpleNamespace(st_size=analyzer.MAX_INPUT_BYTES + 1, st_mode=0o100644)
+            with mock.patch.object(Path, "stat", return_value=fake_stat), \
+                 mock.patch.object(Path, "open", side_effect=AssertionError("must stat before reading")):
+                with self.assertRaises(InvalidQueryError):
+                    analyzer.load_input_arg(str(big))
+
+            # tf-schema filters resource_schemas keys before _walk_tf_block when --query is set.
+            tf = Path(tmp) / "schema.json"
+            tf.write_text(json.dumps({
+                "format_version": "1.0",
+                "provider_schemas": {
+                    "registry.terraform.io/hashicorp/google": {
+                        "resource_schemas": {
+                            "google_container_cluster": {"block": {"attributes": {"name": {"type": "string", "force_new": True}}}},
+                            "google_compute_instance": {"block": {"attributes": {"zone": {"type": "string"}}}},
+                            "google_storage_bucket": {"block": {"attributes": {"name": {"type": "string"}}}},
+                        }
+                    }
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(knowledge, "_walk_tf_block", wraps=knowledge._walk_tf_block) as w_walk:
+                res = query_knowledge(kind="tf-schema", input_file=str(tf), query="google_container_cluster")
+            self.assertEqual(1, res["count"])
+            self.assertEqual(1, w_walk.call_count)
+
+            # tf-schema allows up to 100 MiB (above 20 MiB remote cap) when reading local --input.
+            with mock.patch.object(knowledge, "MAX_KNOWLEDGE_BYTES", 10):
+                ok_tf = query_knowledge(kind="tf-schema", input_file=str(tf), query="google_container_cluster")
+                self.assertEqual(1, ok_tf["count"])
+                with self.assertRaises(InvalidQueryError):
+                    query_knowledge(kind="bulletin", input_file=str(tf))
+
+    def test_blueprint_scale_diff_and_summarize_diff(self):
+        from agentic.capabilities import blueprint
+
+        self.assertEqual(64 * 1024 * 1024, blueprint.MAX_FACTS_FILE_BYTES)
+        bp, errs = blueprint.validate_blueprint_data({
+            "schema": "kube-agents.blueprint/v1",
+            "defaults": {f"f{i}": "ok" for i in range(20)},
+            "cohorts": [
+                {"name": f"c{c}", "match": {"env": f"env{c}"}, "set": {"f0": f"val{c}"}}
+                for c in range(10)
+            ],
+        })
+        self.assertEqual([], errs)
+        intent, ierrs = blueprint.validate_intent_data({
+            "exceptions": [
+                {
+                    "id": f"e{e}",
+                    "clusters": [f"gke_p_us-central1_cluster-{e:04d}"],
+                    "field": f"f{e % 20}",
+                    "reason": "approved",
+                    "expires_at": "2030-01-01",
+                }
+                for e in range(200)
+            ]
+        })
+        self.assertEqual([], ierrs)
+        facts = []
+        for i in range(2000):
+            c = i % 10
+            row = {
+                "name": f"gke_p_us-central1-a_cluster-{i:04d}" if i % 2 == 0 else f"short-{i:04d}",
+                "location": "us-central1-a" if i % 2 == 0 else "europe-west1-b",
+                "env": f"env{c}",
+                "f0": "drift" if i % 25 == 0 else f"val{c}",
+            }
+            for f in range(1, 20):
+                row[f"f{f}"] = "ok"
+            facts.append(row)
+
+        now = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
+        started = time.monotonic()
+        report = blueprint.diff_blueprint(bp, facts, intent=intent, now=now)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(2000, report["clusters_evaluated"])
+
+        summary = blueprint.summarize_diff(report, only_drifted=True, limit=5, group_by="region")
+        self.assertNotIn("compliant", summary)
+        self.assertNotIn("clusters", summary)
+        self.assertNotIn("excepted", summary)
+        self.assertEqual(5, len(summary["drifted"]))
+        self.assertTrue(summary["truncated"])
+        self.assertEqual("region", summary["group_by"])
+        self.assertEqual(report["summary"]["drifted"], sum(summary["grouped"].values()))
+        self.assertIn("us-central1", summary["grouped"])
+        self.assertIn("europe-west1", summary["grouped"])
 
 
 if __name__ == "__main__":

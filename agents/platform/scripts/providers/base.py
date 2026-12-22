@@ -264,6 +264,7 @@ BROKER_VERBS: tuple[str, ...] = (
     "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
     BATCH_VERB,
     "proposal-listing",
+    "clear-automerge-marks",
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
@@ -285,6 +286,7 @@ LIBRARY_VERBS: frozenset[str] = frozenset(
         "proposal-closer",
         BATCH_VERB,
         "proposal-listing",
+        "clear-automerge-marks",
     }
 )
 

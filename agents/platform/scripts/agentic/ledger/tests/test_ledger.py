@@ -177,6 +177,7 @@ class StoreAndIndexTests(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "ledger.db"
         self.jsonl_path = Path(self.tmp.name) / "ledger.jsonl"
         self.store = OutcomeStore(self.db_path)
+        self.addCleanup(self.store.close)
 
     def test_wal_mode_enabled(self) -> None:
         self.assertEqual(self.store.journal_mode(), "wal")
@@ -267,6 +268,212 @@ class StoreAndIndexTests(unittest.TestCase):
         self.assertEqual([r["run_id"] for r in self.store.query_by_status("error")], ["r2"])
         self.assertEqual([r["run_id"] for r in self.store.query_by_pr_state("closed")], ["r2"])
 
+    def test_connect_pragmas_and_optional_schema_fields(self) -> None:
+        conn = self.store._get_conn()
+        self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+        self.assertEqual(conn.execute("PRAGMA temp_store").fetchone()[0], 2)  # MEMORY
+        self.assertEqual(conn.execute("PRAGMA journal_size_limit").fetchone()[0], 134217728)
+
+        rec = make_outcome("rollup-5k")
+        rec["session_id"] = "sess-123"
+        rec["scope"] = {
+            "clusters": ["c-1", "c-2"],
+            "namespaces": [],
+            "repo": "acme/gitops",
+            "cluster_count": 5000,
+            "cohort": "prod-us",
+            "clusters_truncated": True,
+        }
+        res = self.store.record(rec)
+        self.assertEqual(res["action"], "inserted")
+        stored = self.store.get_run("rollup-5k")
+        assert stored is not None
+        self.assertEqual(stored["session_id"], "sess-123")
+        self.assertEqual(stored["scope"]["cluster_count"], 5000)
+        self.assertEqual(stored["scope"]["cohort"], "prod-us")
+        self.assertTrue(stored["scope"]["clusters_truncated"])
+
+        # Lifecycle update preserves session_id and optional scope fields.
+        upd = make_outcome("rollup-5k", status="verified", pr_state="merged")
+        upd.pop("scope")
+        self.store.record(upd)
+        stored2 = self.store.get_run("rollup-5k")
+        assert stored2 is not None
+        self.assertEqual(stored2["session_id"], "sess-123")
+        self.assertEqual(stored2["scope"]["cluster_count"], 5000)
+
+        # Invalid optional fields rejected.
+        bad = make_outcome("rollup-bad")
+        bad["scope"]["cluster_count"] = -1
+        with self.assertRaises(ValidationError):
+            validate_and_normalize_outcome(bad)
+        bad2 = make_outcome("rollup-bad2")
+        bad2["scope"]["clusters_truncated"] = "yes"
+        with self.assertRaises(ValidationError):
+            validate_and_normalize_outcome(bad2)
+
+    def test_daily_rollups_upsert_deltas_backfill_and_pruning(self) -> None:
+        old_ts = (FIXED_NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        mid_ts = (FIXED_NOW - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_ts = (FIXED_NOW - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        self.store.record(
+            make_outcome(
+                "old-run",
+                timestamp=old_ts,
+                capability="cap-a",
+                status="proposed",
+                pr_state="open",
+                modeled=200.0,
+                findings_count=2,
+                finding_ids=["f-old"],
+                cost_usd=1.25,
+                input_tokens=100,
+                output_tokens=50,
+            )
+        )
+        # Update same run_id across status/pr_state to verify delta subtraction and cleanup.
+        self.store.record(
+            make_outcome(
+                "old-run",
+                timestamp=old_ts,
+                capability="cap-a",
+                status="verified",
+                pr_state="merged",
+                modeled=200.0,
+                verified=150.0,
+                findings_count=2,
+                findings_fixed=2,
+                cost_usd=2.50,
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "mid-run",
+                timestamp=mid_ts,
+                capability="cap-b",
+                status="findings",
+                findings_count=1,
+                finding_ids=["f-mid"],
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "new-run",
+                timestamp=new_ts,
+                capability="cap-a",
+                trigger_kind="pr",
+                status="blocked",
+                pr_state="open",
+            )
+        )
+        self.store.record(
+            make_outcome(
+                "legacy-postmerge-keep",
+                timestamp=new_ts,
+                capability="cap-a",
+                trigger_kind="pr",
+                status="verified",
+                pr_state="merged",
+            )
+        )
+
+        # Simulate upgrade from a DB without outcome_daily_rollups and verify backfill.
+        self.store.close()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("DELETE FROM outcome_daily_rollups")
+            conn.commit()
+        self.store = OutcomeStore(self.db_path)
+        self.addCleanup(self.store.close)
+
+        # Window > 90d reads rollups cleanly and preserves BUG-028.
+        long_summary = summarize_outcomes(self.store, days=180, host_monthly_usd=0.0, now=FIXED_NOW)
+        self.assertEqual(long_summary["totals"]["runs_total"], 4)
+        self.assertEqual(long_summary["totals"]["verified_monthly_usd"], 150.0)
+        self.assertEqual(long_summary["totals"]["llm_cost_usd"], 2.5)
+        self.assertEqual(long_summary["totals"]["prs_opened"], 2)
+        self.assertEqual(long_summary["totals"]["prs_merged_unedited"], 2)
+
+        # Prune raw runs > 90d and findings > 30d using small batch size; rollups stay intact.
+        stats = self.store.prune_old_runs(
+            retention_days=90,
+            findings_retention_days=30,
+            batch_size=1,
+            now_iso=FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        self.assertEqual(stats["runs_deleted"], 1)
+        self.assertEqual(stats["findings_deleted"], 1)
+        self.assertIsNone(self.store.get_run("old-run"))
+        self.assertIsNotNone(self.store.get_run("mid-run"))
+
+        # Rollup-backed summary still includes pruned run.
+        after_prune = summarize_outcomes(self.store, days=180, host_monthly_usd=0.0, now=FIXED_NOW)
+        self.assertEqual(after_prune["totals"]["runs_total"], 4)
+        self.assertEqual(after_prune["totals"]["verified_monthly_usd"], 150.0)
+
+        # Checkpoint PASSIVE succeeds and invalid mode is rejected.
+        ckpt = self.store.checkpoint("PASSIVE")
+        self.assertEqual(ckpt["mode"], "PASSIVE")
+        with self.assertRaises(ValidationError):
+            self.store.checkpoint("INVALID")
+
+        # Partial-day prune inside <= 90d falls back to rollups without losing pruned count.
+        stats_short = self.store.prune_old_runs(
+            retention_days=10,
+            findings_retention_days=10,
+            batch_size=10,
+            now_iso=FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        self.assertEqual(stats_short["runs_deleted"], 1)
+        short_after = summarize_outcomes(self.store, days=60, host_monthly_usd=0.0, now=FIXED_NOW)
+        self.assertEqual(short_after["totals"]["runs_total"], 3)
+
+    def test_lazy_prune_runs_at_most_once_per_hour(self) -> None:
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.store.record(make_outcome("ancient-1", timestamp=old_ts))
+        with mock.patch.object(self.store, "prune_old_runs", wraps=self.store.prune_old_runs) as spy:
+            self.store.record(make_outcome("fresh-1", timestamp=now_ts))
+            self.assertEqual(spy.call_count, 0)
+            self.store._last_prune_monotonic -= 3601.0
+            self.store.record(make_outcome("fresh-2", timestamp=now_ts))
+            self.assertEqual(spy.call_count, 1)
+            self.assertIsNone(self.store.get_run("ancient-1"))
+            self.store.record(make_outcome("fresh-3", timestamp=now_ts))
+            self.assertEqual(spy.call_count, 1)
+
+    def test_query_repeated_findings_sql_caps_samples_and_triage_percentiles(self) -> None:
+        for idx in range(25):
+            ts = (FIXED_NOW - timedelta(hours=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.store.record(
+                make_outcome(
+                    f"rep-{idx:02d}",
+                    timestamp=ts,
+                    capability="noisy-cap",
+                    status="findings",
+                    findings_count=1,
+                    finding_ids=["same.key"],
+                    time_to_triage_s=float(idx + 1),
+                )
+            )
+        start = (FIXED_NOW - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end = FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        repeated = self.store.query_repeated_findings_sql(
+            start, end, min_occurrences=3, limit_per_capability=10, max_sample_run_ids=10
+        )
+        self.assertEqual(repeated["noisy-cap"][0]["occurrences"], 25)
+        self.assertEqual(len(repeated["noisy-cap"][0]["run_ids"]), 10)
+
+        summary = summarize_outcomes(self.store, days=5, now=FIXED_NOW)
+        # Odd count 1..25: median = 13.0, p95 nearest rank ceil(0.95*25)=24 -> 24.0.
+        self.assertEqual(summary["totals"]["median_time_to_triage_s"], 13.0)
+        self.assertEqual(summary["totals"]["p95_time_to_triage_s"], 24.0)
+
+        # Refinement caps days to MAX_RAW_WINDOW_DAYS (90) and bounds run_ids to 10.
+        report = detect_refinements(self.store, days=3650, min_runs=5, now=FIXED_NOW)
+        self.assertEqual(report["window_days"], 90)
+        self.assertEqual(len(report["proposals"][0]["repeated_findings"][0]["run_ids"]), 10)
+
 
 class LegacyImportTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -274,6 +481,7 @@ class LegacyImportTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.store = OutcomeStore(self.root / "ledger.db")
+        self.addCleanup(self.store.close)
         self.src = self.root / "legacy"
         self.src.mkdir()
 
@@ -353,6 +561,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = OutcomeStore(Path(self.tmp.name) / "ledger.db")
+        self.addCleanup(self.store.close)
 
     def test_summary_metrics_roi_and_formatters(self) -> None:
         # Outside 15-day window (should be ignored).
@@ -438,11 +647,41 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.assertEqual(totals["incidents_avoided"], 1)
         self.assertEqual(totals["median_time_to_triage_s"], 30.0)
         self.assertEqual(totals["p95_time_to_triage_s"], 48.0)
+        self.assertEqual(totals["runs_with_cost"], 3)
+        self.assertAlmostEqual(totals["cost_attribution_coverage"], 0.75)
+        self.assertEqual(totals["llm_cost_source"], "partial")
 
         md = format_markdown(summary)
         self.assertIn("Modeled monthly savings", md)
         self.assertIn("Verified monthly savings", md)
         self.assertNotIn("\u2014", md)
+        # Plain-English takeaway appears before Executive Totals.
+        self.assertLess(md.index("Over the last 15 days"), md.index("## Executive Totals"))
+        # Host $ and Total Cost $ formatted to 2 decimals in Markdown (not 4).
+        self.assertIn("$50.00", md)
+        self.assertNotIn("$50.0000", md)
+        self.assertIn("$70.00", md)
+        self.assertNotIn("$70.0000", md)
+
+        # Unattributed runs note and 2-decimal prorated host cost in Markdown vs 4 in CSV.
+        empty_store = OutcomeStore(Path(self.tmp.name) / "empty.db")
+        self.addCleanup(empty_store.close)
+        unattr_summary = summarize_outcomes(empty_store, days=30, now=FIXED_NOW)
+        self.assertEqual(unattr_summary["totals"]["llm_cost_source"], "none")
+        self.assertIsNone(unattr_summary["totals"]["cost_attribution_coverage"])
+        zero_cost_store = OutcomeStore(Path(self.tmp.name) / "zero_cost.db")
+        self.addCleanup(zero_cost_store.close)
+        for i in range(3):
+            zero_cost_store.record(make_outcome(f"zc-{i}", capability=f"c-{i % 2}", cost_usd=0.0))
+        zc_summary = summarize_outcomes(zero_cost_store, days=30, host_monthly_usd=10.0, now=FIXED_NOW)
+        self.assertEqual(zc_summary["totals"]["runs_with_cost"], 0)
+        self.assertEqual(zc_summary["totals"]["llm_cost_source"], "unattributed")
+        zc_md = format_markdown(zc_summary)
+        self.assertIn("(token costs not recorded on runs)", zc_md)
+        self.assertIn("$3.33", zc_md)
+        self.assertNotIn("$3.3333", zc_md)
+        zc_csv = format_csv(zc_summary)
+        self.assertIn("3.3333", zc_csv)
 
         rows = list(csv.DictReader(io.StringIO(format_csv(summary))))
         self.assertEqual(rows[-1]["capability"], "TOTAL")
@@ -552,6 +791,10 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         md = format_evidence_markdown(packet)
         self.assertIn(packet["packet_sha256"], md)
         self.assertIn(receipt["stdout_sha256"], md)
+        self.assertLess(md.index("## Summary"), md.index("<summary>Metadata</summary>"))
+        for label in ("Metadata", "Scope", "Command Receipts (1)", "Integrity"):
+            self.assertIn(f"<summary>{label}</summary>\n\n", md)
+        self.assertNotIn("\u2014", md)
 
     def test_refinements_trigger_only_noisy_capabilities(self) -> None:
         # Noisy pack: 6 runs -> 3 closed of 4 PRs, 1 edited of 1 merged, 2 errors, 3 repeated findings.
@@ -605,6 +848,13 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.assertEqual(parsed_yaml["capability"], "noisy-pack")
         self.assertIn("+++ b/.kube-agents/criteria/noisy-pack.yaml", prop["suggested_criteria_patch"])
         self.assertIn("noisy.dup.key", prop["pr_body_markdown"])
+        self.assertTrue(prop["pr_title"].startswith("Tighten Noisy Pack rules ("))
+        self.assertIn("## Why this matters", prop["pr_body_markdown"])
+        self.assertIn("## Risk and rollback", prop["pr_body_markdown"])
+        self.assertIn("Revert this PR to restore default thresholds", prop["pr_body_markdown"])
+        self.assertIn("<details>\n<summary>", prop["pr_body_markdown"])
+        self.assertIn("\n\n</details>", prop["pr_body_markdown"])
+        self.assertNotIn("\u2014", prop["pr_body_markdown"])
         self.assertIn("noisy-pack", format_refinements_markdown(report))
 
 
@@ -748,6 +998,14 @@ class ServerAndCLITests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue())["schema"], REFINEMENT_SCHEMA)
 
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = main(["prune", "--db", str(self.db_path), "--retention-days", "90"])
+        self.assertEqual(code, 0)
+        prune_out = json.loads(out.getvalue())
+        self.assertIn("runs_deleted", prune_out)
+        self.assertEqual(prune_out["checkpoint"]["mode"], "PASSIVE")
+
     def test_csv_formula_escaping_stdin_and_overload(self) -> None:
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rec = make_outcome("stdin-1", timestamp=now_iso, capability="=cmd|pack", status="clean")
@@ -755,7 +1013,8 @@ class ServerAndCLITests(unittest.TestCase):
         with mock.patch("sys.stdin", io.StringIO(json.dumps(rec))), redirect_stdout(out):
             code = main(["record", "--db", str(self.db_path), "--input", "-"])
         self.assertEqual(code, 0)
-        csv_text = format_csv(summarize_outcomes(OutcomeStore(self.db_path)))
+        with closing(OutcomeStore(self.db_path)) as csv_store:
+            csv_text = format_csv(summarize_outcomes(csv_store))
         self.assertIn("'=cmd|pack", csv_text)
 
         # Symlink pointing outside source-dir is ignored during import-legacy.
@@ -764,10 +1023,11 @@ class ServerAndCLITests(unittest.TestCase):
         src = Path(self.tmp.name) / "legacy_sym"
         src.mkdir()
         (src / "escape.json").symlink_to(outside)
-        stats = import_legacy_directory(OutcomeStore(self.db_path), src)
-        self.assertEqual(stats["files_ignored"], 1)
-        self.assertEqual(stats["records_inserted"], 0)
-        self.assertIsNone(OutcomeStore(self.db_path).get_run("ext-1"))
+        with closing(OutcomeStore(self.db_path)) as sym_store:
+            stats = import_legacy_directory(sym_store, src)
+            self.assertEqual(stats["files_ignored"], 1)
+            self.assertEqual(stats["records_inserted"], 0)
+            self.assertIsNone(sym_store.get_run("ext-1"))
 
         # Saturated admission semaphore answers 503 immediately.
         httpd = create_server(self.db_path, host="127.0.0.1", port=0, max_workers=1)

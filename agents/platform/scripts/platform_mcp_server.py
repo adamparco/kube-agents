@@ -1673,9 +1673,17 @@ def record_outcome(outcome: dict) -> str:
             (pack name), `trigger_kind` (`chat|schedule|event|pr`), `status`
             (`clean|findings|proposed|verified|reverted|error|blocked`).
             Optional (defaulted when omitted): `capability_kind`, `criteria_revision`,
-            `trigger_id`, `scope` (`{clusters, namespaces, repo}`), `command_receipts`
-            (list of `{command, exit_code}`), `evidence_refs`, `finding_ids`,
-            `token_usage`, `latency_ms`, `time_to_triage_s`, `pr` (`{forge, repo,
+            `trigger_id`, `session_id` (session identifier for post-turn cost
+            attribution), `scope` (`{clusters, namespaces, repo}` plus optional
+            `cluster_count` int, `cohort` str, and `clusters_truncated` bool;
+            `scope.clusters` is capped at 1000 items, so for larger fleet rollups
+            record `cluster_count`, set `clusters_truncated: true`, and pass a
+            bounded sample), `command_receipts` (list of `{command, exit_code}`),
+            `evidence_refs`, `finding_ids`, `token_usage` (`{input_tokens,
+            output_tokens, model, cost_usd}`; leave `cost_usd` unset or `0.0`
+            when actual turn spend is unknown rather than guessing, so unattributed
+            runs stay clearly marked instead of reporting fabricated USD),
+            `latency_ms`, `time_to_triage_s`, `pr` (`{forge, repo,
             number, url, state: none|open|merged|closed, edited_by_human,
             risk_level: ""|low|medium|high|critical|unknown}`; only set non-`none`
             `state` for PRs opened by kube-agents, keeping `"none"` on incoming
