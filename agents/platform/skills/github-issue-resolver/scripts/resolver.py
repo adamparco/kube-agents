@@ -2269,7 +2269,7 @@ def handle_claim(args):
 
     forge("issue-update", {"number": issue_num, "labelsAdd": [IN_PROGRESS]}, repo)
     claim_msg = (
-        "🤖 **Platform Agent Triaging:** Issue marked `status:in-progress`. "
+        "**Platform Agent Triaging:** Issue marked `status:in-progress`. "
         "Beginning root cause investigation and recording worklog..."
     )
     forge("issue-comment", {"number": issue_num, "body": claim_msg}, repo)

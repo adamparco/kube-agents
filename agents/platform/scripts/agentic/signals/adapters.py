@@ -18,6 +18,7 @@ from agentic.signals.schema import (
     MAX_DEDUPE_ID_LEN,
     MAX_EXCERPT_LEN,
     MAX_LABEL_KEY_LEN,
+    MAX_CHANGED_FILES,
     MAX_LABEL_VALUE_LEN,
     MAX_REASON_LEN,
     MAX_SUMMARY_LEN,
@@ -659,7 +660,7 @@ def _normalize_single(
     episode_key = compute_episode_key(kind, source, dedupe_id)
     fold_key = compute_fold_key(target)
     signal_id = compute_signal_id(episode_key, state, started_at, received_at, nonce=nonce)
-    return {
+    signal: dict[str, Any] = {
         "schema": SIGNAL_SCHEMA,
         "signal_id": signal_id,
         "kind": kind,
@@ -683,6 +684,19 @@ def _normalize_single(
         "snapshot_ref": "",
         "untrusted_excerpt": untrusted_excerpt,
     }
+    if "changed_files" in fields:
+        raw_cf = eval_expr(fields.get("changed_files"), item, root, enriched_meta, source)
+        if isinstance(raw_cf, (list, tuple)):
+            cf_list = [
+                sanitize_text(entry, MAX_LABEL_VALUE_LEN)
+                for entry in raw_cf[:MAX_CHANGED_FILES]
+                if isinstance(entry, str) and entry.strip()
+            ]
+            signal["changed_files"] = [p for p in cf_list if p]
+        elif isinstance(raw_cf, str) and raw_cf.strip():
+            parts = [sanitize_text(p, MAX_LABEL_VALUE_LEN) for p in raw_cf.split(",")[:MAX_CHANGED_FILES]]
+            signal["changed_files"] = [p for p in parts if p]
+    return signal
 
 
 def _group_signals(
