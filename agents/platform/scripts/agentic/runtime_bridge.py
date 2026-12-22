@@ -6,10 +6,15 @@ Reuses the existing persistent ``session_kv.db`` SQLite WAL database on the
 
 from __future__ import annotations
 
+import copy
+import functools
+import json
 import os
+import re
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +49,16 @@ DEFAULT_CAPABILITIES_DIRS = (
 )
 PRIMARY_PR_GATE_PACKS = ("gke-change-impact-preflight", "iac-pr-risk-gate")
 LEDGER_HOST_MONTHLY_USD_ENV = "VALUE_LEDGER_HOST_MONTHLY_USD"
+SHARED_DB_ENV = "AGENTIC_SHARED_DB"
+ISOLATE_DBS_ENV = "AGENTIC_ISOLATE_DBS"
+SESSION_KV_DB_FILENAME = "session_kv.db"
+SIGNALS_DB_FILENAME = "signals_storm.db"
+LEDGER_DB_FILENAME = "outcome_ledger.db"
+VALUE_CACHE_TTL_SECONDS = 30.0
+DEFAULT_MAX_PR_MATCHED_PACKS = 20
+DEFAULT_MAX_PR_FILTERED_PACKS = 10
+DEFAULT_MAX_EVENT_MATCHED_PACKS = 8
+MAX_SHARD_SCAN_RUNS = 200
 MAX_SIGNAL_BODY_BYTES = 1_048_576
 DEFAULT_SIGNAL_SKILL = "cross-plane-investigator"
 SIGNAL_KIND_SKILLS: dict[str, str] = {
@@ -56,16 +71,132 @@ _CACHE_LOCK = threading.Lock()
 _STORE_CACHE: dict[str, OutcomeStore] = {}
 _SIGNAL_CACHE: dict[tuple[str, str, float], tuple[ServerConfig, SignalProcessor]] = {}
 _PACKS_CACHE: dict[str, dict[str, cap_loader.LoadedPack]] = {}
+_VALUE_SUMMARY_CACHE: dict[tuple[str, int, float], tuple[float, dict[str, Any]]] = {}
+_VALUE_REFINEMENTS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_VALUE_CACHE_GEN: dict[str, int] = {}
 
 
 def reset_caches() -> None:
-    """Clear cached OutcomeStore, SignalProcessor, and capability pack caches (for tests)."""
+    """Clear cached OutcomeStore, SignalProcessor, value, and capability pack caches (for tests)."""
     with _CACHE_LOCK:
+        for store in _STORE_CACHE.values():
+            close_fn = getattr(store, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         _STORE_CACHE.clear()
         for _, proc in _SIGNAL_CACHE.values():
             proc.storm.close()
         _SIGNAL_CACHE.clear()
         _PACKS_CACHE.clear()
+        _VALUE_SUMMARY_CACHE.clear()
+        _VALUE_REFINEMENTS_CACHE.clear()
+        _VALUE_CACHE_GEN.clear()
+
+
+def _should_isolate_db(base_path: Path) -> bool:
+    if os.environ.get(SHARED_DB_ENV, "").strip() == "1":
+        return False
+    if os.environ.get(ISOLATE_DBS_ENV, "1").strip() == "0":
+        return False
+    return base_path.name == SESSION_KV_DB_FILENAME
+
+
+def resolve_signals_db_path(db_path: str | Path) -> Path:
+    """Return the SQLite path for signals storm state (sibling DB when isolated)."""
+    base = Path(db_path).resolve()
+    if _should_isolate_db(base):
+        return base.parent / SIGNALS_DB_FILENAME
+    return base
+
+
+def resolve_ledger_db_path(db_path: str | Path) -> Path:
+    """Return the SQLite path for the outcome ledger (sibling DB when isolated)."""
+    base = Path(db_path).resolve()
+    if _should_isolate_db(base):
+        return base.parent / LEDGER_DB_FILENAME
+    return base
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_has_rows(conn: sqlite3.Connection, table: str) -> bool:
+    if not _table_exists(conn, table):
+        return False
+    return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+
+
+def _migrate_legacy_ledger(base_path: Path, target_path: Path, store: OutcomeStore) -> None:
+    """Copy non-empty legacy outcome_runs from session_kv.db into an empty sibling ledger DB."""
+    if base_path == target_path or not base_path.is_file():
+        return
+    try:
+        if base_path.stat().st_size == 0:
+            return
+        with closing(sqlite3.connect(str(target_path), timeout=2.0)) as dst:
+            if _table_has_rows(dst, "outcome_runs"):
+                return
+        with closing(sqlite3.connect(f"{base_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as src:
+            if not _table_has_rows(src, "outcome_runs"):
+                return
+            rows = src.execute("SELECT record_json FROM outcome_runs").fetchall()
+    except (OSError, sqlite3.Error):
+        return
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        try:
+            store.record(json.loads(str(row[0])))
+        except Exception:
+            continue
+
+
+def _migrate_legacy_signals(base_path: Path, target_path: Path) -> None:
+    """Copy non-empty legacy signal tables from session_kv.db into an empty sibling storm DB."""
+    if base_path == target_path or not base_path.is_file():
+        return
+    try:
+        if base_path.stat().st_size == 0:
+            return
+        with closing(sqlite3.connect(str(target_path), timeout=2.0)) as dst:
+            if _table_has_rows(dst, "episodes") or _table_has_rows(dst, "stats"):
+                return
+            with closing(sqlite3.connect(f"{base_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as src:
+                if not (_table_has_rows(src, "episodes") or _table_has_rows(src, "stats")):
+                    return
+                dst.execute("BEGIN IMMEDIATE")
+                try:
+                    for table in ("episodes", "source_events", "stats"):
+                        if not _table_exists(src, table) or not _table_exists(dst, table):
+                            continue
+                        src_cols = [str(r[1]) for r in src.execute(f"PRAGMA table_info({table})").fetchall()]
+                        dst_cols = {str(r[1]) for r in dst.execute(f"PRAGMA table_info({table})").fetchall()}
+                        common = [c for c in src_cols if c in dst_cols]
+                        if not common:
+                            continue
+                        col_sql = ", ".join(common)
+                        placeholders = ", ".join("?" for _ in common)
+                        data = src.execute(f"SELECT {col_sql} FROM {table}").fetchall()
+                        if data:
+                            dst.executemany(
+                                f"INSERT OR IGNORE INTO {table} ({col_sql}) VALUES ({placeholders})",
+                                data,
+                            )
+                    dst.execute("COMMIT")
+                except Exception:
+                    if dst.in_transaction:
+                        dst.execute("ROLLBACK")
+                    raise
+    except (OSError, sqlite3.Error):
+        return
 
 
 def default_host_monthly_usd() -> float:
@@ -80,11 +211,14 @@ def default_host_monthly_usd() -> float:
 
 
 def get_outcome_store(db_path: str | Path) -> OutcomeStore:
-    key = str(Path(db_path).resolve())
+    base = Path(db_path).resolve()
+    target = resolve_ledger_db_path(base)
+    key = str(target)
     with _CACHE_LOCK:
         store = _STORE_CACHE.get(key)
         if store is None:
             store = OutcomeStore(key)
+            _migrate_legacy_ledger(base, target, store)
             _STORE_CACHE[key] = store
         return store
 
@@ -93,7 +227,9 @@ def get_signal_runtime(
     db_path: str | Path,
     config_path: str | Path | None = None,
 ) -> tuple[ServerConfig, SignalProcessor]:
-    resolved_db = str(Path(db_path).resolve())
+    base = Path(db_path).resolve()
+    target = resolve_signals_db_path(base)
+    resolved_db = str(target)
     cfg_raw = str(config_path) if config_path else os.environ.get(SIGNALS_CONFIG_FILE_ENV, "").strip()
     if not cfg_raw and config_path is None and Path(DEFAULT_SIGNALS_CONFIG_PATH).is_file():
         cfg_raw = DEFAULT_SIGNALS_CONFIG_PATH
@@ -116,12 +252,23 @@ def get_signal_runtime(
             fold_window_seconds=config.fold_window_seconds,
             resolved_window_seconds=config.resolved_window_seconds,
             budget_per_hour=config.default_budget_per_hour,
+            per_cluster_budget_per_hour=config.per_cluster_budget_per_hour,
+            fleet_budget_per_hour=config.fleet_budget_per_hour,
+            resolved_budget_per_hour=config.resolved_budget_per_hour,
+            fleet_resolved_budget_per_hour=config.fleet_resolved_budget_per_hour,
+            correlation_window_seconds=config.correlation_window_seconds,
+            cluster_correlation_threshold=config.cluster_correlation_threshold,
+            retention_seconds=config.retention_seconds,
+            stale_firing_retention_seconds=config.stale_firing_retention_seconds,
+            info_retention_seconds=config.info_retention_seconds,
+            max_episodes=config.max_episodes,
             platform_only=config.platform_only,
             escalate_owned_critical=config.escalate_owned_critical,
             platform_namespaces=config.platform_namespaces,
             platform_owners=config.platform_owners,
         )
         storm = StormController(db_path=resolved_db, config=storm_cfg)
+        _migrate_legacy_signals(base, target)
         processor = SignalProcessor(
             storm,
             repo_dir=config.repo_dir or None,
@@ -145,12 +292,82 @@ def get_signal_runtime(
         return config, processor
 
 
+def should_capture_live(
+    db_path: str | Path,
+    source: str,
+    *,
+    config_path: str | Path | None = None,
+) -> tuple[bool, str, str]:
+    """Return (capture_live, adapter_name, kube_context) configured for source."""
+    if not is_dns_label(source):
+        return False, "", ""
+    config, _ = get_signal_runtime(db_path, config_path=config_path)
+    src_cfg = config.sources.get(source)
+    if src_cfg is not None:
+        enabled = bool(config.capture_live if src_cfg.capture_live is None else src_cfg.capture_live)
+        return enabled, src_cfg.adapter, src_cfg.kube_context
+    if config.sources:
+        return False, "", ""
+    return bool(config.capture_live), source, ""
+
+
+def capture_signal_snapshot(
+    db_path: str | Path,
+    signal: dict[str, Any],
+    *,
+    adapter_name: str = "",
+    context: str = "",
+    config_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Capture a snapshot for a previously dispatched signal (e.g. from a background task)."""
+    _, processor = get_signal_runtime(db_path, config_path=config_path)
+    return processor.capture_snapshot_for_signal(
+        signal, adapter_name=adapter_name, context=context
+    )
+
+
+def set_episode_session(
+    db_path: str | Path,
+    episode_key: str,
+    session_id: str,
+    *,
+    config_path: str | Path | None = None,
+) -> bool:
+    """Persist session_id against an episode_key in the signals storm database."""
+    _, processor = get_signal_runtime(db_path, config_path=config_path)
+    return processor.storm.set_episode_session(episode_key, session_id)
+
+
+def get_episode_session(
+    db_path: str | Path,
+    episode_key: str,
+    *,
+    config_path: str | Path | None = None,
+) -> str:
+    """Return the stored session_id for an episode_key, or empty string."""
+    _, processor = get_signal_runtime(db_path, config_path=config_path)
+    return processor.storm.get_episode_session(episode_key)
+
+
+def get_episode(
+    db_path: str | Path,
+    episode_key: str,
+    *,
+    config_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return the stored episode dict for episode_key, or None."""
+    _, processor = get_signal_runtime(db_path, config_path=config_path)
+    return processor.storm.get_episode(episode_key)
+
+
 def ingest_signal(
     db_path: str | Path,
     source: str,
     payload: Any,
     *,
     config_path: str | Path | None = None,
+    capture_live: bool | None = None,
+    max_items: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], int | None]:
     """Normalize, storm-control, and format an inbound webhook signal."""
     if not is_dns_label(source):
@@ -158,14 +375,20 @@ def ingest_signal(
     config, processor = get_signal_runtime(db_path, config_path=config_path)
     src_cfg = config.sources.get(source)
     if src_cfg is not None:
-        results = processor.process_payload(
+        effective_capture = (
+            bool(config.capture_live if src_cfg.capture_live is None else src_cfg.capture_live)
+            if capture_live is None
+            else bool(capture_live)
+        )
+        results, dropped_count = processor.process_payload_with_meta(
             adapter_name=src_cfg.adapter,
             source=src_cfg.name,
             payload=payload,
-            capture_live=bool(config.capture_live if src_cfg.capture_live is None else src_cfg.capture_live),
+            capture_live=effective_capture,
             budget_per_hour=src_cfg.budget_per_hour,
             platform_only=src_cfg.platform_only,
             fan_out_mode=src_cfg.fan_out_mode,
+            max_items=src_cfg.max_items if max_items is None else max_items,
             context=src_cfg.kube_context,
             profile=src_cfg.profile,
             delivery_mode=src_cfg.delivery_mode,
@@ -173,13 +396,15 @@ def ingest_signal(
     else:
         if config.sources:
             raise AdapterError(f"unknown signal source: {source!r}")
-        results = processor.process_payload(
+        effective_capture = bool(config.capture_live) if capture_live is None else bool(capture_live)
+        results, dropped_count = processor.process_payload_with_meta(
             adapter_name=source,
             source=source,
             payload=payload,
-            capture_live=bool(config.capture_live),
+            capture_live=effective_capture,
+            max_items=max_items,
         )
-    body = format_ingest_response(results)
+    body = format_ingest_response(results, dropped_count=dropped_count)
     retry_after: int | None = None
     if results and all(entry.get("decision") == DECISION_RATE_LIMITED for entry in results):
         retry_after = max(int(entry.get("retry_after_seconds", 1)) for entry in results)
@@ -243,10 +468,99 @@ def _pack_summary(pack: cap_loader.LoadedPack) -> dict[str, Any]:
     }
 
 
+@functools.lru_cache(maxsize=512)
+def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
+    cleaned = pattern.strip().lstrip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        if cleaned[idx : idx + 2] == "**":
+            if idx + 2 < length and cleaned[idx + 2] == "/":
+                parts.append("(?:.*/)?")
+                idx += 3
+            else:
+                parts.append(".*")
+                idx += 2
+        elif cleaned[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif cleaned[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(cleaned[idx]))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _normalize_repo_path(raw: str) -> str:
+    cleaned = raw.strip().lstrip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _extract_changed_files(signal: dict[str, Any]) -> list[str] | None:
+    labels = signal.get("labels") if isinstance(signal.get("labels"), dict) else {}
+    annotations = signal.get("annotations") if isinstance(signal.get("annotations"), dict) else {}
+    raw: Any = None
+    present = False
+    for container in (signal, labels, annotations):
+        if "changed_files" in container and container["changed_files"] is not None:
+            raw = container["changed_files"]
+            present = True
+            break
+    if not present:
+        return None
+    items: list[Any]
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                items = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                items = [part for part in text.split(",")]
+        else:
+            items = [part for part in text.split(",")]
+    else:
+        return []
+    return [_normalize_repo_path(str(item)) for item in items if str(item).strip()]
+
+
+def _pr_trigger_matches(pr_cfg: Any, changed_files: list[str] | None) -> bool:
+    if isinstance(pr_cfg, bool):
+        return pr_cfg
+    if isinstance(pr_cfg, dict):
+        if not bool(pr_cfg.get("enabled", False)):
+            return False
+        paths = pr_cfg.get("paths")
+        if not paths or not isinstance(paths, (list, tuple)):
+            return True
+        if changed_files is None:
+            return True
+        if not changed_files:
+            return False
+        patterns = [_compile_glob_pattern(str(p)) for p in paths if str(p).strip()]
+        if not patterns:
+            return True
+        return any(pat.match(path) for path in changed_files for pat in patterns)
+    return False
+
+
 def match_packs_for_signal(
     signal: dict[str, Any],
     *,
     builtin_dir: str | Path | None = None,
+    max_packs: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return ordered built-in capability packs matching a normalized signal."""
     packs = get_capability_packs(builtin_dir)
@@ -254,16 +568,28 @@ def match_packs_for_signal(
         return []
     kind = str(signal.get("kind") or "").strip().lower()
     if kind == "pr-event":
+        changed_files = _extract_changed_files(signal)
         ordered: list[dict[str, Any]] = []
         seen: set[str] = set()
         for name in PRIMARY_PR_GATE_PACKS:
             if name in packs:
-                ordered.append(_pack_summary(packs[name]))
-                seen.add(name)
+                pr_cfg = (packs[name].data.get("triggers") or {}).get("pr")
+                if _pr_trigger_matches(pr_cfg, changed_files):
+                    ordered.append(_pack_summary(packs[name]))
+                    seen.add(name)
         for name in sorted(packs):
-            if name not in seen and packs[name].data.get("triggers", {}).get("pr") is True:
-                ordered.append(_pack_summary(packs[name]))
-        return ordered
+            if name not in seen:
+                pr_cfg = (packs[name].data.get("triggers") or {}).get("pr")
+                if _pr_trigger_matches(pr_cfg, changed_files):
+                    ordered.append(_pack_summary(packs[name]))
+                    seen.add(name)
+        default_cap = (
+            DEFAULT_MAX_PR_MATCHED_PACKS
+            if changed_files is None
+            else DEFAULT_MAX_PR_FILTERED_PACKS
+        )
+        cap = default_cap if max_packs is None else max(1, int(max_packs))
+        return ordered[:cap]
     try:
         raw_matches = cap_runner.match_event(signal, packs)
     except Exception:
@@ -277,7 +603,9 @@ def match_packs_for_signal(
         return (0 if has_state_or_reason else 1, str(item.get("name") or ""))
 
     raw_matches.sort(key=_specificity)
-    return [_pack_summary(packs[m["name"]]) for m in raw_matches if m.get("name") in packs]
+    matched = [_pack_summary(packs[m["name"]]) for m in raw_matches if m.get("name") in packs]
+    cap = DEFAULT_MAX_EVENT_MATCHED_PACKS if max_packs is None else max(1, int(max_packs))
+    return matched[:cap]
 
 
 def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -318,13 +646,18 @@ def has_recent_pr_event(
     """
     if not db_path or not repo or not head_sha:
         return False
-    path = Path(db_path)
-    if not path.is_file():
+    base = Path(db_path).resolve()
+    target = resolve_signals_db_path(base)
+    if target.is_file():
+        path = target
+    elif target != base and base.is_file():
+        path = base
+    else:
         return False
     cutoff = (time.time() if now is None else float(now)) - max(0.0, float(max_age_seconds))
     dedupe_ids = (f"{repo}#{pr_number}@{head_sha}", f"{repo}!{pr_number}@{head_sha}")
     try:
-        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2.0)
         try:
             sources = [
                 str(row[0])
@@ -358,6 +691,15 @@ def skill_for_signal(signal: dict[str, Any], matches: list[dict[str, Any]] | Non
     return SIGNAL_KIND_SKILLS.get(kind, DEFAULT_SIGNAL_SKILL)
 
 
+def _invalidate_value_cache(ledger_key: str) -> None:
+    with _CACHE_LOCK:
+        _VALUE_CACHE_GEN[ledger_key] = _VALUE_CACHE_GEN.get(ledger_key, 0) + 1
+        for key in [k for k in _VALUE_SUMMARY_CACHE if k[0] == ledger_key]:
+            _VALUE_SUMMARY_CACHE.pop(key, None)
+        for key in [k for k in _VALUE_REFINEMENTS_CACHE if k[0] == ledger_key]:
+            _VALUE_REFINEMENTS_CACHE.pop(key, None)
+
+
 def value_summary(db_path: str | Path, days: int | None = None, host_monthly_usd: float | None = None) -> dict[str, Any]:
     window = aggregator.DEFAULT_SUMMARY_DAYS if days is None else int(days)
     if window < ledger_schema.MIN_WINDOW_DAYS or window > ledger_schema.MAX_WINDOW_DAYS:
@@ -367,8 +709,22 @@ def value_summary(db_path: str | Path, days: int | None = None, host_monthly_usd
     host_cost = default_host_monthly_usd() if host_monthly_usd is None else float(host_monthly_usd)
     if host_cost < 0.0:
         raise ledger_schema.ValidationError("host_monthly_usd must be >= 0")
+    ledger_key = str(resolve_ledger_db_path(db_path))
+    cache_key = (ledger_key, window, host_cost)
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _VALUE_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < VALUE_CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+        gen = _VALUE_CACHE_GEN.get(ledger_key, 0)
     store = get_outcome_store(db_path)
-    return aggregator.summarize_outcomes(store, days=window, host_monthly_usd=host_cost)
+    result = aggregator.summarize_outcomes(store, days=window, host_monthly_usd=host_cost)
+    with _CACHE_LOCK:
+        if _VALUE_CACHE_GEN.get(ledger_key, 0) == gen:
+            if len(_VALUE_SUMMARY_CACHE) >= 256:
+                _VALUE_SUMMARY_CACHE.clear()
+            _VALUE_SUMMARY_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+    return result
 
 
 def value_export(db_path: str | Path, fmt: str, days: int | None = None) -> tuple[str, str]:
@@ -386,8 +742,22 @@ def value_refinements(db_path: str | Path, days: int | None = None) -> dict[str,
         raise ledger_schema.ValidationError(
             f"days must be between {ledger_schema.MIN_WINDOW_DAYS} and {ledger_schema.MAX_WINDOW_DAYS}"
         )
+    ledger_key = str(resolve_ledger_db_path(db_path))
+    cache_key = (ledger_key, window)
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _VALUE_REFINEMENTS_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < VALUE_CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+        gen = _VALUE_CACHE_GEN.get(ledger_key, 0)
     store = get_outcome_store(db_path)
-    return refinement.detect_refinements(store, days=window)
+    result = refinement.detect_refinements(store, days=window)
+    with _CACHE_LOCK:
+        if _VALUE_CACHE_GEN.get(ledger_key, 0) == gen:
+            if len(_VALUE_REFINEMENTS_CACHE) >= 256:
+                _VALUE_REFINEMENTS_CACHE.clear()
+            _VALUE_REFINEMENTS_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+    return result
 
 
 def value_evidence(db_path: str | Path, run_id: str, fmt: str = "json") -> tuple[str, Any] | None:
@@ -404,4 +774,47 @@ def value_evidence(db_path: str | Path, run_id: str, fmt: str = "json") -> tuple
 def value_record(db_path: str | Path, payload: Any) -> dict[str, Any]:
     store = get_outcome_store(db_path)
     result = store.record(payload)
+    _invalidate_value_cache(str(resolve_ledger_db_path(db_path)))
     return {"run_id": result["run_id"], "action": result["action"]}
+
+
+def _run_matches_shard(run: dict[str, Any], shard_key: str) -> bool:
+    if str(run.get("shard_key") or "").strip() == shard_key:
+        return True
+    trigger_id = str(run.get("trigger_id") or "").strip()
+    if trigger_id == shard_key or trigger_id.endswith((f":{shard_key}", f"/{shard_key}")):
+        return True
+    scope = run.get("scope") if isinstance(run.get("scope"), dict) else {}
+    for field_name in ("shard_key", "shard", "cohort", "repo"):
+        if str(scope.get(field_name) or "").strip() == shard_key:
+            return True
+    return False
+
+
+def last_run_at(
+    db_path: str | Path,
+    capability: str,
+    shard_key: str = "",
+) -> str | None:
+    """Return the latest UTC ISO timestamp for capability (and optional shard_key), or None."""
+    cap = str(capability or "").strip()
+    if not db_path or not cap:
+        return None
+    base = Path(db_path).resolve()
+    target = resolve_ledger_db_path(base)
+    if not target.is_file() and not base.is_file():
+        return None
+    store = get_outcome_store(base)
+    shard = str(shard_key or "").strip()
+    if not shard:
+        rows = store.query_by_capability(cap, limit=1)
+        return str(rows[0]["timestamp"]) if rows else None
+    rows = store.query_by_capability(cap, limit=MAX_SHARD_SCAN_RUNS)
+    for row in rows:
+        run_id = str(row.get("run_id") or "")
+        if not run_id:
+            continue
+        run = store.get_run(run_id)
+        if run is not None and _run_matches_shard(run, shard):
+            return str(row["timestamp"])
+    return None

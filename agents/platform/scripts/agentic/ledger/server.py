@@ -131,9 +131,11 @@ class LedgerHTTPServer(ThreadingHTTPServer):
         max_workers: int = DEFAULT_MAX_WORKERS,
         max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
         auth_token_env: str = LEDGER_AUTH_TOKEN_ENV,
+        owns_store: bool = False,
     ) -> None:
         bounded_workers = max(1, min(int(max_workers), MAX_ALLOWED_WORKERS))
         self.store = store
+        self._owns_store = bool(owns_store)
         self.host_monthly_usd = float(host_monthly_usd)
         self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
         self.max_workers = bounded_workers
@@ -182,6 +184,8 @@ class LedgerHTTPServer(ThreadingHTTPServer):
             super().server_close()
         finally:
             self._executor.shutdown(wait=True)
+            if self._owns_store:
+                self.store.close()
 
 
 class LedgerRequestHandler(BaseHTTPRequestHandler):
@@ -454,4 +458,5 @@ def create_server(
         max_workers=max_workers,
         max_body_bytes=max_body_bytes,
         auth_token_env=auth_token_env,
+        owns_store=True,
     )

@@ -56,17 +56,28 @@ def build_evidence_packet(
         for idx, item in enumerate(normalized["command_receipts"])
     ]
     impact = normalized["impact"]
+    scope_out: dict[str, Any] = {
+        "clusters": list(normalized["scope"]["clusters"]),
+        "namespaces": list(normalized["scope"]["namespaces"]),
+        "repo": normalized["scope"]["repo"],
+    }
+    for opt_key in ("cluster_count", "cohort", "clusters_truncated"):
+        if opt_key in normalized["scope"]:
+            scope_out[opt_key] = normalized["scope"][opt_key]
+    meta_out: dict[str, Any] = {
+        "run_id": normalized["run_id"],
+        "timestamp": normalized["timestamp"],
+        "source_schema": normalized["schema"],
+        "latency_ms": normalized["latency_ms"],
+        "time_to_triage_s": normalized["time_to_triage_s"],
+        "token_usage": dict(normalized["token_usage"]),
+    }
+    if "session_id" in normalized:
+        meta_out["session_id"] = normalized["session_id"]
     packet: dict[str, Any] = {
         "schema": schema.EVIDENCE_SCHEMA,
         "generated_at": stamp,
-        "metadata": {
-            "run_id": normalized["run_id"],
-            "timestamp": normalized["timestamp"],
-            "source_schema": normalized["schema"],
-            "latency_ms": normalized["latency_ms"],
-            "time_to_triage_s": normalized["time_to_triage_s"],
-            "token_usage": dict(normalized["token_usage"]),
-        },
+        "metadata": meta_out,
         "capability": {
             "name": normalized["capability"],
             "kind": normalized["capability_kind"],
@@ -76,11 +87,7 @@ def build_evidence_packet(
             "kind": normalized["trigger_kind"],
             "id": normalized["trigger_id"],
         },
-        "scope": {
-            "clusters": list(normalized["scope"]["clusters"]),
-            "namespaces": list(normalized["scope"]["namespaces"]),
-            "repo": normalized["scope"]["repo"],
-        },
+        "scope": scope_out,
         "verdict": {
             "status": normalized["status"],
             "summary": normalized["verdict_summary"],
@@ -131,8 +138,33 @@ def verify_packet(packet: Any) -> bool:
     return ok
 
 
+def _render_details(summary: str, body: str) -> str:
+    try:
+        from agentic import formatting  # type: ignore[import-not-found]
+
+        fn = getattr(formatting, "render_details", None)
+        if callable(fn):
+            return str(fn(summary, body))
+    except ImportError:
+        pass
+    safe_summary = summary.replace("<", "&lt;").replace(">", "&gt;")
+    return f"<details>\n<summary>{safe_summary}</summary>\n\n{body.strip()}\n\n</details>"
+
+
+def _friendly_capability_name(capability: str) -> str:
+    try:
+        from agentic import formatting  # type: ignore[import-not-found]
+
+        fn = getattr(formatting, "friendly_capability_name", None)
+        if callable(fn):
+            return str(fn(capability))
+    except ImportError:
+        pass
+    return capability.replace("-", " ").replace("_", " ").strip().title() or capability
+
+
 def format_evidence_markdown(packet: dict[str, Any]) -> str:
-    """Render an evidence packet as a CAB/audit-ready Markdown report."""
+    """Render an evidence packet as a reader-first CAB/audit-ready Markdown report."""
     meta = packet["metadata"]
     cap = packet["capability"]
     trigger = packet["trigger"]
@@ -141,11 +173,38 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
     pr = packet["pull_request"]
     impact = packet["impact"]
     usage = meta["token_usage"]
-    lines = [
-        f"# Evidence Packet: `{meta['run_id']}`",
+    receipts = packet["command_receipts"]
+    friendly_cap = _friendly_capability_name(str(cap["name"]))
+
+    pr_line = "None"
+    if pr["url"]:
+        pr_label = f"#{pr['number']}" if pr["number"] is not None else pr["url"]
+        pr_line = f"[{pr_label}]({pr['url']}) (state: `{pr['state']}`, edited by human: `{str(pr['edited_by_human']).lower()}`)"
+    elif pr["state"] and pr["state"] != schema.PR_STATE_NONE:
+        pr_line = f"state `{pr['state']}` ({pr['repo'] or 'unspecified repo'})"
+
+    summary_lines = [
+        f"# Evidence Packet: {friendly_cap} (`{meta['run_id']}`)",
         "",
-        "## Metadata",
+        "## Summary",
         "",
+        f"{verdict['summary'] or 'No verdict summary recorded.'}",
+        "",
+        f"- **Status:** `{verdict['status']}`",
+        f"- **Findings:** {impact['findings_fixed']} fixed / {impact['findings_count']} total",
+        f"- **Incidents avoided:** {impact['incidents_avoided']}",
+        f"- **Modeled monthly savings (estimate):** ${impact['modeled']['monthly_usd']:,.2f}/mo",
+        f"- **Verified monthly savings (realized):** ${impact['verified']['monthly_usd']:,.2f}/mo",
+        f"- **Pull request:** {pr_line}",
+    ]
+    if impact["unit_notes"]:
+        summary_lines.append(f"- **Impact notes:** {impact['unit_notes']}")
+    if packet["evidence_refs"]:
+        summary_lines.extend(["", "### Evidence References", ""])
+        for ref in packet["evidence_refs"]:
+            summary_lines.append(f"- {ref}")
+
+    metadata_lines = [
         f"- Run ID: `{meta['run_id']}`",
         f"- Timestamp: `{meta['timestamp']}`",
         f"- Generated at: `{packet['generated_at']}`",
@@ -158,44 +217,31 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
             f"- Token usage: {usage['input_tokens']} in / {usage['output_tokens']} out "
             f"(model: `{usage['model'] or 'unspecified'}`, cost: ${usage['cost_usd']:.4f})"
         ),
-        "",
-        "## Scope",
-        "",
+        f"- PR forge / repo / risk: `{pr['forge'] or 'none'}` / `{pr['repo'] or 'none'}` / `{pr['risk_level'] or 'unspecified'}`",
+    ]
+    if meta.get("session_id"):
+        metadata_lines.insert(1, f"- Session ID: `{meta['session_id']}`")
+
+    scope_lines = [
         f"- Clusters: {', '.join(scope['clusters']) if scope['clusters'] else 'none'}",
         f"- Namespaces: {', '.join(scope['namespaces']) if scope['namespaces'] else 'none'}",
         f"- Repository: `{scope['repo'] or 'none'}`",
-        "",
-        "## Verdict",
-        "",
-        f"- Status: `{verdict['status']}`",
-        f"- Summary: {verdict['summary'] or 'none'}",
-        "",
-        "## Pull Request",
-        "",
-        f"- State: `{pr['state']}`",
-        f"- Forge / Repo: `{pr['forge'] or 'none'}` / `{pr['repo'] or 'none'}`",
-        f"- Number: `{pr['number'] if pr['number'] is not None else 'none'}`",
-        f"- URL: {pr['url'] or 'none'}",
-        f"- Edited by human: `{str(pr['edited_by_human']).lower()}`",
-        f"- Risk level: `{pr['risk_level'] or 'unspecified'}`",
-        "",
-        "## Impact (Modeled vs Verified)",
-        "",
-        f"- Modeled monthly savings (estimate): ${impact['modeled']['monthly_usd']:,.2f}/mo",
-        f"- Verified monthly savings (realized): ${impact['verified']['monthly_usd']:,.2f}/mo",
-        f"- Findings count / fixed: {impact['findings_count']} / {impact['findings_fixed']}",
-        f"- Incidents avoided: {impact['incidents_avoided']}",
-        f"- Unit notes: {impact['unit_notes'] or 'none'}",
-        "",
-        "## Command Receipts",
-        "",
     ]
-    receipts = packet["command_receipts"]
+    if "cluster_count" in scope:
+        scope_lines.insert(0, f"- Cluster count: {scope['cluster_count']}")
+    if scope.get("cohort"):
+        scope_lines.append(f"- Cohort: `{scope['cohort']}`")
+    if "clusters_truncated" in scope:
+        scope_lines.append(
+            f"- Clusters truncated: `{str(bool(scope['clusters_truncated'])).lower()}`"
+        )
+
+    receipt_lines: list[str] = []
     if not receipts:
-        lines.append("No command receipts recorded.")
+        receipt_lines.append("No command receipts recorded.")
     else:
         for receipt in receipts:
-            lines.extend(
+            receipt_lines.extend(
                 [
                     f"### Receipt {receipt['index']}",
                     "",
@@ -206,20 +252,18 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
                 ]
             )
             if receipt["excerpt"]:
-                lines.extend(["", "```text", receipt["excerpt"], "```"])
-            lines.append("")
-    lines.extend(["## Evidence References", ""])
-    if not packet["evidence_refs"]:
-        lines.append("None.")
-    else:
-        for ref in packet["evidence_refs"]:
-            lines.append(f"- {ref}")
-    lines.extend(
-        [
-            "",
-            "## Integrity",
-            "",
-            f"- `{PACKET_DIGEST_KEY}`: `{packet[PACKET_DIGEST_KEY]}`",
-        ]
-    )
-    return "\n".join(lines)
+                receipt_lines.extend(["", "```text", receipt["excerpt"], "```"])
+            receipt_lines.append("")
+
+    integrity_lines = [f"- `{PACKET_DIGEST_KEY}`: `{packet[PACKET_DIGEST_KEY]}`"]
+    if packet.get(CONTENT_DIGEST_KEY):
+        integrity_lines.append(f"- `{CONTENT_DIGEST_KEY}`: `{packet[CONTENT_DIGEST_KEY]}`")
+
+    sections = [
+        "\n".join(summary_lines),
+        _render_details("Metadata", "\n".join(metadata_lines)),
+        _render_details("Scope", "\n".join(scope_lines)),
+        _render_details(f"Command Receipts ({len(receipts)})", "\n".join(receipt_lines)),
+        _render_details("Integrity", "\n".join(integrity_lines)),
+    ]
+    return "\n\n".join(sections)

@@ -280,6 +280,8 @@ This is a chat message, not a report. It is read on a phone, between two other t
 6. **Budget: one message.** Google Chat caps a message at 4000 characters, so a synthesis that runs past it does not arrive as one thought — split into several on the chat and notification paths, and cut off behind a `... [truncated]` footer when a cron job delivers it (§0). On that last one the wall is silent and the tail is **What to do**, so an overlong triage is one that loses its recommendation. Stay **under 2,000 characters**, shorter when the findings fit, and treat 4,000 as the wall. This is a real constraint, not a preference: if the evidence genuinely does not fit, that is a signal it was never chat content. Publish the long form as a document or a card, link it, and keep the message to the headline, the three or four findings that drive a decision, and the link. Never solve an overflow by deleting a finding.
 7. **Everything you name, you link.** Cluster, workload, card, PR, issue, console view — as `[text](url)`, built from §5's templates for GCP. "Direction" means the reader can act without asking you where. A finding with no link and no named target is not actionable, and an unactionable finding should not have been sent.
 
+8. **Pull requests, issues, and PR review comments:** Apply the same plain-English-first, zero-unexplained-jargon standard to GitHub/GitLab artifacts by following `capabilities/_shared/human-friendly-output.md`. Lead with what changed or broke, why it matters, risk/rollback, and an actionable checklist; collapse raw receipts, SHA-256 digests, and internal pack names inside `<details>` (never use `<details>` or HTML comments in chat).
+
 ---
 
 ## 8. kube-agents System Architecture & Deployment

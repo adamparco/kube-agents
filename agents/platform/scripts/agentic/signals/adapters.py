@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,7 @@ DEFAULT_FAN_OUT_MODE = "fan_out"
 FAN_OUT_MODE_GROUP = "group"
 VALID_FAN_OUT_MODES = frozenset({DEFAULT_FAN_OUT_MODE, FAN_OUT_MODE_GROUP})
 DEFAULT_MAX_FAN_OUT_ITEMS = 100
+MAX_FAN_OUT_ITEMS_CEILING = 1000
 DEFAULT_GROUP_SUMMARY_LIMIT = 10
 DEFAULT_GROUP_JOIN = "; "
 DEFAULT_KIND = "alert"
@@ -133,11 +135,11 @@ def list_adapters(
     return [seen[key] for key in sorted(seen)]
 
 
-def load_adapter(
+def resolve_adapter_path(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
-) -> dict[str, Any]:
-    """Load an adapter YAML by bare name or explicit file path."""
+) -> Path:
+    """Resolve an adapter bare name or explicit file path to its YAML file."""
     candidate_text = (name_or_path or "").strip()
     if not candidate_text:
         raise AdapterError("adapter name is required")
@@ -145,18 +147,31 @@ def load_adapter(
         path = Path(candidate_text)
         if not path.is_file():
             raise AdapterError(f"adapter file not found: {candidate_text}")
-        spec = _read_yaml_mapping(path)
-        spec.setdefault("name", path.stem)
-        return spec
+        return path
     if not ADAPTER_NAME_RE.match(candidate_text):
         raise AdapterError(f"invalid adapter name: {candidate_text!r}")
     for directory in _adapter_search_dirs(extra_dirs):
         path = directory / f"{candidate_text}{YAML_SUFFIX}"
         if path.is_file():
-            spec = _read_yaml_mapping(path)
-            spec.setdefault("name", candidate_text)
-            return spec
+            return path
     raise AdapterError(f"unknown adapter: {candidate_text!r}")
+
+
+def load_adapter(
+    name_or_path: str,
+    extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+) -> dict[str, Any]:
+    """Load an adapter YAML by bare name or explicit file path."""
+    path = resolve_adapter_path(name_or_path, extra_dirs=extra_dirs)
+    candidate_text = (name_or_path or "").strip()
+    spec = _read_yaml_mapping(path)
+    default_name = (
+        path.stem
+        if ("/" in candidate_text or "\\" in candidate_text or candidate_text.endswith(YAML_SUFFIX))
+        else candidate_text
+    )
+    spec.setdefault("name", default_name)
+    return spec
 
 
 def _is_empty(value: Any) -> bool:
@@ -490,6 +505,7 @@ def _unwrap_envelope(
     source: str,
     meta: dict[str, Any],
     extra_dirs: list[Path] | tuple[Path, ...] | None,
+    adapter_loader: Callable[[str], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], Any, dict[str, Any], str]:
     envelope = adapter.get("envelope")
     if not isinstance(envelope, dict) or not envelope.get("unwrap_base64_json"):
@@ -512,12 +528,13 @@ def _unwrap_envelope(
         if isinstance(raw_delegate, str) and raw_delegate.strip():
             delegate_name = raw_delegate.strip()
     outer_name = str(adapter.get("name", ""))
+    fetch = adapter_loader or (lambda name: load_adapter(name, extra_dirs=extra_dirs))
     if delegate_name:
-        inner_adapter = load_adapter(delegate_name, extra_dirs=extra_dirs)
+        inner_adapter = fetch(delegate_name)
         new_meta["envelope_adapter"] = outer_name
         return inner_adapter, inner_payload, new_meta, str(inner_adapter.get("name", delegate_name))
     fallback_name = str(envelope.get("fallback_adapter", "generic"))
-    inner_adapter = load_adapter(fallback_name, extra_dirs=extra_dirs)
+    inner_adapter = fetch(fallback_name)
     new_meta["envelope_adapter"] = outer_name
     return inner_adapter, inner_payload, new_meta, outer_name
 
@@ -698,7 +715,18 @@ def _group_signals(
     return [primary]
 
 
-def normalize_payload(
+def _effective_max_items(configured: int, override: int | None) -> int:
+    if override is not None:
+        val = int(override)
+        if val < 1:
+            raise AdapterError("max_items must be at least 1")
+        return min(val, MAX_FAN_OUT_ITEMS_CEILING)
+    if configured <= 0:
+        return configured
+    return min(int(configured), MAX_FAN_OUT_ITEMS_CEILING)
+
+
+def normalize_payload_with_meta(
     adapter: dict[str, Any],
     payload: Any,
     *,
@@ -706,8 +734,10 @@ def normalize_payload(
     received_at: str | None = None,
     fan_out_mode: str | None = None,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
-) -> list[dict[str, Any]]:
-    """Normalize a raw JSON payload into one or more kube-agents.signal/v1 dicts."""
+    max_items: int | None = None,
+    adapter_loader: Callable[[str], dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Normalize a raw JSON payload and return (signals, {'dropped_count': ...})."""
     if not isinstance(payload, (dict, list)):
         raise AdapterError("signal payload must be a JSON object or array")
     clean_source = to_dns_label(source, DEFAULT_SOURCE_LABEL)
@@ -721,7 +751,12 @@ def normalize_payload(
         if not isinstance(envelope, dict) or not envelope.get("unwrap_base64_json"):
             break
         active_adapter, active_payload, meta, reported_adapter = _unwrap_envelope(
-            active_adapter, active_payload, clean_source, meta, extra_dirs
+            active_adapter,
+            active_payload,
+            clean_source,
+            meta,
+            extra_dirs,
+            adapter_loader=adapter_loader,
         )
     if not isinstance(active_payload, (dict, list)):
         raise AdapterError("unwrapped signal payload must be a JSON object or array")
@@ -731,12 +766,19 @@ def normalize_payload(
         mode = fan_out_mode or str(fan_out.get("mode", DEFAULT_FAN_OUT_MODE))
         if mode not in VALID_FAN_OUT_MODES:
             raise AdapterError(f"unsupported fan_out mode: {mode!r}")
-        max_items = int(fan_out.get("max_items", DEFAULT_MAX_FAN_OUT_ITEMS))
+        limit = _effective_max_items(
+            int(fan_out.get("max_items", DEFAULT_MAX_FAN_OUT_ITEMS)), max_items
+        )
         raw_items = extract_path(
             str(fan_out["path"]), active_payload, active_payload, meta, clean_source
         )
         if isinstance(raw_items, list) and raw_items:
-            sliced = raw_items[:max_items] if max_items > 0 else raw_items
+            if limit > 0:
+                sliced = raw_items[:limit]
+                dropped_count = max(0, len(raw_items) - limit)
+            else:
+                sliced = raw_items
+                dropped_count = 0
             signals = [
                 _normalize_single(
                     active_adapter,
@@ -751,51 +793,89 @@ def normalize_payload(
                 for idx, entry in enumerate(sliced)
             ]
             if mode == FAN_OUT_MODE_GROUP:
-                return _group_signals(signals, active_adapter, active_payload, meta, clean_source)
-            return signals
+                signals = _group_signals(
+                    signals, active_adapter, active_payload, meta, clean_source
+                )
+            return signals, {"dropped_count": dropped_count, "raw_item_count": len(raw_items)}
         if fan_out.get("fallback_to_root", True):
-            return [
+            return (
+                [
+                    _normalize_single(
+                        active_adapter,
+                        reported_adapter,
+                        active_payload,
+                        active_payload,
+                        meta,
+                        clean_source,
+                        stamp,
+                        nonce="0",
+                    )
+                ],
+                {"dropped_count": 0, "raw_item_count": 1},
+            )
+        return [], {"dropped_count": 0, "raw_item_count": 0}
+
+    if isinstance(active_payload, list):
+        limit = _effective_max_items(DEFAULT_MAX_FAN_OUT_ITEMS, max_items)
+        sliced = active_payload[:limit] if limit > 0 else active_payload
+        dropped_count = max(0, len(active_payload) - limit) if limit > 0 else 0
+        return (
+            [
                 _normalize_single(
                     active_adapter,
                     reported_adapter,
-                    active_payload,
-                    active_payload,
+                    entry,
+                    {"items": active_payload},
                     meta,
                     clean_source,
                     stamp,
-                    nonce="0",
+                    nonce=str(idx),
                 )
-            ]
-        return []
+                for idx, entry in enumerate(sliced)
+            ],
+            {"dropped_count": dropped_count, "raw_item_count": len(active_payload)},
+        )
 
-    if isinstance(active_payload, list):
-        sliced = active_payload[:DEFAULT_MAX_FAN_OUT_ITEMS]
-        return [
+    return (
+        [
             _normalize_single(
                 active_adapter,
                 reported_adapter,
-                entry,
-                {"items": active_payload},
+                active_payload,
+                active_payload,
                 meta,
                 clean_source,
                 stamp,
-                nonce=str(idx),
+                nonce="0",
             )
-            for idx, entry in enumerate(sliced)
-        ]
+        ],
+        {"dropped_count": 0, "raw_item_count": 1},
+    )
 
-    return [
-        _normalize_single(
-            active_adapter,
-            reported_adapter,
-            active_payload,
-            active_payload,
-            meta,
-            clean_source,
-            stamp,
-            nonce="0",
-        )
-    ]
+
+def normalize_payload(
+    adapter: dict[str, Any],
+    payload: Any,
+    *,
+    source: str,
+    received_at: str | None = None,
+    fan_out_mode: str | None = None,
+    extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+    max_items: int | None = None,
+    adapter_loader: Callable[[str], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize a raw JSON payload into one or more kube-agents.signal/v1 dicts."""
+    signals, _ = normalize_payload_with_meta(
+        adapter,
+        payload,
+        source=source,
+        received_at=received_at,
+        fan_out_mode=fan_out_mode,
+        extra_dirs=extra_dirs,
+        max_items=max_items,
+        adapter_loader=adapter_loader,
+    )
+    return signals
 
 
 def select_snapshot_spec(adapter: dict[str, Any], signal: dict[str, Any]) -> str:

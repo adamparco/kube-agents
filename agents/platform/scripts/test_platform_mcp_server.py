@@ -2551,6 +2551,19 @@ class RecordOutcomeTests(unittest.TestCase):
         req.assert_called_once_with("POST", "/v1/value/runs", sample)
         self.assertEqual(out["run_id"], "r-1")
 
+    def test_record_outcome_docstring_documents_scale_and_cost_fields(self):
+        doc = platform_mcp_server.record_outcome.__doc__ or ""
+        for token in (
+            "cluster_count",
+            "cohort",
+            "clusters_truncated",
+            "session_id",
+            "token_usage",
+            "cost_usd",
+        ):
+            self.assertIn(token, doc)
+        self.assertNotIn("\u2014", doc)
+
 
 if __name__ == '__main__':
     unittest.main()

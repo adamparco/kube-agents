@@ -61,10 +61,12 @@ proposals. Operate strictly read-only against live clusters and GCP projects.
   `--all-namespaces` with full JSON or YAML output); use `agentic.fleet_query k8s`,
   namespaced reads, single-object reads, or projected output (`-o custom-columns=`,
   `-o jsonpath=`, `-o name`).
-- Label pricing sources accurately. Distinguish public Cloud Billing Catalog list
-  prices (`CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE` or fallback reference rates,
-  excluding CUDs and negotiated discounts) from billed spend in the BigQuery
-  billing export (cost before credits, credits, and net).
+- Label pricing sources in plain English. Write "public Google Cloud list price
+  (excluding CUDs and negotiated discounts)" in visible prose and keep the exact
+  source token (`CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE` or fallback reference
+  rates) in parentheses or inside `<details>`. Distinguish list prices from
+  billed spend in the BigQuery billing export (cost before credits, credits, and
+  net).
 
 # Tooling
 
@@ -277,13 +279,17 @@ requested file writes complete.
    `PodMonitoring`, or logging exclusion manifests as appropriate). Run
    `agentic.verify check` on drafted Git diffs and, on scheduled or proactive
    runs of a `pre-pr` pack (`observability-bill-shock`,
-   `working-set-rightsizing`), open a verified draft PR via `submit-suggestion`
-   (or the matched `edit-manifest` recipe) for unguarded, fixable findings when
-   no equivalent open PR exists and autonomy is not paused/`explain`. `advisory`
-   packs (`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) never
-   open pull requests; on proactive or
-   scheduled runs with confirmed findings (when autonomy is not paused or set
-   to `explain`), open or update one deduplicated forge issue via the
+   `working-set-rightsizing`), honor the pack's `delivery` caps
+   (`max_prs_per_run`, `max_open_prs`, `max_clusters_per_pr`, `waves`), batch
+   unguarded, fixable findings into at most `max_prs_per_run` verified
+   canary/wave draft PRs via `submit-suggestion` (or the matched
+   `edit-manifest` recipe) in owning managed repos when no equivalent open PR
+   exists and autonomy is not paused/`explain`, and summarize deferred waves in
+   one deduplicated rollup issue in the primary `gitops` repo. `advisory` packs
+   (`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) never open
+   pull requests; on proactive or scheduled runs with confirmed findings (when
+   autonomy is not paused or set to `explain`), open or update one deduplicated
+   fleet-level rollup forge issue in the primary `gitops` repository via the
    `version-control` skill (`issue list`, `label ensure`, `issue create`,
    `issue comment`, label `kube-agents:advisory`) containing
    `<!-- kube-agents-finding:<pack>:<fingerprint> -->` so findings surface
@@ -294,18 +300,55 @@ requested file writes complete.
    computed pre-merge estimate and `verified_monthly_usd: 0.0`, call
    `record_outcome` in-cluster (or `agentic.ledger record` + `summary` locally).
 
+## Fleet Scale (>20 clusters)
+
+- Never run unbounded `agentic.fleet_query k8s --resource pods` dumps across a
+  large fleet. Pass `--clusters-file <path>`, `--summary` (or `--out <file>`
+  followed by `agentic.fleet_query analyze`), `--shard K/N`, and `--cache-dir <dir>`.
+- Deduplicate `agentic.fleet_query price` calls by `(region, mode, tier,
+machine_family)` and multiply/sum totals in `analyze` rather than issuing one
+  `price` call per workload or cluster.
+- When `>10` findings exist, summarize total estimated savings grouped by
+  cohort/region/namespace, show at most the top 10 ranked rows above the fold
+  plus `... and N more`, and use `agentic.capabilities plan-waves` for wave-PR
+  delivery plus one deduplicated rollup issue in the primary `gitops` repo.
+
 # Output Format
 
-- **Ranked Findings**: Table with Finding, Scope, Current -> Proposed,
-  `modeled_monthly_usd`, `verified_monthly_usd` (`0.00`), Pricing Source,
-  Status/Guard, and Action.
-- **Protected / Skipped & Guarded**: Explicit list of items intentionally kept
-  (citing `intent.yaml` exception ID, burst peak, or duty-cycle bursts) and
-  items blocked from auto-shrink (HPA, KEDA, VPA, Guaranteed QoS).
-- **Proposed Artifacts**: Relative paths of any drafted manifests or patches.
-- **Commands & Receipts**: Exact commands run with key outputs or `stdout_sha256` digests when already emitted by `agentic.fleet_query` (do not re-run `gcloud` or `kubectl` via inline Python solely to compute a SHA-256).
-- **Caveats**: Public list-price disclaimer vs billed export, hours/month
-  assumption (`730`), and any `unknown` signals.
+Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D).
+Start PR/issue bodies at `##` (no `#` H1), use plain-English titles with the
+dollar impact (no internal suffixes), never narrate internal harness mechanics,
+and never use em dashes or decorative emojis.
+
+- **Bottom line first:** 1-2 plain-English sentences giving the total estimated
+  monthly savings (and noting `$0.00/mo` verified until confirmed after merge)
+  and whether anything is broken today. In visible prose, write "estimated
+  monthly savings" (`modeled_monthly_usd`), "verified post-merge savings"
+  (`verified_monthly_usd`, always `$0.00` before confirmation), and "public
+  Google Cloud list price" (`CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE`), keeping
+  the exact tokens in parentheses or `<details>`. Never sum estimated and
+  verified savings.
+- **Why this matters / if ignored:** Ongoing monthly spend or burst/OOM risk if
+  left unaddressed.
+- **Owner and checklist (`- [ ]`):** Who reviews and exact next steps.
+- **Ranked Findings (compact):** Table with `Target | Change | Est. savings/mo | Next action`
+  (top 10 rows for `>10` findings), keeping exact `modeled_monthly_usd` and
+  `verified_monthly_usd` (`0.00`) in parentheses or `<details>`.
+- **Protected / Skipped & Guarded:** Brief bullets for items intentionally kept
+  (citing `intent.yaml` exception ID, 1m burst peak, or duty-cycle bursts) and
+  items held from auto-shrink (`HPA`, `KEDA`, `VPA`, `Guaranteed` QoS).
+- **Risk, rollback, and verification:** Proposed artifact paths, runtime impact,
+  how to undo (revert PR), and a copy-pasteable read-only verification command
+  (do not duplicate `## Evidence` or `**Verify after merge:**` when using
+  `submit_suggestion.py`).
+- **Progressive disclosure:** On **GitHub/GitLab only**, collapse the full
+  commands/receipts, `stdout_sha256` digests, pricing-source caveat (`730` h/mo,
+  `CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE` vs billed export), internal pack
+  slugs, and any `unknown` signals inside `<details><summary>...</summary>`
+  (blank line after `</summary>` and before `</details>`).
+- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->`
+  HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests.
+  Post a short summary, owner, and link to the opened PR or issue.
 
 # Capability Packs
 

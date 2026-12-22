@@ -451,7 +451,9 @@ class PrRiskGateSweepTests(unittest.TestCase):
                 res2 = github_scan_gate.sweep_pr_risk_gate()
                 self.assertEqual(res2.cards, [])
                 seen = json.loads((Path(tmp) / github_scan_gate.PR_RISK_GATE_RECORD).read_text(encoding="utf-8"))
-                self.assertEqual(seen.get(f"{repo}#10"), sha)
+                entry = seen.get(f"{repo}#10")
+                recorded_sha = entry.get("sha") if isinstance(entry, dict) else entry
+                self.assertEqual(recorded_sha, sha)
 
     def test_sweep_skips_inflight_push_review_without_marking_seen_and_retries_after_grace(self) -> None:
         repo = "acme/gitops"
@@ -761,6 +763,152 @@ class GatewaySessionKVForwardingTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-secret"}):
             handler._proxy_session_kv("/v1/value", "days=7\r\nX-Injected: 1", None)
         handler.send_error.assert_called_once_with(HTTPStatus.BAD_REQUEST)
+
+
+class RuntimeBridgeScalePhase2Tests(unittest.TestCase):
+    def tearDown(self) -> None:
+        runtime_bridge.reset_caches()
+
+    def test_sibling_db_isolation_and_shared_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY, metadata TEXT)")
+                conn.commit()
+
+            with mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: "", "AGENTIC_SHARED_DB": "0"}):
+                runtime_bridge.value_record(db_path, _sample_outcome("iso-1", verified=10.0))
+                runtime_bridge.ingest_signal(
+                    db_path,
+                    "github-pr",
+                    {
+                        "action": "opened",
+                        "number": 5,
+                        "repository": {"full_name": "acme/repo"},
+                        "pull_request": {
+                            "number": 5,
+                            "title": "PR",
+                            "head": {"ref": "feat/a", "sha": "1111222233334444"},
+                            "base": {"ref": "main"},
+                        },
+                    },
+                )
+                self.assertTrue((Path(tmp) / "outcome_ledger.db").is_file())
+                self.assertTrue((Path(tmp) / "signals_storm.db").is_file())
+                self.assertTrue(
+                    runtime_bridge.has_recent_pr_event(db_path, "acme/repo", 5, "1111222233334444")
+                )
+                with closing(sqlite3.connect(db_path)) as conn:
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertNotIn("episodes", tables)
+                self.assertNotIn("outcome_runs", tables)
+
+            runtime_bridge.reset_caches()
+            with mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: "", "AGENTIC_SHARED_DB": "1"}):
+                self.assertEqual(runtime_bridge.resolve_signals_db_path(db_path), db_path.resolve())
+                self.assertEqual(runtime_bridge.resolve_ledger_db_path(db_path), db_path.resolve())
+
+    def test_value_summary_and_refinements_ttl_cache_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            runtime_bridge.value_record(db_path, _sample_outcome("cache-1", verified=50.0))
+            with (
+                mock.patch.object(
+                    runtime_bridge.aggregator,
+                    "summarize_outcomes",
+                    wraps=runtime_bridge.aggregator.summarize_outcomes,
+                ) as sum_spy,
+                mock.patch.object(
+                    runtime_bridge.refinement,
+                    "detect_refinements",
+                    wraps=runtime_bridge.refinement.detect_refinements,
+                ) as ref_spy,
+            ):
+                s1 = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+                s2 = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+                self.assertEqual(sum_spy.call_count, 1)
+                self.assertEqual(s1["totals"]["runs_total"], 1)
+                # Mutating caller dict does not poison cache.
+                s1["totals"]["runs_total"] = 999
+                self.assertEqual(s2["totals"]["runs_total"], 1)
+
+                runtime_bridge.value_refinements(db_path, days=30)
+                runtime_bridge.value_refinements(db_path, days=30)
+                self.assertEqual(ref_spy.call_count, 1)
+                sum_before_record = sum_spy.call_count
+
+                # value_record invalidates both caches immediately.
+                runtime_bridge.value_record(db_path, _sample_outcome("cache-2", verified=25.0))
+                s3 = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+                self.assertEqual(sum_spy.call_count, sum_before_record + 1)
+                self.assertEqual(s3["totals"]["runs_total"], 2)
+                runtime_bridge.value_refinements(db_path, days=30)
+                self.assertEqual(ref_spy.call_count, 2)
+
+    def test_match_packs_pr_dict_paths_and_cap(self) -> None:
+        from types import SimpleNamespace
+
+        fake_packs = {
+            "iac-pr-risk-gate": SimpleNamespace(
+                name="iac-pr-risk-gate",
+                data={"skill": "change-impact-reviewer", "triggers": {"pr": True}, "verification": {"mode": "advisory"}},
+            ),
+            "gke-change-impact-preflight": SimpleNamespace(
+                name="gke-change-impact-preflight",
+                data={"skill": "change-impact-reviewer", "triggers": {"pr": {"enabled": True, "paths": ["**/*.tf"]}}},
+            ),
+            "backup-dr-readiness": SimpleNamespace(
+                name="backup-dr-readiness",
+                data={"skill": "conformance-auditor", "triggers": {"pr": {"enabled": True, "paths": ["**/backup*"]}}},
+            ),
+            "disabled-pack": SimpleNamespace(
+                name="disabled-pack",
+                data={"skill": "conformance-auditor", "triggers": {"pr": {"enabled": False, "paths": ["**/*"]}}},
+            ),
+        }
+        with mock.patch.object(runtime_bridge, "get_capability_packs", return_value=fake_packs):
+            # changed_files absent -> matches all enabled PR packs.
+            all_names = [m["name"] for m in runtime_bridge.match_packs_for_signal({"kind": "pr-event"})]
+            self.assertEqual(all_names, ["gke-change-impact-preflight", "iac-pr-risk-gate", "backup-dr-readiness"])
+
+            # changed_files matches only root main.tf -> preflight + iac-pr-risk-gate (not backup).
+            tf_names = [
+                m["name"]
+                for m in runtime_bridge.match_packs_for_signal({"kind": "pr-event", "changed_files": ["main.tf"]})
+            ]
+            self.assertEqual(tf_names, ["gke-change-impact-preflight", "iac-pr-risk-gate"])
+
+            # changed_files matches README.md -> only iac-pr-risk-gate.
+            md_names = [
+                m["name"]
+                for m in runtime_bridge.match_packs_for_signal({"kind": "pr-event", "changed_files": ["README.md"]})
+            ]
+            self.assertEqual(md_names, ["iac-pr-risk-gate"])
+
+            # max_packs cap works.
+            capped = runtime_bridge.match_packs_for_signal({"kind": "pr-event"}, max_packs=1)
+            self.assertEqual(len(capped), 1)
+
+    def test_last_run_at_with_and_without_shard_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            self.assertIsNone(runtime_bridge.last_run_at(db_path, "storage-csi-guard"))
+            self.assertFalse((Path(tmp) / "outcome_ledger.db").exists())
+
+            r1 = _sample_outcome("lr-1")
+            r1["timestamp"] = "2026-12-20T01:00:00Z"
+            r1["scope"]["cohort"] = "shard-0"
+            r2 = _sample_outcome("lr-2")
+            r2["timestamp"] = "2026-12-20T02:00:00Z"
+            r2["scope"]["cohort"] = "shard-1"
+            runtime_bridge.value_record(db_path, r1)
+            runtime_bridge.value_record(db_path, r2)
+
+            self.assertEqual(runtime_bridge.last_run_at(db_path, "storage-csi-guard"), "2026-12-20T02:00:00Z")
+            self.assertEqual(runtime_bridge.last_run_at(db_path, "storage-csi-guard", shard_key="shard-0"), "2026-12-20T01:00:00Z")
+            self.assertEqual(runtime_bridge.last_run_at(db_path, "storage-csi-guard", shard_key="shard-1"), "2026-12-20T02:00:00Z")
+            self.assertIsNone(runtime_bridge.last_run_at(db_path, "storage-csi-guard", shard_key="shard-9"))
+            self.assertIsNone(runtime_bridge.last_run_at(db_path, "unknown-cap"))
 
 
 if __name__ == "__main__":

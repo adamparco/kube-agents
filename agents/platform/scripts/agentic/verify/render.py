@@ -10,7 +10,6 @@ classifies Terraform/OpenTofu and Config Connector (KCC) GKE changes into
 from __future__ import annotations
 
 import datetime
-import io
 import json
 import os
 import posixpath
@@ -19,7 +18,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,14 @@ RENDER_TIMEOUT_SECONDS = 60
 GIT_TIMEOUT_SECONDS = 30
 MAX_RENDER_BYTES = 16 * 1024 * 1024
 MAX_SOURCE_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_CHANGED_FILES = 200
+DEFAULT_MAX_RENDER_TARGETS = 25
+DEFAULT_MAX_TOTAL_RENDER_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_TOTAL_SECONDS = 180.0
+DEFAULT_MAX_WORKERS = 4
+_ARCHIVE_COPY_CHUNK = 65536
+_KUST_LS_PATTERNS = ("*kustomization*.yaml", "*kustomization*.yml", "*Kustomization")
+_MAX_KUST_CLOSURE_DEPTH = 10
 HELM_RELEASE_NAME = "verify-release"
 DEFAULT_BASE_REF = "HEAD~1"
 DEFAULT_HEAD_REF = "HEAD"
@@ -206,11 +216,13 @@ _CAMEL_BOUNDARY_RE = re.compile(r"(.)([A-Z][a-z]+)")
 _CAMEL_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
 _DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 _HCL_RESOURCE_RE = re.compile(r'\bresource\s+"([^"]+)"\s+"([^"]+)"\s*\{')
-_HCL_BLOCK_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+"[^"]*")*\s*\{')
+_HCL_BLOCK_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)(?:\s+"[^"]*")*\s*\{')
 _HCL_ATTR_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_-]*|"[^"]+")\s*=\s*(.*)$')
 _HCL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _HCL_LINE_COMMENT_RE = re.compile(r"(?:^|\s)(?:#|//).*$")
 _KUST_RESOURCES_RE = re.compile(r"^\s*-\s*([^\s#]+)")
+_KUST_PATH_FIELD_RE = re.compile(r"^\s*-?\s*path:\s*([^\s#]+)")
+_HELM_FILE_DEP_RE = re.compile(r"^\s*repository:\s*[\"']?file://([^\s\"'#]+)[\"']?")
 _SKIP_COPY_DIRS = frozenset({".git", "__pycache__", ".terraform"})
 _PLAN_REPLACE_ACTIONS = (["delete", "create"], ["create", "delete"])
 
@@ -240,32 +252,105 @@ def _normalize_rel_path(path: str) -> str:
     return posixpath.normpath(cleaned) if cleaned else ""
 
 
+def _remaining_timeout(deadline: float | None, default: float) -> float:
+    if deadline is None:
+        return default
+    return max(0.0, min(default, deadline - time.monotonic()))
+
+
 def _run_bounded(
     argv: Sequence[str],
     *,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
-    timeout: int = RENDER_TIMEOUT_SECONDS,
+    timeout: float = RENDER_TIMEOUT_SECONDS,
+    max_bytes: int = MAX_RENDER_BYTES,
 ) -> tuple[int, bytes, bytes, str]:
     """Run a subprocess without a shell, returning `(rc, stdout, stderr, error)`."""
+    if timeout <= 0:
+        return -1, b"", b"", f"command timed out after 0s: {argv[0]}"
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             list(argv),
             cwd=str(cwd) if cwd is not None else None,
             env=dict(env) if env is not None else None,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
     except FileNotFoundError:
         return -1, b"", b"", f"binary not found: {argv[0]}"
-    except subprocess.TimeoutExpired:
-        return -1, b"", b"", f"command timed out after {timeout}s: {argv[0]}"
     except OSError as exc:
         return -1, b"", b"", f"failed to run {argv[0]}: {exc}"
-    if len(proc.stdout) > MAX_RENDER_BYTES:
-        return -1, b"", proc.stderr[:MAX_SOURCE_FILE_BYTES], f"output exceeded {MAX_RENDER_BYTES} bytes"
-    return proc.returncode, proc.stdout, proc.stderr, ""
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = proc.stderr.read(_ARCHIVE_COPY_CHUNK)
+                if not chunk:
+                    break
+                if total < MAX_SOURCE_FILE_BYTES:
+                    keep = chunk[: MAX_SOURCE_FILE_BYTES - total]
+                    stderr_chunks.append(keep)
+                    total += len(keep)
+        finally:
+            proc.stderr.close()
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    stdout_buf = bytearray()
+    exceeded = False
+    timed_out = False
+    start = time.monotonic()
+
+    def _kill_on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        if proc.stdout is not None:
+            while True:
+                chunk = proc.stdout.read(_ARCHIVE_COPY_CHUNK)
+                if not chunk:
+                    break
+                if len(stdout_buf) + len(chunk) > max_bytes:
+                    exceeded = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                stdout_buf.extend(chunk)
+            proc.stdout.close()
+        proc.wait(timeout=max(1.0, timeout - (time.monotonic() - start) + 1.0))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+    finally:
+        timer.cancel()
+        err_thread.join(timeout=2.0)
+
+    stderr_bytes = b"".join(stderr_chunks)
+    if timed_out:
+        return -1, b"", stderr_bytes, f"command timed out after {timeout:g}s: {argv[0]}"
+    if exceeded:
+        return -1, b"", stderr_bytes, f"output exceeded {max_bytes} bytes"
+    return proc.returncode, bytes(stdout_buf), stderr_bytes, ""
 
 
 def _git_env() -> dict[str, str]:
@@ -277,60 +362,447 @@ def _git_env() -> dict[str, str]:
     }
 
 
-def _git_run(repo_dir: Path, *args: str) -> tuple[int, bytes, bytes, str]:
+def _git_run(
+    repo_dir: Path,
+    *args: str,
+    timeout: float = GIT_TIMEOUT_SECONDS,
+    max_bytes: int = MAX_RENDER_BYTES,
+) -> tuple[int, bytes, bytes, str]:
     return _run_bounded(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
         cwd=repo_dir,
         env=_git_env(),
-        timeout=GIT_TIMEOUT_SECONDS,
+        timeout=timeout,
+        max_bytes=max_bytes,
     )
 
 
-def _extract_git_ref(repo_dir: Path, ref: str, dest: Path) -> str:
-    """Export `ref` from `repo_dir` into `dest` via `git archive`. Returns error or `""`."""
-    rc, out, err, run_err = _git_run(repo_dir, "archive", "--format=tar", ref)
-    if run_err:
-        return run_err
-    if rc != 0:
-        return f"git archive {ref} failed: {err.decode('utf-8', errors='replace').strip()}"
-    dest_resolved = dest.resolve()
+def _is_unsafe_rel_member(name: str) -> bool:
+    if not name or name.startswith(("/", "\\")):
+        return True
+    cleaned = name.replace("\\", "/")
+    parts = cleaned.split("/")
+    if ".." in parts:
+        return True
+    norm = posixpath.normpath(cleaned)
+    return norm.startswith(("/", "../")) or norm == ".."
+
+
+def _extract_git_ref(
+    repo_dir: Path,
+    ref: str,
+    dest: Path,
+    paths: Sequence[str] | None = None,
+    *,
+    deadline: float | None = None,
+    max_total_bytes: int | None = None,
+) -> str:
+    """Stream-export `ref` (or `paths` within it) from `repo_dir` into `dest` via `git archive`."""
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", ref]
+    if paths:
+        clean_paths = [p for p in paths if p and p != "."]
+        if clean_paths:
+            argv.extend(["--", *clean_paths])
+    timeout = _remaining_timeout(deadline, float(max(GIT_TIMEOUT_SECONDS, RENDER_TIMEOUT_SECONDS)))
+    if timeout <= 0:
+        return f"git archive {ref} timed out before starting"
     try:
-        with tarfile.open(fileobj=io.BytesIO(out), mode="r:") as archive:
-            for member in archive.getmembers():
-                if member.issym() or member.islnk() or member.isdev():
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(repo_dir),
+            env=_git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return f"failed to run git archive {ref}: {exc}"
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = proc.stderr.read(_ARCHIVE_COPY_CHUNK)
+                if not chunk:
+                    break
+                if total < MAX_SOURCE_FILE_BYTES:
+                    keep = chunk[: MAX_SOURCE_FILE_BYTES - total]
+                    stderr_chunks.append(keep)
+                    total += len(keep)
+        finally:
+            proc.stderr.close()
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    dest_resolved = dest.resolve()
+    extracted_bytes = 0
+    error_msg = ""
+    try:
+        if proc.stdout is None:
+            return f"git archive {ref} produced no stdout pipe"
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for member in archive:
+                if deadline is not None and time.monotonic() >= deadline:
+                    error_msg = f"git archive {ref} exceeded render deadline"
+                    break
+                raw_name = member.name
+                if raw_name in (".", "./"):
                     continue
-                target = (dest / member.name).resolve()
+                if _is_unsafe_rel_member(raw_name):
+                    error_msg = f"unsafe archive member path: {raw_name}"
+                    break
+                target = (dest / raw_name).resolve()
                 if target != dest_resolved and dest_resolved not in target.parents:
-                    return f"unsafe archive member path: {member.name}"
+                    error_msg = f"unsafe archive member path: {raw_name}"
+                    break
+                if member.issym() or member.islnk():
+                    link = member.linkname or ""
+                    if link.startswith(("/", "\\")):
+                        error_msg = f"unsafe archive member link: {raw_name}"
+                        break
+                    base_dir = target.parent if member.issym() else dest
+                    link_target = (base_dir / link).resolve()
+                    if link_target != dest_resolved and dest_resolved not in link_target.parents:
+                        error_msg = f"unsafe archive member link: {raw_name}"
+                        break
+                    continue
+                if member.isdev():
+                    continue
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                 elif member.isfile() and member.size <= MAX_SOURCE_FILE_BYTES:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     extracted = archive.extractfile(member)
                     if extracted is not None:
-                        target.write_bytes(extracted.read())
+                        written = 0
+                        with target.open("wb") as out_fh:
+                            while True:
+                                chunk = extracted.read(_ARCHIVE_COPY_CHUNK)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                extracted_bytes += len(chunk)
+                                if written > MAX_SOURCE_FILE_BYTES:
+                                    break
+                                if max_total_bytes is not None and extracted_bytes > max_total_bytes:
+                                    error_msg = f"extracted archive exceeded {max_total_bytes} bytes"
+                                    break
+                                out_fh.write(chunk)
+                        if error_msg:
+                            target.unlink(missing_ok=True)
+                            break
+                        if written > MAX_SOURCE_FILE_BYTES:
+                            target.unlink(missing_ok=True)
     except (tarfile.TarError, OSError) as exc:
-        return f"could not unpack archive for {ref}: {exc}"
+        if not error_msg:
+            error_msg = f"could not unpack archive for {ref}: {exc}"
+    finally:
+        if error_msg:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=max(1.0, _remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS))))
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+        err_thread.join(timeout=2.0)
+
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+    if proc.returncode not in (0, None) and not error_msg:
+        return f"git archive {ref} failed: {stderr_text}"
+    if proc.returncode not in (0, None) and stderr_text and error_msg.startswith("could not unpack archive"):
+        return f"git archive {ref} failed: {stderr_text}"
+    return error_msg
+
+
+def _copy_working_paths(
+    repo_dir: Path,
+    dest: Path,
+    paths: Sequence[str] | None = None,
+    *,
+    deadline: float | None = None,
+    max_total_bytes: int | None = None,
+) -> str:
+    """Copy selected working-tree files/directories into `dest`, skipping `.git` and unsafe symlinks."""
+    repo_resolved = repo_dir.resolve()
+    dest_resolved = dest.resolve()
+    copied_bytes = 0
+    try:
+        roots: list[str]
+        if not paths or any(p in ("", ".") for p in paths):
+            roots = [""]
+        else:
+            roots = list(paths)
+        for rel in roots:
+            if rel and _is_unsafe_rel_member(rel):
+                return f"unsafe working tree path: {rel}"
+            src_root = (repo_dir / rel) if rel else repo_dir
+            if src_root.is_symlink():
+                resolved_link = src_root.resolve()
+                if resolved_link != repo_resolved and repo_resolved not in resolved_link.parents:
+                    return f"unsafe working tree symlink: {rel}"
+                continue
+            if not src_root.exists():
+                continue
+            if src_root.is_file():
+                target = (dest / rel).resolve()
+                if target != dest_resolved and dest_resolved not in target.parents:
+                    return f"unsafe working tree path: {rel}"
+                size = src_root.stat().st_size
+                if size <= MAX_SOURCE_FILE_BYTES:
+                    copied_bytes += size
+                    if max_total_bytes is not None and copied_bytes > max_total_bytes:
+                        return f"copied working tree exceeded {max_total_bytes} bytes"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src_root, target)
+                continue
+            for root, dirs, files in os.walk(src_root, followlinks=False):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return "working tree copy exceeded render deadline"
+                dirs[:] = sorted(d for d in dirs if d not in _SKIP_COPY_DIRS)
+                rel_root = Path(root).relative_to(repo_dir)
+                target_dir = dest / rel_root
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for filename in sorted(files):
+                    src = Path(root) / filename
+                    if src.is_symlink():
+                        resolved_link = src.resolve()
+                        if resolved_link != repo_resolved and repo_resolved not in resolved_link.parents:
+                            return f"unsafe working tree symlink: {rel_root / filename}"
+                        continue
+                    size = src.stat().st_size
+                    if size <= MAX_SOURCE_FILE_BYTES:
+                        copied_bytes += size
+                        if max_total_bytes is not None and copied_bytes > max_total_bytes:
+                            return f"copied working tree exceeded {max_total_bytes} bytes"
+                        shutil.copyfile(src, target_dir / filename)
+    except OSError as exc:
+        return f"could not copy working tree: {exc}"
     return ""
 
 
 def _copy_working_tree(repo_dir: Path, dest: Path) -> str:
     """Copy a local working directory into `dest`, skipping `.git` and symlinks."""
+    return _copy_working_paths(repo_dir, dest)
+
+
+def _git_cat_file_batch_check(
+    repo_dir: Path,
+    ref: str,
+    paths: Sequence[str],
+    *,
+    allow_types: frozenset[str] = frozenset({"blob"}),
+    deadline: float | None = None,
+) -> set[str]:
+    """Return subset of `paths` existing as `allow_types` at `ref` via `git cat-file --batch-check`."""
+    unique = list(dict.fromkeys(p for p in paths if p and p != "."))
+    if not unique:
+        return set()
+    timeout = _remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS))
+    if timeout <= 0:
+        return set()
     try:
-        for root, dirs, files in os.walk(repo_dir, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in _SKIP_COPY_DIRS)
-            rel_root = Path(root).relative_to(repo_dir)
-            target_dir = dest / rel_root
-            target_dir.mkdir(parents=True, exist_ok=True)
-            for filename in sorted(files):
-                src = Path(root) / filename
-                if src.is_symlink():
+        proc = subprocess.Popen(
+            ["git", "-c", "core.hooksPath=/dev/null", "cat-file", "--batch-check"],
+            cwd=str(repo_dir),
+            env=_git_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return set()
+
+    payload = "".join(f"{ref}:{p}\n" for p in unique).encode("utf-8", errors="surrogateescape")
+
+    def _feed() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+    found: set[str] = set()
+    try:
+        if proc.stdout is not None:
+            for rel in unique:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                text = line.rstrip(b"\r\n")
+                if text.endswith((b" missing", b" ambiguous")):
                     continue
-                if src.stat().st_size <= MAX_SOURCE_FILE_BYTES:
-                    shutil.copyfile(src, target_dir / filename)
-    except OSError as exc:
-        return f"could not copy working tree: {exc}"
-    return ""
+                parts = text.split(b" ", 2)
+                if len(parts) == 3 and parts[1].decode("ascii", errors="replace") in allow_types:
+                    found.add(rel)
+            proc.stdout.close()
+        proc.wait(timeout=max(1.0, timeout))
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+    finally:
+        feeder.join(timeout=2.0)
+    return found
+
+
+def _git_read_blobs(
+    repo_dir: Path,
+    ref: str,
+    paths: Sequence[str],
+    *,
+    max_bytes: int = MAX_SOURCE_FILE_BYTES,
+    deadline: float | None = None,
+) -> dict[str, str | None]:
+    """Read multiple blobs at `ref` using a single batched `git cat-file --batch`."""
+    unique = list(dict.fromkeys(p for p in paths if p and p != "."))
+    if not unique:
+        return {}
+    timeout = _remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS))
+    if timeout <= 0:
+        return {p: None for p in unique}
+    try:
+        proc = subprocess.Popen(
+            ["git", "-c", "core.hooksPath=/dev/null", "cat-file", "--batch"],
+            cwd=str(repo_dir),
+            env=_git_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return {p: None for p in unique}
+
+    payload = "".join(f"{ref}:{p}\n" for p in unique).encode("utf-8", errors="surrogateescape")
+
+    def _feed() -> None:
+        if proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+    result: dict[str, str | None] = {p: None for p in unique}
+    try:
+        if proc.stdout is not None:
+            for rel in unique:
+                header = proc.stdout.readline()
+                if not header:
+                    break
+                text = header.rstrip(b"\r\n")
+                if text.endswith((b" missing", b" ambiguous")):
+                    continue
+                parts = text.split(b" ", 2)
+                if len(parts) != 3:
+                    continue
+                obj_type = parts[1]
+                try:
+                    size = int(parts[2])
+                except ValueError:
+                    break
+                keep = obj_type == b"blob" and 0 <= size <= max_bytes
+                buf = bytearray() if keep else None
+                remaining = size
+                while remaining > 0:
+                    chunk = proc.stdout.read(min(_ARCHIVE_COPY_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    if buf is not None:
+                        buf.extend(chunk)
+                    remaining -= len(chunk)
+                # Consume trailing LF separator after object payload.
+                if remaining == 0:
+                    proc.stdout.read(1)
+                if buf is not None and remaining == 0:
+                    result[rel] = bytes(buf).decode("utf-8", errors="replace")
+            proc.stdout.close()
+        proc.wait(timeout=max(1.0, timeout))
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+    finally:
+        feeder.join(timeout=2.0)
+    return result
+
+
+def _read_working_files(
+    repo_dir: Path,
+    paths: Sequence[str],
+    *,
+    max_bytes: int = MAX_SOURCE_FILE_BYTES,
+) -> dict[str, str | None]:
+    """Read selected non-symlink files directly from `repo_dir` without copying the tree."""
+    repo_resolved = repo_dir.resolve()
+    result: dict[str, str | None] = {}
+    for rel in paths:
+        if not rel or _is_unsafe_rel_member(rel):
+            result[rel] = None
+            continue
+        candidate = repo_dir / rel
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                result[rel] = None
+                continue
+            resolved = candidate.resolve()
+            if resolved != repo_resolved and repo_resolved not in resolved.parents:
+                result[rel] = None
+                continue
+            if candidate.stat().st_size > max_bytes:
+                result[rel] = None
+                continue
+            result[rel] = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            result[rel] = None
+    return result
+
+
+def _collapse_extract_paths(paths: Sequence[str]) -> list[str]:
+    """Remove redundant nested subpaths so each subtree is archived once."""
+    cleaned = sorted({_normalize_rel_path(p) for p in paths})
+    if any(p in ("", ".") for p in cleaned):
+        return [""]
+    kept: list[str] = []
+    for path in cleaned:
+        if any(path == prev or path.startswith(f"{prev}/") for prev in kept):
+            continue
+        kept.append(path)
+    return kept
 
 
 def _parse_yaml_documents(text: str, source_label: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -353,7 +825,12 @@ def _parse_yaml_documents(text: str, source_label: str) -> tuple[list[dict[str, 
     return docs, errors
 
 
-def render_helm_dir(chart_dir: Path, *, no_hooks: bool = False) -> tuple[str | None, str]:
+def render_helm_dir(
+    chart_dir: Path,
+    *,
+    no_hooks: bool = False,
+    timeout: float = RENDER_TIMEOUT_SECONDS,
+) -> tuple[str | None, str]:
     """Run offline `helm template` on `chart_dir`. Returns `(yaml_text, error)`."""
     helm_bin = shutil.which("helm")
     if not helm_bin:
@@ -369,7 +846,7 @@ def render_helm_dir(chart_dir: Path, *, no_hooks: bool = False) -> tuple[str | N
         argv = [helm_bin, "template", HELM_RELEASE_NAME, str(chart_dir), "--skip-tests"]
         if no_hooks:
             argv.append("--no-hooks")
-        rc, out, err, run_err = _run_bounded(argv, env=env, timeout=RENDER_TIMEOUT_SECONDS)
+        rc, out, err, run_err = _run_bounded(argv, env=env, timeout=timeout)
     if run_err:
         return None, run_err
     if rc != 0:
@@ -378,7 +855,11 @@ def render_helm_dir(chart_dir: Path, *, no_hooks: bool = False) -> tuple[str | N
     return out.decode("utf-8", errors="replace"), ""
 
 
-def render_kustomize_dir(overlay_dir: Path) -> tuple[str | None, str]:
+def render_kustomize_dir(
+    overlay_dir: Path,
+    *,
+    timeout: float = RENDER_TIMEOUT_SECONDS,
+) -> tuple[str | None, str]:
     """Run offline `kubectl kustomize` (fallback `kustomize build`). Returns `(yaml_text, error)`."""
     kubectl_bin = shutil.which("kubectl")
     kustomize_bin = shutil.which("kustomize")
@@ -388,7 +869,7 @@ def render_kustomize_dir(overlay_dir: Path) -> tuple[str | None, str]:
         argv = [kustomize_bin, "build", str(overlay_dir)]
     else:
         return None, "neither kubectl nor kustomize binary found on PATH"
-    rc, out, err, run_err = _run_bounded(argv, timeout=RENDER_TIMEOUT_SECONDS)
+    rc, out, err, run_err = _run_bounded(argv, timeout=timeout)
     if run_err:
         return None, run_err
     if rc != 0:
@@ -414,8 +895,352 @@ def _find_ancestor_marker(root: Path, rel_path: str, markers: frozenset[str]) ->
         parent = next_parent
 
 
+def _ancestor_dirs(rel_path: str) -> list[str]:
+    """Return ancestor directories of `rel_path` from nearest to repo root (`""`)."""
+    dirs: list[str] = []
+    parent = posixpath.dirname(rel_path)
+    while True:
+        dirs.append("" if parent in ("", ".") else parent)
+        if not parent or parent == ".":
+            break
+        next_parent = posixpath.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+    return dirs
+
+
+def _marker_candidates_for_paths(paths: Sequence[str], markers: frozenset[str]) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for rel in paths:
+        for anc in _ancestor_dirs(rel):
+            for marker in sorted(markers):
+                cand = posixpath.join(anc, marker) if anc else marker
+                if cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+    return candidates
+
+
+def _existing_markers(
+    repo_dir: Path,
+    ref: str | None,
+    candidates: Sequence[str],
+    *,
+    deadline: float | None = None,
+) -> set[str]:
+    if not candidates:
+        return set()
+    if ref is not None:
+        return _git_cat_file_batch_check(repo_dir, ref, candidates, deadline=deadline)
+    return {cand for cand in candidates if (repo_dir / cand).is_file() and not (repo_dir / cand).is_symlink()}
+
+
+def _find_ancestor_in_set(rel_path: str, markers: frozenset[str], existing: set[str]) -> str | None:
+    for anc in _ancestor_dirs(rel_path):
+        for marker in markers:
+            cand = posixpath.join(anc, marker) if anc else marker
+            if cand in existing:
+                return anc
+    return None
+
+
+def _parse_kust_local_refs(text: str, kdir: str, *, include_patch_paths: bool = False) -> list[str]:
+    refs: list[str] = []
+    for line in text.splitlines():
+        raw = ""
+        m = _KUST_RESOURCES_RE.match(line)
+        if m is not None:
+            raw = m.group(1)
+        elif include_patch_paths:
+            mp = _KUST_PATH_FIELD_RE.match(line)
+            if mp is not None:
+                raw = mp.group(1)
+        if not raw:
+            continue
+        raw = raw.strip().strip("\"'")
+        if not raw or raw.startswith(("http://", "https://", "git::", "ssh://", "oci://")):
+            continue
+        if "=" in raw:
+            # Skip configMapGenerator/secretGenerator literals (key=value) unless pointing at a file (key=path).
+            _, _, rhs = raw.partition("=")
+            if not include_patch_paths or "/" not in rhs:
+                continue
+            raw = rhs
+        resolved = posixpath.normpath(posixpath.join(kdir, raw)) if kdir else posixpath.normpath(raw)
+        resolved = "" if resolved == "." else resolved
+        if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
+            continue
+        refs.append(resolved)
+    return refs
+
+
+def _git_kustomize_paths(
+    repo_dir: Path,
+    ref: str | None,
+    changed_files: Sequence[str],
+    *,
+    deadline: float | None = None,
+) -> list[str]:
+    """List candidate Kustomization file paths using `git ls-files` instead of `os.walk`."""
+    candidates: set[str] = set()
+    timeout = _remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS))
+    rc, out, _, run_err = _git_run(
+        repo_dir, "ls-files", "-z", "--", *_KUST_LS_PATTERNS, timeout=timeout, max_bytes=DEFAULT_MAX_TOTAL_RENDER_BYTES
+    )
+    if rc == 0 and not run_err:
+        for entry in out.split(b"\x00"):
+            if entry:
+                candidates.add(_normalize_rel_path(entry.decode("utf-8", errors="replace")))
+    if ref is None:
+        rc2, out2, _, run_err2 = _git_run(
+            repo_dir,
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            *_KUST_LS_PATTERNS,
+            timeout=_remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS)),
+            max_bytes=DEFAULT_MAX_TOTAL_RENDER_BYTES,
+        )
+        if rc2 == 0 and not run_err2:
+            for entry in out2.split(b"\x00"):
+                if entry:
+                    candidates.add(_normalize_rel_path(entry.decode("utf-8", errors="replace")))
+    else:
+        rc3, out3, _, run_err3 = _git_run(
+            repo_dir,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            ref,
+            timeout=_remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS)),
+            max_bytes=DEFAULT_MAX_TOTAL_RENDER_BYTES,
+        )
+        if rc3 == 0 and not run_err3:
+            for entry in out3.split(b"\x00"):
+                if entry:
+                    norm = _normalize_rel_path(entry.decode("utf-8", errors="replace"))
+                    if posixpath.basename(norm) in KUSTOMIZE_FILENAMES:
+                        candidates.add(norm)
+    for rel in changed_files:
+        if posixpath.basename(rel) in KUSTOMIZE_FILENAMES:
+            candidates.add(rel)
+    filtered = sorted(p for p in candidates if p and posixpath.basename(p) in KUSTOMIZE_FILENAMES)
+    if ref is None:
+        return [p for p in filtered if (repo_dir / p).is_file() and not (repo_dir / p).is_symlink()]
+    return filtered
+
+
+def _find_kustomize_roots_git(
+    repo_dir: Path,
+    ref: str | None,
+    kust_candidates: Sequence[str],
+    changed_files: Sequence[str],
+    *,
+    deadline: float | None = None,
+) -> tuple[list[str], set[str], dict[str, str]]:
+    """Fast git-indexed Kustomize discovery returning `(roots, covered, texts_by_dir)`."""
+    if not kust_candidates:
+        return [], set(), {}
+    marker_cands = _marker_candidates_for_paths(kust_candidates, KUSTOMIZE_FILENAMES)
+    existing = _existing_markers(repo_dir, ref, marker_cands, deadline=deadline)
+    direct: dict[str, set[str]] = {}
+    for rel in kust_candidates:
+        marker_dir = _find_ancestor_in_set(rel, KUSTOMIZE_FILENAMES, existing)
+        if marker_dir is not None:
+            direct.setdefault(marker_dir, set()).add(rel)
+    overlay_roots = set(direct)
+    covered: set[str] = set().union(*direct.values()) if direct else set()
+    changed_set = set(kust_candidates)
+    changed_ancestors: set[str] = set()
+    for rel in kust_candidates:
+        for anc in _ancestor_dirs(rel):
+            if anc:
+                changed_ancestors.add(anc)
+
+    all_kust_files = _git_kustomize_paths(repo_dir, ref, changed_files, deadline=deadline)
+    if not all_kust_files:
+        return sorted(overlay_roots), covered, {}
+    if ref is not None:
+        blobs = _git_read_blobs(repo_dir, ref, all_kust_files, deadline=deadline)
+    else:
+        blobs = _read_working_files(repo_dir, all_kust_files)
+
+    texts_by_dir: dict[str, str] = {}
+    for kfile in all_kust_files:
+        text = blobs.get(kfile)
+        if text is None:
+            continue
+        kdir = posixpath.dirname(kfile)
+        kdir = "" if kdir in ("", ".") else kdir
+        if kdir in texts_by_dir:
+            continue
+        texts_by_dir[kdir] = text
+        if kdir in overlay_roots:
+            continue
+        for resolved in _parse_kust_local_refs(text, kdir):
+            if resolved in direct or resolved in changed_set or (resolved and resolved in changed_ancestors):
+                overlay_roots.add(kdir)
+                break
+    return sorted(overlay_roots), covered, texts_by_dir
+
+
+def _expand_kustomize_extract_paths(
+    kust_roots: Sequence[str],
+    repo_dir: Path,
+    ref: str | None,
+    texts_by_dir: dict[str, str],
+    *,
+    deadline: float | None = None,
+) -> list[str]:
+    """Include local referenced bases/files for Kustomize roots so offline builds succeed."""
+    paths: set[str] = set(kust_roots)
+    if "" in paths:
+        return [""]
+    visited_dirs: set[str] = set()
+    frontier: list[str] = list(kust_roots)
+    for _ in range(_MAX_KUST_CLOSURE_DEPTH):
+        if not frontier or "" in paths:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        next_dirs: list[str] = []
+        missing_kdirs = [d for d in frontier if d not in visited_dirs and d not in texts_by_dir]
+        if missing_kdirs:
+            to_read = [posixpath.join(d, name) if d else name for d in missing_kdirs for name in sorted(KUSTOMIZE_FILENAMES)]
+            blobs = _git_read_blobs(repo_dir, ref, to_read, deadline=deadline) if ref is not None else _read_working_files(repo_dir, to_read)
+            for kfile, text in blobs.items():
+                if text is not None:
+                    kd = posixpath.dirname(kfile)
+                    texts_by_dir.setdefault("" if kd in ("", ".") else kd, text)
+        for kdir in frontier:
+            if kdir in visited_dirs:
+                continue
+            visited_dirs.add(kdir)
+            text = texts_by_dir.get(kdir)
+            if not text:
+                continue
+            for resolved in _parse_kust_local_refs(text, kdir, include_patch_paths=True):
+                if resolved == "":
+                    return [""]
+                paths.add(resolved)
+                parent = posixpath.dirname(resolved)
+                if parent and parent not in (".", ""):
+                    paths.add(parent)
+                if resolved not in visited_dirs:
+                    next_dirs.append(resolved)
+        frontier = next_dirs
+    return _collapse_extract_paths(list(paths))
+
+
+def _expand_helm_extract_paths(
+    helm_roots: Sequence[str],
+    repo_dir: Path,
+    ref: str | None,
+    *,
+    deadline: float | None = None,
+) -> list[str]:
+    """Include local `file://` Chart.yaml dependencies when archiving Helm charts."""
+    paths: set[str] = set(helm_roots)
+    if "" in paths:
+        return [""]
+    chart_files = [posixpath.join(r, name) for r in helm_roots for name in sorted(CHART_FILENAMES)]
+    blobs = _git_read_blobs(repo_dir, ref, chart_files, deadline=deadline) if ref is not None else _read_working_files(repo_dir, chart_files)
+    for cfile, text in blobs.items():
+        if not text:
+            continue
+        cdir = posixpath.dirname(cfile)
+        for line in text.splitlines():
+            m = _HELM_FILE_DEP_RE.match(line)
+            if m is None:
+                continue
+            raw = m.group(1)
+            resolved = posixpath.normpath(posixpath.join(cdir, raw)) if cdir else posixpath.normpath(raw)
+            resolved = "" if resolved == "." else resolved
+            if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
+                continue
+            paths.add(resolved)
+    return _collapse_extract_paths(list(paths))
+
+
+def _git_changed_files_and_stats(
+    repo_dir: Path,
+    base_ref: str,
+    head_ref: str | None,
+    *,
+    deadline: float | None = None,
+    max_bytes: int = DEFAULT_MAX_TOTAL_RENDER_BYTES,
+) -> tuple[list[str], dict[str, int], str]:
+    """Compute changed files via `--name-only --no-renames -z` and stats via `--numstat`."""
+    ref_args = (base_ref, head_ref) if head_ref else (base_ref,)
+    rc, name_out, name_err, run_err = _git_run(
+        repo_dir,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        *ref_args,
+        timeout=_remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS)),
+        max_bytes=max_bytes,
+    )
+    if run_err or rc != 0:
+        msg = run_err or name_err.decode("utf-8", errors="replace").strip() or f"git diff exit {rc}"
+        return [], {"files": 0, "added_lines": 0, "removed_lines": 0, "total_lines": 0}, msg
+    files: list[str] = []
+    seen: set[str] = set()
+    for raw in name_out.split(b"\x00"):
+        if not raw:
+            continue
+        path = _normalize_rel_path(raw.decode("utf-8", errors="replace"))
+        if path and path not in seen:
+            seen.add(path)
+            files.append(path)
+
+    added = 0
+    removed = 0
+    rc_s, stat_out, stat_err, stat_run_err = _git_run(
+        repo_dir,
+        "diff",
+        "--numstat",
+        "--no-renames",
+        "-z",
+        *ref_args,
+        timeout=_remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS)),
+        max_bytes=max_bytes,
+    )
+    if rc_s == 0 and not stat_run_err:
+        for entry in stat_out.split(b"\x00"):
+            if not entry:
+                continue
+            parts = entry.decode("utf-8", errors="replace").split("\t", 2)
+            if len(parts) < 2:
+                continue
+            if parts[0].isdigit():
+                added += int(parts[0])
+            if parts[1].isdigit():
+                removed += int(parts[1])
+    elif stat_run_err or rc_s != 0:
+        msg = stat_run_err or stat_err.decode("utf-8", errors="replace").strip() or f"git diff --numstat exit {rc_s}"
+        return files, {"files": len(files), "added_lines": 0, "removed_lines": 0, "total_lines": 0}, msg
+    return files, {"files": len(files), "added_lines": added, "removed_lines": removed, "total_lines": added + removed}, ""
+
+
+def _tag_source_root(docs: Sequence[dict[str, Any]], source_root: str) -> None:
+    if not source_root:
+        return
+    for doc in docs:
+        doc.setdefault("_source_root", source_root)
+
+
 def _find_kustomize_roots(root: Path, changed_paths: Sequence[str]) -> tuple[list[str], set[str]]:
     """Find kustomization directories impacted by `changed_paths` and paths covered by them."""
+    if not changed_paths:
+        return [], set()
     direct: dict[str, set[str]] = {}
     for rel in changed_paths:
         marker_dir = _find_ancestor_marker(root, rel, KUSTOMIZE_FILENAMES)
@@ -431,6 +1256,8 @@ def _find_kustomize_roots(root: Path, changed_paths: Sequence[str]) -> tuple[lis
 
     overlay_roots = set(direct)
     covered: set[str] = set().union(*direct.values()) if direct else set()
+    changed_set = set(changed_paths)
+    changed_ancestors = {anc for rel in changed_paths for anc in _ancestor_dirs(rel) if anc}
     for kdir in all_kust_dirs:
         if kdir in overlay_roots:
             continue
@@ -441,13 +1268,8 @@ def _find_kustomize_roots(root: Path, changed_paths: Sequence[str]) -> tuple[lis
             text = kpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        refs = [_KUST_RESOURCES_RE.match(line).group(1) for line in text.splitlines() if _KUST_RESOURCES_RE.match(line)]
-        for ref in refs:
-            if ref.startswith(("http://", "https://", "git::")):
-                continue
-            resolved = posixpath.normpath(posixpath.join(kdir, ref)) if kdir else posixpath.normpath(ref)
-            resolved = "" if resolved == "." else resolved
-            if resolved in direct or resolved in changed_paths or any(p.startswith(f"{resolved}/") for p in changed_paths if resolved):
+        for resolved in _parse_kust_local_refs(text, kdir):
+            if resolved in direct or resolved in changed_set or (resolved and resolved in changed_ancestors):
                 overlay_roots.add(kdir)
                 break
     return sorted(overlay_roots), covered
@@ -568,10 +1390,14 @@ def _parse_hcl_body(body: str, prefix: str = "") -> dict[str, Any]:
             pos += 1
         if pos >= length:
             break
-        rest = body[pos:]
-        attr_match = _HCL_ATTR_RE.match(rest.splitlines()[0])
-        block_match = _HCL_BLOCK_RE.match(rest)
-        if attr_match is not None and (block_match is None or "=" in rest.splitlines()[0].split("{", 1)[0]):
+        nl = body.find("\n", pos)
+        line_end_scan = length if nl < 0 else nl
+        line = body[pos:line_end_scan]
+        if line.endswith("\r"):
+            line = line[:-1]
+        attr_match = _HCL_ATTR_RE.match(line)
+        block_match = _HCL_BLOCK_RE.match(body, pos)
+        if attr_match is not None and (block_match is None or "=" in line.split("{", 1)[0]):
             raw_key = attr_match.group(1)
             key = raw_key[1:-1] if raw_key.startswith('"') and raw_key.endswith('"') else raw_key
             full_key = f"{prefix}.{key}" if prefix else key
@@ -609,7 +1435,7 @@ def _parse_hcl_body(body: str, prefix: str = "") -> dict[str, Any]:
             continue
         if block_match is not None:
             bname = block_match.group(1)
-            brace_idx = pos + block_match.end() - 1
+            brace_idx = block_match.end() - 1
             close_idx = _find_matching_brace(body, brace_idx)
             if close_idx < 0:
                 break
@@ -791,6 +1617,7 @@ def classify_terraform_diff(
     *,
     file_path: str = "",
     provider_schema: Mapping[str, Any] | None = None,
+    schema_force_new: Mapping[str, frozenset[str]] | None = None,
     is_json: bool = False,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """Classify Terraform/OpenTofu HCL or JSON diff.
@@ -801,7 +1628,7 @@ def classify_terraform_diff(
     """
     if before_text is None or after_text is None:
         return [], DISRUPTION_UNKNOWN, False
-    schema_map = parse_provider_schema_force_new(provider_schema)
+    schema_map = schema_force_new if schema_force_new is not None else parse_provider_schema_force_new(provider_schema)
     if is_json or file_path.lower().endswith(TF_JSON_SUFFIXES):
         before_res = parse_tf_json_resources(before_text)
         after_res = parse_tf_json_resources(after_text)
@@ -1117,6 +1944,11 @@ def render_changes(
     plan_json: Mapping[str, Any] | None = None,
     provider_schema: Mapping[str, Any] | None = None,
     no_hooks: bool = False,
+    max_changed_files: int = DEFAULT_MAX_CHANGED_FILES,
+    max_render_targets: int = DEFAULT_MAX_RENDER_TARGETS,
+    max_total_render_bytes: int = DEFAULT_MAX_TOTAL_RENDER_BYTES,
+    max_total_seconds: float = DEFAULT_MAX_TOTAL_SECONDS,
+    max_workers: int = DEFAULT_MAX_WORKERS,
 ) -> dict[str, Any]:
     """Detect and render changed YAML, Helm, Kustomize, Terraform, and KCC inputs."""
     formats: set[str] = set()
@@ -1131,6 +1963,9 @@ def render_changes(
     changed_files: list[str] = []
     diff_stats = {"files": 0, "added_lines": 0, "removed_lines": 0, "total_lines": 0}
     unified_diff = diff_text or ""
+    diff_truncated = False
+    schema_force_new = parse_provider_schema_force_new(provider_schema)
+    deadline = (time.monotonic() + float(max_total_seconds)) if max_total_seconds and max_total_seconds > 0 else None
 
     if plan_json is not None:
         formats.add(FORMAT_TERRAFORM)
@@ -1143,26 +1978,42 @@ def render_changes(
     if repo_dir is None:
         if unified_diff:
             changed_files, diff_stats = _parse_unified_diff_stats(unified_diff)
-            reconstructed = _reconstruct_diff_sides(unified_diff)
-            for rel, (b_text, a_text) in reconstructed.items():
-                raw_files[rel] = {"before": b_text, "after": a_text}
-                low = rel.lower()
-                if low.endswith(TF_ALL_SUFFIXES):
-                    formats.add(FORMAT_TERRAFORM)
-                    tf_changes, tf_level, tf_supported = classify_terraform_diff(
-                        b_text or None, a_text or None, file_path=rel, provider_schema=provider_schema
-                    )
-                    attribute_changes.extend(tf_changes)
-                    disruption = combine_disruption(disruption, tf_level)
-                    if not tf_supported:
-                        has_unknown = True
-                elif posixpath.splitext(low)[1] in YAML_EXTENSIONS:
-                    formats.add(FORMAT_YAML)
-                    b_docs, _ = _parse_yaml_documents(b_text, f"{rel}@before")
-                    a_docs, _ = _parse_yaml_documents(a_text, f"{rel}@after")
-                    objects_before.extend(b_docs)
-                    objects_after.extend(a_docs)
-                    rendered_files.append({"path": rel, "format": FORMAT_YAML, "before": b_text, "after": a_text})
+            if max_changed_files > 0 and len(changed_files) > max_changed_files:
+                errors.append(
+                    f"{len(changed_files)} changed files exceeds max_changed_files={max_changed_files}; "
+                    "split into smaller wave PRs or a CI matrix"
+                )
+                has_unknown = True
+            else:
+                reconstructed = _reconstruct_diff_sides(unified_diff)
+                for rel, (b_text, a_text) in reconstructed.items():
+                    raw_files[rel] = {"before": b_text, "after": a_text}
+                    low = rel.lower()
+                    if low.endswith(TF_ALL_SUFFIXES):
+                        formats.add(FORMAT_TERRAFORM)
+                        tf_changes, tf_level, tf_supported = classify_terraform_diff(
+                            b_text or None,
+                            a_text or None,
+                            file_path=rel,
+                            schema_force_new=schema_force_new,
+                        )
+                        attribute_changes.extend(tf_changes)
+                        disruption = combine_disruption(disruption, tf_level)
+                        if not tf_supported:
+                            has_unknown = True
+                    elif posixpath.splitext(low)[1] in YAML_EXTENSIONS:
+                        formats.add(FORMAT_YAML)
+                        b_docs, _ = _parse_yaml_documents(b_text, f"{rel}@before")
+                        a_docs, _ = _parse_yaml_documents(a_text, f"{rel}@after")
+                        src_root = posixpath.dirname(rel)
+                        src_root = "" if src_root in ("", ".") else src_root
+                        _tag_source_root(b_docs, src_root)
+                        _tag_source_root(a_docs, src_root)
+                        objects_before.extend(b_docs)
+                        objects_after.extend(a_docs)
+                        rendered_files.append({"path": rel, "format": FORMAT_YAML, "before": b_text, "after": a_text})
+        if has_unknown:
+            disruption = combine_disruption(disruption, DISRUPTION_UNKNOWN)
         return {
             "rendered_formats": sorted(formats),
             "changed_files": changed_files,
@@ -1181,146 +2032,302 @@ def render_changes(
     repo = Path(repo_dir).resolve()
     resolved_base = base_ref or DEFAULT_BASE_REF
     resolved_head = head_ref
-    if resolved_head:
-        rc, d_out, d_err, run_err = _git_run(repo, "diff", "--no-color", resolved_base, resolved_head)
-    else:
-        rc, d_out, d_err, run_err = _git_run(repo, "diff", "--no-color", resolved_base)
-    if run_err or rc != 0:
-        if not unified_diff:
+
+    changed_files, diff_stats, list_err = _git_changed_files_and_stats(
+        repo,
+        resolved_base,
+        resolved_head,
+        deadline=deadline,
+        max_bytes=max(MAX_RENDER_BYTES, max_total_render_bytes),
+    )
+    if list_err:
+        if unified_diff:
+            changed_files, diff_stats = _parse_unified_diff_stats(unified_diff)
+        else:
+            errors.append(list_err)
+            has_unknown = True
+
+    if max_changed_files > 0 and len(changed_files) > max_changed_files:
+        errors.append(
+            f"{len(changed_files)} changed files exceeds max_changed_files={max_changed_files}; "
+            "split into smaller wave PRs or a CI matrix"
+        )
+        has_unknown = True
+
+    if not unified_diff and not has_unknown and changed_files:
+        ref_args = (resolved_base, resolved_head) if resolved_head else (resolved_base,)
+        rc, d_out, d_err, run_err = _git_run(
+            repo,
+            "diff",
+            "--no-color",
+            *ref_args,
+            timeout=_remaining_timeout(deadline, float(GIT_TIMEOUT_SECONDS)),
+            max_bytes=MAX_RENDER_BYTES,
+        )
+        if run_err and "output exceeded" in run_err:
+            # Never fail closed solely because the full patch text exceeds 16 MiB.
+            diff_truncated = True
+        elif run_err or rc != 0:
             msg = run_err or d_err.decode("utf-8", errors="replace").strip() or f"git diff exit {rc}"
             errors.append(msg)
             has_unknown = True
-    elif not unified_diff:
-        unified_diff = d_out.decode("utf-8", errors="replace")
-
-    changed_files, diff_stats = _parse_unified_diff_stats(unified_diff)
-
-    with tempfile.TemporaryDirectory(prefix="verify-render-") as tmp:
-        before_root = Path(tmp) / "before"
-        after_root = Path(tmp) / "after"
-        before_root.mkdir()
-        after_root.mkdir()
-        err_before = _extract_git_ref(repo, resolved_base, before_root)
-        if err_before:
-            errors.append(err_before)
-            has_unknown = True
-        if resolved_head:
-            err_after = _extract_git_ref(repo, resolved_head, after_root)
         else:
-            err_after = _copy_working_tree(repo, after_root)
-        if err_after:
-            errors.append(err_after)
-            has_unknown = True
+            unified_diff = d_out.decode("utf-8", errors="replace")
 
-        # 1. Detect Helm charts impacted by changed files.
+    if not has_unknown:
+        # 1. Detect Helm charts impacted by changed files without extracting the whole repo.
+        non_tf_files = [rel for rel in changed_files if not rel.lower().endswith(TF_ALL_SUFFIXES)]
+        chart_cands = _marker_candidates_for_paths(non_tf_files, CHART_FILENAMES)
+        charts_after = _existing_markers(repo, resolved_head, chart_cands, deadline=deadline)
+        charts_before = _existing_markers(repo, resolved_base, chart_cands, deadline=deadline)
         helm_roots: set[str] = set()
         helm_covered: set[str] = set()
-        for rel in changed_files:
-            if rel.lower().endswith(TF_ALL_SUFFIXES):
-                continue
-            chart_dir = _find_ancestor_marker(after_root, rel, CHART_FILENAMES)
+        for rel in non_tf_files:
+            chart_dir = _find_ancestor_in_set(rel, CHART_FILENAMES, charts_after)
             if chart_dir is None:
-                chart_dir = _find_ancestor_marker(before_root, rel, CHART_FILENAMES)
+                chart_dir = _find_ancestor_in_set(rel, CHART_FILENAMES, charts_before)
             if chart_dir is not None:
                 helm_roots.add(chart_dir)
                 helm_covered.add(rel)
 
-        for chart_rel in sorted(helm_roots):
-            formats.add(FORMAT_HELM)
-            b_chart = before_root / chart_rel if chart_rel else before_root
-            a_chart = after_root / chart_rel if chart_rel else after_root
-            b_yaml, a_yaml = "", ""
-            if any((b_chart / name).is_file() for name in CHART_FILENAMES):
-                rendered_b, h_err = render_helm_dir(b_chart, no_hooks=no_hooks)
-                if h_err or rendered_b is None:
-                    errors.append(f"helm({chart_rel or '.'}@base): {h_err}")
-                    has_unknown = True
-                    continue
-                b_yaml = rendered_b
-            if any((a_chart / name).is_file() for name in CHART_FILENAMES):
-                rendered_a, h_err = render_helm_dir(a_chart, no_hooks=no_hooks)
-                if h_err or rendered_a is None:
-                    errors.append(f"helm({chart_rel or '.'}@head): {h_err}")
-                    has_unknown = True
-                    continue
-                a_yaml = rendered_a
-            b_docs, b_errs = _parse_yaml_documents(b_yaml, f"helm:{chart_rel or '.'}@base")
-            a_docs, a_errs = _parse_yaml_documents(a_yaml, f"helm:{chart_rel or '.'}@head")
-            errors.extend(b_errs + a_errs)
-            if b_errs or a_errs:
-                has_unknown = True
-            objects_before.extend(b_docs)
-            objects_after.extend(a_docs)
-            logical = posixpath.join(chart_rel, "rendered.yaml") if chart_rel else "rendered.yaml"
-            rendered_files.append({"path": logical, "format": FORMAT_HELM, "root": chart_rel, "before": b_yaml, "after": a_yaml})
-
         # 2. Detect Kustomize overlays impacted by remaining non-Terraform changed files.
         remaining = [rel for rel in changed_files if rel not in helm_covered]
         kust_candidates = [rel for rel in remaining if not rel.lower().endswith(TF_ALL_SUFFIXES)]
-        kust_after, cov_after = _find_kustomize_roots(after_root, kust_candidates)
-        kust_before, cov_before = _find_kustomize_roots(before_root, kust_candidates)
-        kust_roots = sorted(set(kust_after) | set(kust_before))
-        kust_covered = cov_after | cov_before
+        if kust_candidates:
+            kust_after, cov_after, texts_after = _find_kustomize_roots_git(
+                repo, resolved_head, kust_candidates, changed_files, deadline=deadline
+            )
+            kust_before, cov_before, texts_before = _find_kustomize_roots_git(
+                repo, resolved_base, kust_candidates, changed_files, deadline=deadline
+            )
+            kust_roots = sorted(set(kust_after) | set(kust_before))
+            kust_covered = cov_after | cov_before
+        else:
+            kust_roots = []
+            kust_covered = set()
+            texts_after = {}
+            texts_before = {}
 
-        for kust_rel in kust_roots:
-            formats.add(FORMAT_KUSTOMIZE)
-            b_kdir = before_root / kust_rel if kust_rel else before_root
-            a_kdir = after_root / kust_rel if kust_rel else after_root
-            b_yaml, a_yaml = "", ""
-            if any((b_kdir / name).is_file() for name in KUSTOMIZE_FILENAMES):
-                rendered_b, k_err = render_kustomize_dir(b_kdir)
-                if k_err or rendered_b is None:
-                    errors.append(f"kustomize({kust_rel or '.'}@base): {k_err}")
-                    has_unknown = True
-                    continue
-                b_yaml = rendered_b
-            if any((a_kdir / name).is_file() for name in KUSTOMIZE_FILENAMES):
-                rendered_a, k_err = render_kustomize_dir(a_kdir)
-                if k_err or rendered_a is None:
-                    errors.append(f"kustomize({kust_rel or '.'}@head): {k_err}")
-                    has_unknown = True
-                    continue
-                a_yaml = rendered_a
-            b_docs, b_errs = _parse_yaml_documents(b_yaml, f"kustomize:{kust_rel or '.'}@base")
-            a_docs, a_errs = _parse_yaml_documents(a_yaml, f"kustomize:{kust_rel or '.'}@head")
-            errors.extend(b_errs + a_errs)
-            if b_errs or a_errs:
-                has_unknown = True
-            objects_before.extend(b_docs)
-            objects_after.extend(a_docs)
-            logical = posixpath.join(kust_rel, "rendered.yaml") if kust_rel else "rendered.yaml"
-            rendered_files.append({"path": logical, "format": FORMAT_KUSTOMIZE, "root": kust_rel, "before": b_yaml, "after": a_yaml})
+        targets: list[tuple[str, str]] = [
+            *((FORMAT_HELM, r) for r in sorted(helm_roots)),
+            *((FORMAT_KUSTOMIZE, r) for r in kust_roots),
+        ]
+        if max_render_targets > 0 and len(targets) > max_render_targets:
+            errors.append(
+                f"{len(targets)} render targets ({len(helm_roots)} Helm, {len(kust_roots)} Kustomize) "
+                f"exceeds max_render_targets={max_render_targets}; split into smaller wave PRs or a CI matrix"
+            )
+            has_unknown = True
+            targets = []
 
-        # 3. Remaining plain YAML and Terraform/OpenTofu files.
-        for rel in remaining:
-            b_file = before_root / rel
-            a_file = after_root / rel
-            b_text = b_file.read_text(encoding="utf-8", errors="replace") if b_file.is_file() else None
-            a_text = a_file.read_text(encoding="utf-8", errors="replace") if a_file.is_file() else None
-            raw_files[rel] = {"before": b_text, "after": a_text}
-            if rel in kust_covered:
-                continue
-            low = rel.lower()
-            if low.endswith(TF_ALL_SUFFIXES):
-                formats.add(FORMAT_TERRAFORM)
-                if plan_json is None:
-                    tf_changes, tf_level, tf_supported = classify_terraform_diff(
-                        b_text, a_text, file_path=rel, provider_schema=provider_schema
-                    )
-                    attribute_changes.extend(tf_changes)
-                    disruption = combine_disruption(disruption, tf_level)
-                    if not tf_supported:
+        total_render_bytes = 0
+        bytes_lock = threading.Lock()
+        bytes_exceeded = False
+
+        # Only archive/copy the targeted subtrees when Helm or Kustomize targets exist.
+        if targets:
+            with tempfile.TemporaryDirectory(prefix="verify-render-") as tmp:
+                before_root = Path(tmp) / "before"
+                after_root = Path(tmp) / "after"
+                before_root.mkdir()
+                after_root.mkdir()
+
+                before_extract = _collapse_extract_paths([
+                    *(_expand_helm_extract_paths(sorted(helm_roots), repo, resolved_base, deadline=deadline) if helm_roots else []),
+                    *(_expand_kustomize_extract_paths(kust_roots, repo, resolved_base, texts_before, deadline=deadline) if kust_roots else []),
+                ])
+                after_extract = _collapse_extract_paths([
+                    *(_expand_helm_extract_paths(sorted(helm_roots), repo, resolved_head, deadline=deadline) if helm_roots else []),
+                    *(_expand_kustomize_extract_paths(kust_roots, repo, resolved_head, texts_after, deadline=deadline) if kust_roots else []),
+                ])
+
+                if before_extract:
+                    if before_extract == [""]:
+                        err_before = _extract_git_ref(
+                            repo, resolved_base, before_root, deadline=deadline, max_total_bytes=max_total_render_bytes
+                        )
+                    else:
+                        existing_before = sorted(
+                            _git_cat_file_batch_check(
+                                repo, resolved_base, before_extract, allow_types=frozenset({"blob", "tree"}), deadline=deadline
+                            )
+                        )
+                        err_before = (
+                            _extract_git_ref(
+                                repo,
+                                resolved_base,
+                                before_root,
+                                paths=existing_before,
+                                deadline=deadline,
+                                max_total_bytes=max_total_render_bytes,
+                            )
+                            if existing_before
+                            else ""
+                        )
+                    if err_before:
+                        errors.append(err_before)
                         has_unknown = True
-            elif posixpath.splitext(low)[1] in YAML_EXTENSIONS:
-                formats.add(FORMAT_YAML)
-                b_docs, b_errs = _parse_yaml_documents(b_text or "", f"{rel}@base")
-                a_docs, a_errs = _parse_yaml_documents(a_text or "", f"{rel}@head")
-                errors.extend(b_errs + a_errs)
-                if b_errs or a_errs:
+
+                if after_extract:
+                    if resolved_head:
+                        if after_extract == [""]:
+                            err_after = _extract_git_ref(
+                                repo, resolved_head, after_root, deadline=deadline, max_total_bytes=max_total_render_bytes
+                            )
+                        else:
+                            existing_after = sorted(
+                                _git_cat_file_batch_check(
+                                    repo, resolved_head, after_extract, allow_types=frozenset({"blob", "tree"}), deadline=deadline
+                                )
+                            )
+                            err_after = (
+                                _extract_git_ref(
+                                    repo,
+                                    resolved_head,
+                                    after_root,
+                                    paths=existing_after,
+                                    deadline=deadline,
+                                    max_total_bytes=max_total_render_bytes,
+                                )
+                                if existing_after
+                                else ""
+                            )
+                    else:
+                        err_after = _copy_working_paths(
+                            repo, after_root, paths=after_extract, deadline=deadline, max_total_bytes=max_total_render_bytes
+                        )
+                    if err_after:
+                        errors.append(err_after)
+                        has_unknown = True
+
+                def _render_one(fmt: str, rel_root: str) -> dict[str, Any]:
+                    nonlocal total_render_bytes, bytes_exceeded
+                    label = rel_root or "."
+                    b_dir = before_root / rel_root if rel_root else before_root
+                    a_dir = after_root / rel_root if rel_root else after_root
+                    markers = CHART_FILENAMES if fmt == FORMAT_HELM else KUSTOMIZE_FILENAMES
+                    b_yaml, a_yaml = "", ""
+                    t_errors: list[str] = []
+                    for side_name, side_dir in (("base", b_dir), ("head", a_dir)):
+                        if not any((side_dir / name).is_file() for name in markers):
+                            continue
+                        with bytes_lock:
+                            if bytes_exceeded:
+                                return {"errors": [], "skipped": True}
+                        rem_t = _remaining_timeout(deadline, float(RENDER_TIMEOUT_SECONDS))
+                        if rem_t <= 0:
+                            t_errors.append(
+                                f"{fmt}({label}@{side_name}): render deadline of {max_total_seconds:g}s exceeded; "
+                                "split into smaller wave PRs"
+                            )
+                            return {"errors": t_errors}
+                        if fmt == FORMAT_HELM:
+                            rendered_text, r_err = render_helm_dir(side_dir, no_hooks=no_hooks, timeout=rem_t)
+                        else:
+                            rendered_text, r_err = render_kustomize_dir(side_dir, timeout=rem_t)
+                        if r_err or rendered_text is None:
+                            t_errors.append(f"{fmt}({label}@{side_name}): {r_err}")
+                            return {"errors": t_errors}
+                        chunk_bytes = len(rendered_text.encode("utf-8"))
+                        with bytes_lock:
+                            total_render_bytes += chunk_bytes
+                            if max_total_render_bytes > 0 and total_render_bytes > max_total_render_bytes:
+                                bytes_exceeded = True
+                                return {"errors": [], "bytes_exceeded": total_render_bytes}
+                        if side_name == "base":
+                            b_yaml = rendered_text
+                        else:
+                            a_yaml = rendered_text
+                    b_docs, b_errs = _parse_yaml_documents(b_yaml, f"{fmt}:{label}@base")
+                    a_docs, a_errs = _parse_yaml_documents(a_yaml, f"{fmt}:{label}@head")
+                    _tag_source_root(b_docs, rel_root)
+                    _tag_source_root(a_docs, rel_root)
+                    t_errors.extend(b_errs + a_errs)
+                    logical = posixpath.join(rel_root, "rendered.yaml") if rel_root else "rendered.yaml"
+                    return {
+                        "errors": t_errors,
+                        "b_docs": b_docs,
+                        "a_docs": a_docs,
+                        "entry": {"path": logical, "format": fmt, "root": rel_root, "before": b_yaml, "after": a_yaml},
+                    }
+
+                outcomes: dict[tuple[str, str], dict[str, Any]] = {}
+                worker_count = max(1, min(int(max_workers or 1), len(targets)))
+                if worker_count == 1:
+                    for target in targets:
+                        outcomes[target] = _render_one(*target)
+                else:
+                    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                        future_map = {pool.submit(_render_one, fmt, rel_root): (fmt, rel_root) for fmt, rel_root in targets}
+                        for fut in as_completed(future_map):
+                            target = future_map[fut]
+                            try:
+                                outcomes[target] = fut.result()
+                            except Exception as exc:  # noqa: BLE001 -- fail closed on target crash
+                                outcomes[target] = {"errors": [f"{target[0]}({target[1] or '.'}): {exc}"]}
+
+                for fmt, rel_root in targets:
+                    formats.add(fmt)
+                    res = outcomes.get((fmt, rel_root)) or {}
+                    if res.get("errors"):
+                        errors.extend(res["errors"])
+                        has_unknown = True
+                    if "b_docs" in res:
+                        objects_before.extend(res["b_docs"])
+                        objects_after.extend(res["a_docs"])
+                        rendered_files.append(res["entry"])
+                if bytes_exceeded:
+                    errors.append(
+                        f"total rendered output ({total_render_bytes} bytes) exceeds "
+                        f"max_total_render_bytes={max_total_render_bytes}; split into smaller wave PRs"
+                    )
                     has_unknown = True
-                objects_before.extend(b_docs)
-                objects_after.extend(a_docs)
-                rendered_files.append({"path": rel, "format": FORMAT_YAML, "before": b_text or "", "after": a_text or ""})
+
+        # 3. Remaining plain YAML and Terraform/OpenTofu files read via batched git cat-file.
+        if remaining and not has_unknown:
+            before_blobs = _git_read_blobs(repo, resolved_base, remaining, deadline=deadline)
+            if resolved_head:
+                after_blobs = _git_read_blobs(repo, resolved_head, remaining, deadline=deadline)
+            else:
+                after_blobs = _read_working_files(repo, remaining)
+            for rel in remaining:
+                if deadline is not None and time.monotonic() >= deadline:
+                    errors.append(f"render deadline of {max_total_seconds:g}s exceeded; split into smaller wave PRs")
+                    has_unknown = True
+                    break
+                b_text = before_blobs.get(rel)
+                a_text = after_blobs.get(rel)
+                raw_files[rel] = {"before": b_text, "after": a_text}
+                if rel in kust_covered:
+                    continue
+                low = rel.lower()
+                if low.endswith(TF_ALL_SUFFIXES):
+                    formats.add(FORMAT_TERRAFORM)
+                    if plan_json is None:
+                        tf_changes, tf_level, tf_supported = classify_terraform_diff(
+                            b_text,
+                            a_text,
+                            file_path=rel,
+                            schema_force_new=schema_force_new,
+                        )
+                        attribute_changes.extend(tf_changes)
+                        disruption = combine_disruption(disruption, tf_level)
+                        if not tf_supported:
+                            has_unknown = True
+                elif posixpath.splitext(low)[1] in YAML_EXTENSIONS:
+                    formats.add(FORMAT_YAML)
+                    b_docs, b_errs = _parse_yaml_documents(b_text or "", f"{rel}@base")
+                    a_docs, a_errs = _parse_yaml_documents(a_text or "", f"{rel}@head")
+                    src_root = posixpath.dirname(rel)
+                    src_root = "" if src_root in ("", ".") else src_root
+                    _tag_source_root(b_docs, src_root)
+                    _tag_source_root(a_docs, src_root)
+                    errors.extend(b_errs + a_errs)
+                    if b_errs or a_errs:
+                        has_unknown = True
+                    objects_before.extend(b_docs)
+                    objects_after.extend(a_docs)
+                    rendered_files.append({"path": rel, "format": FORMAT_YAML, "before": b_text or "", "after": a_text or ""})
 
     kcc_changes, kcc_level, saw_kcc = _extract_kcc_changes(objects_before, objects_after)
     if saw_kcc:
@@ -1333,7 +2340,7 @@ def render_changes(
     if has_unknown:
         disruption = combine_disruption(disruption, DISRUPTION_UNKNOWN)
 
-    return {
+    result = {
         "rendered_formats": sorted(formats),
         "changed_files": changed_files,
         "diff_stats": diff_stats,
@@ -1347,3 +2354,6 @@ def render_changes(
         "errors": errors,
         "has_unknown": has_unknown or bool(errors),
     }
+    if diff_truncated:
+        result["diff_truncated"] = True
+    return result

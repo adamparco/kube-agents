@@ -208,6 +208,9 @@ READ_AT_FIELD = "readAt"
 AGE_FIELD = "age"
 LOGIN_FIELD = "login"
 PROPOSALS_FIELD = "proposals"
+EXTERNAL_PROPOSALS_FIELD = "externalProposals"
+EXTERNAL_TRUNCATED_FIELD = "externalTruncated"
+EXTERNAL_MAX_PER_REPO = 200
 FAILURES_FIELD = "failures"
 DETAIL_FIELD = "detail"
 LIMIT_FIELD = "limit"
@@ -220,6 +223,7 @@ NONE_LEFT_LISTED = "it was listed"
 NONE_LEFT_TOO_MANY = "it has more open pull requests than the listing can read"
 NONE_LEFT_UNMANAGED = "it left the managed list"
 ROW_FIELDS = ("number", "source", "sourceRepo", "labels", "updated")
+EXTERNAL_ROW_FIELDS = ("number", "source", "sourceRevision", "author", "labels", "updated", "url")
 NUMBER_FIELD = "number"
 AUTHOR_FIELD = "author"
 LABELS_FIELD = "labels"
@@ -322,6 +326,10 @@ class _Entry:
     # refresh that stored other rows than it found, and a proposal the broker
     # added on opening it (`Signal.changes`).
     changes: int = 0
+    # Compact bounded slice of non-agent open proposals collected during the
+    # same `proposal_list` refresh pass; exposed only when `include_external=True`.
+    external_rows: tuple[dict[str, Any], ...] = ()
+    external_truncated: bool = False
 
 
 @dataclass
@@ -341,6 +349,8 @@ class _Progress:
     started_tick: float
     # The install's own rows and every number seen so far, from the pages read.
     rows: list[dict[str, Any]] = field(default_factory=list)
+    external_rows: list[dict[str, Any]] = field(default_factory=list)
+    external_truncated: bool = False
     seen: set[int] = field(default_factory=set)
     # The next page to ask for; the walk's page cap counts from the first.
     page: int = 1
@@ -355,6 +365,13 @@ def _stamp(epoch: float) -> str:
 
 def _row(proposal: dict[str, Any]) -> dict[str, Any]:
     row = {name: proposal.get(name) for name in ROW_FIELDS}
+    labels = row[LABELS_FIELD]
+    row[LABELS_FIELD] = [label for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
+    return row
+
+
+def _external_row(proposal: dict[str, Any]) -> dict[str, Any]:
+    row = {name: proposal.get(name) for name in EXTERNAL_ROW_FIELDS}
     labels = row[LABELS_FIELD]
     row[LABELS_FIELD] = [label for label in labels if isinstance(label, str)] if isinstance(labels, list) else []
     return row
@@ -688,7 +705,9 @@ class ProposalListing:
                     entry.opened = None
                 alone.append(key)
                 continue
-            self._store(key, entry, rows, login, self.scope(forge, path), progress)
+            # Combined requests filter by `author=login`, so non-agent open proposals
+            # were not inspected; mark external slice truncated so callers fall back.
+            self._store(key, entry, rows, login, self.scope(forge, path), progress, external_truncated=True)
             self._pending.remove(key)
         if unreadable:
             self._uncombine(host, _CombinedUnreadable())
@@ -928,6 +947,8 @@ class ProposalListing:
         login: str,
         scope: tuple[str, str],
         progress: _Progress,
+        *,
+        external_truncated: bool | None = None,
     ) -> None:
         """The forge returned the list: it is the repository's listing.
 
@@ -943,6 +964,10 @@ class ProposalListing:
             if entry.rows is None or _marks(entry.rows) != _marks(rows):
                 entry.changes += 1
             entry.rows = tuple(rows)
+            entry.external_rows = tuple(progress.external_rows)
+            entry.external_truncated = (
+                progress.external_truncated if external_truncated is None else bool(external_truncated)
+            )
             entry.last_known = ()
             entry.read_at, entry.read_tick = progress.started_at, progress.started_tick
             entry.failures = 0
@@ -1068,6 +1093,8 @@ class ProposalListing:
         if entry.rows is not None:
             entry.last_known = entry.rows
         entry.rows = None
+        entry.external_rows = ()
+        entry.external_truncated = False
 
     @staticmethod
     def _log_readable_again(key: str) -> None:
@@ -1221,6 +1248,10 @@ class ProposalListing:
                 seen.add(item[NUMBER_FIELD])
                 if _login_key(str(item.get(AUTHOR_FIELD) or "")) == install:
                     rows.append(_row(item))
+                elif len(progress.external_rows) < EXTERNAL_MAX_PER_REPO:
+                    progress.external_rows.append(_external_row(item))
+                else:
+                    progress.external_truncated = True
             progress.page = page + 1
             if not answer.get(TRUNCATED_FIELD):
                 return rows
@@ -1296,7 +1327,13 @@ class ProposalListing:
         """What `read` takes to answer one repository: the forge's host and the casefolded path."""
         return (_host(forge), path.casefold())
 
-    def read(self, max_age: float | None = None, scope: tuple[str, str] | None = None) -> dict[str, Any]:
+    def read(
+        self,
+        max_age: float | None = None,
+        scope: tuple[str, str] | None = None,
+        *,
+        include_external: bool = False,
+    ) -> dict[str, Any]:
         """Every managed repository's kept listing, each with the time it was read.
 
         `max_age` is the oldest listing, in seconds, the caller accepts; None
@@ -1362,7 +1399,14 @@ class ProposalListing:
                 entry = self._entries.get(key) or _Entry()
                 if scope is not None and self._scope_of(key, entry) != scope:
                     continue
-                answer = self._answer(key, entry, tick, max_age, None if exceeded else self._none.get(key))
+                answer = self._answer(
+                    key,
+                    entry,
+                    tick,
+                    max_age,
+                    None if exceeded else self._none.get(key),
+                    include_external=include_external,
+                )
                 if answer[STATE_FIELD] == STATE_UNKNOWN:
                     self._unknown_answers[answer[REASON_FIELD]] += 1
                 answers.append(answer)
@@ -1384,7 +1428,14 @@ class ProposalListing:
         return self.scope(forge, path)
 
     def _answer(
-        self, key: str, entry: _Entry, tick: float, max_age: float | None, none: tuple[str, float] | None
+        self,
+        key: str,
+        entry: _Entry,
+        tick: float,
+        max_age: float | None,
+        none: tuple[str, float] | None,
+        *,
+        include_external: bool = False,
     ) -> dict[str, Any]:
         answer: dict[str, Any] = {REPOSITORY_FIELD: key}
         scope = self._scope_of(key, entry)
@@ -1425,6 +1476,9 @@ class ProposalListing:
         answer[STATE_FIELD] = STATE_LISTED
         answer[LOGIN_FIELD] = entry.login
         answer[PROPOSALS_FIELD] = [dict(row) for row in entry.rows]
+        if include_external:
+            answer[EXTERNAL_PROPOSALS_FIELD] = [dict(row) for row in entry.external_rows]
+            answer[EXTERNAL_TRUNCATED_FIELD] = bool(entry.external_truncated or entry.too_many)
         if entry.failures:
             # Kept through that many failed refreshes: its age says nothing
             # about how current the rest of the answer is.

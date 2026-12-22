@@ -128,6 +128,7 @@ type burstCoalescer struct {
 	now             func() time.Time
 
 	groups      map[burstKey]*burstGroup
+	inOrder     map[burstKey]bool
 	order       []burstKey
 	settledAck  []string
 	settledNack []string
@@ -148,6 +149,7 @@ func newBurstCoalescer(
 		next:            next,
 		alreadyInjected: alreadyInjected,
 		groups:          map[burstKey]*burstGroup{},
+		inOrder:         map[burstKey]bool{},
 	}
 }
 
@@ -181,7 +183,10 @@ func (c *burstCoalescer) Handle(ctx context.Context, event DriftEvent) error {
 	if group == nil {
 		group = &burstGroup{key: key, firstAt: ts, lastAt: ts}
 		c.groups[key] = group
-		c.order = append(c.order, key)
+		if !c.inOrder[key] {
+			c.order = append(c.order, key)
+			c.inOrder[key] = true
+		}
 	}
 	group.events = append(group.events, event)
 	if event.Record.AckID != "" {
@@ -206,6 +211,7 @@ func (c *burstCoalescer) Flush(ctx context.Context, aborted bool) (acked []strin
 			c.flushGroup(ctx, group, aborted)
 			delete(c.groups, key)
 		}
+		delete(c.inOrder, key)
 	}
 	c.order = nil
 	acked = c.settledAck

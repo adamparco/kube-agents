@@ -189,7 +189,7 @@ def _cmd_ingest(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr:
             default_delivery_mode=args.delivery_mode,
             default_context=args.context,
         )
-        results = processor.process_payload(
+        results, dropped_count = processor.process_payload_with_meta(
             adapter_name=args.adapter,
             source=args.source,
             payload=payload,
@@ -208,7 +208,7 @@ def _cmd_ingest(args: argparse.Namespace, stdin: TextIO, stdout: TextIO, stderr:
     finally:
         storm.close()
 
-    _write_json(stdout, format_ingest_response(results))
+    _write_json(stdout, format_ingest_response(results, dropped_count=dropped_count))
     return EXIT_OK
 
 

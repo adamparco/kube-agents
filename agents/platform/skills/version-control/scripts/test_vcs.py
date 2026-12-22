@@ -1615,5 +1615,74 @@ class AbstractionTest(unittest.TestCase):
         self.assertIs(choices["whoami"], choices["identity"])
 
 
+class PaginationJobAndBodyFileTest(VcsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.clone()
+        self.broker.calls.clear()
+
+    def test_issue_and_proposal_list_page_and_job(self):
+        code, _ = self.run_vcs("issue", "list", "--page", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.broker.payload("issue-list")["page"], 2)
+
+        recorded: list[tuple[str, dict, str]] = []
+
+        def _call(verb, payload, *, target=None, job=""):
+            recorded.append((verb, dict(payload), job))
+            return {"ok": True}
+
+        with mock.patch.object(vcs_client, "call", side_effect=_call):
+            c1, _ = self.run_vcs("issue", "list", "--page", "3", "--job", "issue-poll")
+            c2, _ = self.run_vcs("proposal", "list", "--page", "4", "--job", "pr-risk-gate")
+        self.assertEqual((c1, c2), (0, 0))
+        self.assertEqual(recorded[0][0], "issue-list")
+        self.assertEqual(recorded[0][1]["page"], 3)
+        self.assertEqual(recorded[0][2], "issue-poll")
+        self.assertEqual(recorded[1][0], "proposal-list")
+        self.assertEqual(recorded[1][1]["page"], 4)
+        self.assertEqual(recorded[1][2], "pr-risk-gate")
+
+    def test_body_file_works_and_enforces_scratch_confinement(self):
+        scratch = Path(self.tmp.name) / "scratch"
+        scratch.mkdir()
+        body_path = scratch / "body.md"
+        body_path.write_text("Hello `world` $(not-exec)\n", encoding="utf-8")
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("secret\n", encoding="utf-8")
+        escape_link = scratch / "escape.md"
+        escape_link.symlink_to(outside)
+
+        with mock.patch.object(vcs, "SCRATCH_DIR", str(scratch)), mock.patch.dict(os.environ, {"HERMES_HOME": str(scratch)}):
+            for argv, verb in (
+                (["proposal", "create", "--title", "t", "--body-file", str(body_path)], "proposal-create"),
+                (["proposal", "comment", "1", "--body-file", str(body_path)], "proposal-comment"),
+                (["proposal", "update", "1", "--body-file", str(body_path)], "proposal-update"),
+                (["issue", "create", "--title", "t", "--body-file", str(body_path)], "issue-create"),
+                (["issue", "comment", "2", "--body-file", str(body_path)], "issue-comment"),
+                (["issue", "update", "2", "--body-file", str(body_path)], "issue-update"),
+            ):
+                with self.subTest(verb=verb):
+                    code, ans = self.run_vcs(*argv)
+                    self.assertEqual(code, 0, ans)
+                    self.assertEqual(self.broker.payload(verb)["body"], "Hello `world` $(not-exec)\n")
+
+            code_out, ans_out = self.run_vcs("proposal", "comment", "1", "--body-file", str(outside))
+            self.assertEqual(code_out, 1)
+            self.assertIn("outside", ans_out["error"])
+
+            code_sym, ans_sym = self.run_vcs("issue", "comment", "1", "--body-file", str(escape_link))
+            self.assertEqual(code_sym, 1)
+            self.assertIn("outside", ans_sym["error"])
+
+            code_both, ans_both = self.run_vcs("issue", "create", "--title", "t", "--body", "a", "--body-file", str(body_path))
+            self.assertEqual(code_both, 1)
+            self.assertIn("not both", ans_both["error"])
+
+            code_none, ans_none = self.run_vcs("proposal", "comment", "1")
+            self.assertEqual(code_none, 1)
+            self.assertIn("required", ans_none["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,16 +3,26 @@ name: gke-change-impact-preflight
 version: 1
 kind: preflight
 title: GKE Change Impact Preflight
-description: >-
-  Classify disruption and blast radius for Terraform, OpenTofu, Config Connector
-  (KCC), and gcloud GKE changes before merging or running them, and provide safe
-  staged rollout steps.
+description:
+  Classify disruption and blast radius for Terraform, OpenTofu, Config Connector (KCC), and
+  gcloud GKE changes before merging or running them, and provide safe staged rollout steps.
 skill: change-impact-reviewer
 references:
   - references/gke-disruption-rules.md
 triggers:
   chat: true
-  pr: true
+  pr:
+    enabled: true
+    paths:
+      - "**/*.tf"
+      - "**/*.tofu"
+      - "**/*cluster*"
+      - "**/*cluster*/**"
+      - "**/*nodepool*"
+      - "**/*nodepool*/**"
+      - "**/*node-pool*"
+      - "**/*node-pool*/**"
+      - "**/gcp/**"
   events: []
 scope:
   default: pr
@@ -35,9 +45,13 @@ red_lines:
   - id: read-only-infrastructure
     description: Never mutate live clusters or GCP resources, and never run apply or mutating gcloud commands.
   - id: fail-closed-on-unknown
-    description: Never classify an unknown resource type, field, provider schema, or CLI flag as in-place; return unknown.
+    description:
+      Never classify an unknown resource type, field, provider schema, or CLI flag as in-place;
+      return unknown.
   - id: cite-command-receipts
-    description: Every disruption verdict and blast-radius claim must cite a command receipt, rendered diff, or authoritative schema.
+    description:
+      Every disruption verdict and blast-radius claim must cite a command receipt, rendered diff,
+      or authoritative schema.
   - id: no-secret-exfiltration
     description: Never emit raw Kubernetes Secret data, tokens, private keys, or inline credentials.
 verification:
@@ -52,3 +66,19 @@ tools_required:
   - fleet_query
   - developer_knowledge
   - gke
+delivery:
+  mode: wave-pr
+  group_by: repo
+  target_repo: owning-repo
+  max_open_prs: 5
+  max_open_issues: 3
+  max_prs_per_run: 3
+  max_issues_per_run: 1
+  max_clusters_per_pr: 10
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

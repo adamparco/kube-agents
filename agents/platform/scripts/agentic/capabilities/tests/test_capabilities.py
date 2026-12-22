@@ -815,6 +815,476 @@ class RunnerAndCliTests(unittest.TestCase):
             self.assertIn("capability", payload)
             self.assertTrue(payload["manifest_path"].endswith("capability.yaml"))
 
+    def test_delivery_validation_and_repo_overlay_tightening(self) -> None:
+        base_delivery = {
+            "mode": "wave-pr",
+            "group_by": "repo",
+            "target_repo": "owning-repo",
+            "max_open_prs": 5,
+            "max_open_issues": 3,
+            "max_prs_per_run": 3,
+            "max_issues_per_run": 1,
+            "max_clusters_per_pr": 10,
+            "max_findings_per_run": 50,
+            "cooldown_hours": 24,
+            "waves": [1, 10, 50],
+            "shard_by": "cluster",
+        }
+        pack_dict = _make_pack_dict("deliv-pack", delivery=base_delivery, references=[])
+        validated = schema.validate_capability_manifest(pack_dict)
+        self.assertEqual(validated["delivery"]["max_prs_per_run"], 3)
+
+        for bad_delivery in (
+            {"mode": "invalid"},
+            {"group_by": "unknown"},
+            {"target_repo": "other"},
+            {"shard_by": "zone"},
+            {"max_open_prs": -1},
+            {"max_open_prs": True},
+            {"waves": []},
+            {"waves": [0, 5]},
+            {"extra_key": 1},
+        ):
+            with self.subTest(bad_delivery=bad_delivery):
+                with self.assertRaises(schema.SchemaValidationError):
+                    schema.validate_capability_manifest(
+                        _make_pack_dict("bad-deliv", delivery=bad_delivery, references=[])
+                    )
+
+        _write_pack(self.builtin, pack_dict, refs={})
+        _write_pack(
+            self.builtin,
+            _make_pack_dict(
+                "adv-deliv",
+                kind="advisory",
+                delivery={**base_delivery, "mode": "rollup-issue", "max_open_prs": 0, "max_prs_per_run": 0},
+                references=[],
+            ),
+            refs={},
+        )
+        repo_caps = self.repo / ".kube-agents" / "capabilities"
+        _write_pack(
+            repo_caps,
+            {
+                "schema": schema.CAPABILITY_SCHEMA,
+                "name": "deliv-pack",
+                "delivery": {
+                    "mode": "rollup-issue",
+                    "max_open_prs": 2,
+                    "max_prs_per_run": 1,
+                    "cooldown_hours": 48,
+                    "waves": [1, 5, 20],
+                },
+            },
+            refs={},
+        )
+        merged = loader.get_pack("deliv-pack", builtin_dir=self.builtin, repo_dir=self.repo)
+        self.assertEqual(merged.data["delivery"]["max_open_prs"], 2)
+        self.assertEqual(merged.data["delivery"]["cooldown_hours"], 48)
+        self.assertEqual(merged.data["delivery"]["waves"], [1, 5, 20])
+        self.assertEqual(merged.data["delivery"]["max_clusters_per_pr"], 10)
+
+        for looser in (
+            {"max_open_prs": 6},
+            {"max_prs_per_run": 4},
+            {"max_clusters_per_pr": 11},
+            {"cooldown_hours": 12},
+            {"waves": [2, 10, 50]},
+            {"waves": [1, 10, 50, 200]},
+            None,
+        ):
+            with self.subTest(looser=looser):
+                _write_pack(
+                    repo_caps,
+                    {"schema": schema.CAPABILITY_SCHEMA, "name": "deliv-pack", "delivery": looser},
+                    refs={},
+                )
+                with self.assertRaises(schema.PolicyViolationError):
+                    loader.discover_packs(builtin_dir=self.builtin, repo_dir=self.repo)
+
+        _write_pack(
+            repo_caps,
+            {"schema": schema.CAPABILITY_SCHEMA, "name": "deliv-pack"},
+            refs={},
+        )
+        _write_pack(
+            repo_caps,
+            {
+                "schema": schema.CAPABILITY_SCHEMA,
+                "name": "adv-deliv",
+                "delivery": {"mode": "wave-pr"},
+            },
+            refs={},
+        )
+        with self.assertRaises(schema.PolicyViolationError):
+            loader.discover_packs(builtin_dir=self.builtin, repo_dir=self.repo)
+
+    def test_shared_dir_ignored_and_output_standard_injected(self) -> None:
+        shared = self.builtin / "_shared"
+        shared.mkdir()
+        std_file = shared / "human-friendly-output.md"
+        std_file.write_text("Lead with plain English.", encoding="utf-8")
+        # Even a _-prefixed dir containing capability.yaml must be skipped.
+        ignored = self.builtin / "_templates"
+        ignored.mkdir()
+        (ignored / "capability.yaml").write_text("not: valid", encoding="utf-8")
+
+        packs = loader.discover_packs(builtin_dir=self.builtin)
+        self.assertNotIn("_shared", packs)
+        self.assertNotIn("_templates", packs)
+        report = loader.validate_all(builtin_dir=self.builtin, skills_dir=self.skills)
+        self.assertTrue(report["valid"], report)
+
+        pack = packs["sample-audit"]
+        plan = runner.plan_run(pack, "chat", skills_dir=self.skills, run_id="std-1")
+        self.assertTrue(plan["assets"]["output_standard_loaded"])
+        ref_pos = plan["prompt"].index("## References")
+        std_pos = plan["prompt"].index("## Output & Communication Standard")
+        crit_pos = plan["prompt"].index("## Active Criteria")
+        self.assertLess(ref_pos, std_pos)
+        self.assertLess(std_pos, crit_pos)
+        self.assertIn("Lead with plain English.", plan["prompt"])
+
+        plan_off = runner.plan_run(
+            pack, "chat", skills_dir=self.skills, include_output_standard=False, run_id="std-2"
+        )
+        self.assertFalse(plan_off["assets"]["output_standard_loaded"])
+        self.assertNotIn("## Output & Communication Standard", plan_off["prompt"])
+
+        # Symlinked output standard is refused.
+        outside = self.tmp / "outside-std.md"
+        outside.write_text("SYMLINKED", encoding="utf-8")
+        std_file.unlink()
+        os.symlink(outside, std_file)
+        plan_sym = runner.plan_run(pack, "chat", skills_dir=self.skills, run_id="std-3")
+        self.assertFalse(plan_sym["assets"]["output_standard_loaded"])
+        self.assertNotIn("SYMLINKED", plan_sym["prompt"])
+
+        # Standalone repo pack does not load repo _shared/human-friendly-output.md.
+        repo_caps = self.repo / ".kube-agents" / "capabilities"
+        repo_shared = repo_caps / "_shared"
+        repo_shared.mkdir(parents=True)
+        (repo_shared / "human-friendly-output.md").write_text("REPO_STD", encoding="utf-8")
+        _write_pack(repo_caps, _make_pack_dict("repo-only", references=[]), refs={})
+        repo_pack = loader.get_pack("repo-only", builtin_dir=self.builtin, repo_dir=self.repo)
+        plan_repo = runner.plan_run(repo_pack, "chat", skills_dir=self.skills, run_id="std-4")
+        self.assertFalse(plan_repo["assets"]["output_standard_loaded"])
+        self.assertNotIn("REPO_STD", plan_repo["prompt"])
+
+    def test_plan_run_scope_shard_large_clusters_and_a2a_prompt(self) -> None:
+        pack = loader.get_pack("sample-audit", builtin_dir=self.builtin)
+        clusters = [f"cluster-{i:04d}" for i in range(120)]
+        plan = runner.plan_run(
+            pack,
+            "schedule",
+            scope_override={"clusters": clusters, "clusters_file": "/tmp/clusters.txt"},
+            scope_shard={"index": 1, "total": 4, "cursor": "cur-2"},
+            skills_dir=self.skills,
+            run_id="scale-1",
+        )
+        self.assertEqual(plan["scope"]["shard"], {"index": 1, "total": 4, "cursor": "cur-2"})
+        self.assertEqual(len(plan["scope"]["clusters"]), 120)
+        self.assertIn('"total": 120', plan["prompt"])
+        self.assertIn('"omitted": 100', plan["prompt"])
+        self.assertIn('"/tmp/clusters.txt"', plan["prompt"])
+        self.assertIn("cluster-0000", plan["prompt"])
+        self.assertNotIn("cluster-0099", plan["prompt"])
+        self.assertNotIn("prompt", plan["a2a_submit"])
+
+        plan_dup = runner.plan_run(
+            pack, "schedule", skills_dir=self.skills, include_a2a_prompt=True, run_id="scale-2"
+        )
+        self.assertEqual(plan_dup["a2a_submit"]["prompt"], plan_dup["prompt"])
+
+        with self.assertRaises(schema.SchemaValidationError):
+            runner.plan_run(pack, "schedule", scope_shard={"index": 4, "total": 4})
+
+    def test_reason_regex_label_any_and_resolved_guard(self) -> None:
+        _write_pack(
+            self.builtin,
+            _make_pack_dict(
+                "regex-pack",
+                triggers={
+                    "events": [
+                        {
+                            "kind": "alert",
+                            "severity_min": "warning",
+                            "reason_regex": "(?i)(cert|tls)",
+                        },
+                        {
+                            "kind": "alert",
+                            "severity_min": "warning",
+                            "label_any": {"component": ["gpu", "tpu"], "tier": "accel"},
+                        },
+                    ]
+                },
+                references=[],
+            ),
+            refs={},
+        )
+        packs = loader.discover_packs(builtin_dir=self.builtin)
+        self.assertEqual(
+            [m["name"] for m in runner.match_event({"kind": "alert", "severity": "warning", "reason": "KubeCertExpiring"}, packs)],
+            ["regex-pack"],
+        )
+        self.assertEqual(
+            [m["name"] for m in runner.match_event({"kind": "alert", "severity": "warning", "reason": "Other", "labels": {"component": "gpu"}}, packs)],
+            ["regex-pack"],
+        )
+        self.assertEqual(
+            [m["name"] for m in runner.match_event({"kind": "alert", "severity": "warning", "reason": "Other", "labels": {"tier": "accel"}}, packs)],
+            ["regex-pack"],
+        )
+        self.assertEqual(
+            runner.match_event({"kind": "alert", "severity": "warning", "reason": "Unrelated"}, packs),
+            [],
+        )
+        # Resolved signals remain skipped unless rule explicitly declares state.
+        self.assertEqual(
+            runner.match_event(
+                {"kind": "alert", "severity": "critical", "reason": "KubeCertExpiring", "state": "resolved"},
+                packs,
+            ),
+            [],
+        )
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.validate_capability_manifest(
+                _make_pack_dict(
+                    "bad-re",
+                    triggers={"events": [{"kind": "alert", "reason_regex": "[unclosed"}]},
+                )
+            )
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.validate_capability_manifest(
+                _make_pack_dict(
+                    "bad-la",
+                    triggers={"events": [{"kind": "alert", "label_any": {}}]},
+                )
+            )
+
+    def test_pr_trigger_matches_and_validation(self) -> None:
+        self.assertFalse(runner.pr_trigger_matches({"triggers": {"pr": False}}, ["a.yaml"]))
+        self.assertTrue(runner.pr_trigger_matches({"triggers": {"pr": True}}, ["README.md"]))
+        pack_dict = {
+            "triggers": {
+                "pr": {"enabled": True, "paths": ["**/*.yaml", "**/gcp/**", "Chart.yaml"]}
+            }
+        }
+        self.assertTrue(runner.pr_trigger_matches(pack_dict, None))
+        self.assertFalse(runner.pr_trigger_matches(pack_dict, []))
+        self.assertTrue(runner.pr_trigger_matches(pack_dict, ["apps/checkout/deployment.yaml"]))
+        self.assertTrue(runner.pr_trigger_matches(pack_dict, ["deployment.yaml"]))
+        self.assertTrue(runner.pr_trigger_matches(pack_dict, ["infra/gcp/prod/main.tf"]))
+        self.assertTrue(runner.pr_trigger_matches(pack_dict, ["charts/web/Chart.yaml"]))
+        self.assertFalse(runner.pr_trigger_matches(pack_dict, ["README.md", "src/main.py"]))
+        self.assertFalse(
+            runner.pr_trigger_matches(
+                {"triggers": {"pr": {"enabled": False, "paths": ["**/*.yaml"]}}}, ["a.yaml"]
+            )
+        )
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.validate_capability_manifest(
+                _make_pack_dict("bad-pr", triggers={"pr": {"enabled": True, "unknown": 1}})
+            )
+        with self.assertRaises(schema.SchemaValidationError):
+            schema.validate_capability_manifest(
+                _make_pack_dict("bad-pr2", triggers={"pr": {"enabled": True, "paths": [""]}})
+            )
+
+    def test_plan_waves_deterministic_and_cli(self) -> None:
+        targets = [{"cluster": f"c-{i:04d}", "repo": f"repo-{i % 50:02d}"} for i in range(1000)]
+        plan_a = runner.plan_waves(
+            targets, group_by="repo", waves=(1, 10, 50), max_clusters_per_pr=10, max_prs_per_run=3
+        )
+        plan_b = runner.plan_waves(
+            list(reversed(targets)),
+            group_by="repo",
+            waves=(1, 10, 50),
+            max_clusters_per_pr=10,
+            max_prs_per_run=3,
+        )
+        self.assertEqual(plan_a, plan_b)
+        self.assertEqual(plan_a["total_targets"], 1000)
+        self.assertEqual(plan_a["waves"][0]["target_count"], 1)
+        self.assertTrue(plan_a["waves"][0]["is_canary"])
+        self.assertEqual(sum(w["target_count"] for w in plan_a["waves"]), 1000)
+        all_clusters = [c for w in plan_a["waves"] for b in w["batches"] for c in b["clusters"]]
+        self.assertEqual(len(all_clusters), 1000)
+        self.assertTrue(all(b["target_count"] <= 10 for w in plan_a["waves"] for b in w["batches"]))
+        self.assertLessEqual(plan_a["selected_batch_count"], 3)
+        self.assertIn("Planned 1000 target(s)", plan_a["tracker_summary"])
+
+        capped = runner.plan_waves(
+            [f"c-{i}" for i in range(25)],
+            group_by="fleet",
+            waves=(20, 50),
+            max_clusters_per_pr=5,
+            max_prs_per_run=2,
+        )
+        self.assertEqual(capped["selected_batch_count"], 2)
+        self.assertEqual(capped["deferred_batch_count"], 3)
+
+        out_file = self.tmp / "waves.json"
+        code, out, err = _run_cli(
+            [
+                "plan-waves",
+                "--targets",
+                "-",
+                "--waves",
+                "1,5",
+                "--max-clusters-per-pr",
+                "3",
+                "--max-prs-per-run",
+                "2",
+                "--out",
+                str(out_file),
+                "--compact",
+            ],
+            stdin_text=json.dumps(["a", "b", "c", "d", "e", "f"]),
+        )
+        self.assertEqual(code, 0, err)
+        meta = json.loads(out)
+        self.assertEqual(meta["total_targets"], 6)
+        self.assertEqual(meta["wave_count"], 2)
+        self.assertTrue(out_file.is_file())
+
+    def test_blueprint_diff_cli_summary_flags_and_size_cap(self) -> None:
+        from unittest import mock
+
+        bp_file = self.tmp / "bp.yaml"
+        bp_file.write_text(
+            yaml.safe_dump({
+                "schema": schema.BLUEPRINT_SCHEMA,
+                "defaults": {"releaseChannel.channel": "REGULAR", "shieldedNodes.enabled": True},
+                "cohorts": [
+                    {
+                        "name": "prod",
+                        "match": {"env": "prod"},
+                        "set": {"releaseChannel.channel": "STABLE"},
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        facts_file = self.tmp / "facts.json"
+        facts = [
+            {
+                "name": "p1",
+                "location": "us-central1-a",
+                "resourceLabels": {"env": "prod"},
+                "releaseChannel": {"channel": "REGULAR"},
+                "shieldedNodes": {"enabled": False},
+            },
+            {
+                "name": "p2",
+                "location": "us-east1",
+                "resourceLabels": {"env": "prod"},
+                "releaseChannel": {"channel": "STABLE"},
+                "shieldedNodes": {"enabled": True},
+            },
+            {
+                "name": "d1",
+                "location": "us-west1",
+                "resourceLabels": {"env": "dev"},
+                "releaseChannel": {"channel": "RAPID"},
+                "shieldedNodes": {"enabled": True},
+            },
+        ]
+        facts_file.write_text(json.dumps(facts), encoding="utf-8")
+
+        out_file = self.tmp / "diff.json"
+        code, out, err = _run_cli([
+            "blueprint-diff",
+            "--blueprint",
+            str(bp_file),
+            "--facts",
+            str(facts_file),
+            "--summary",
+            "--only-drifted",
+            "--cohort",
+            "prod",
+            "--group-by",
+            "region",
+            "--limit",
+            "1",
+            "--compact",
+            "--out",
+            str(out_file),
+        ])
+        self.assertEqual(code, 0, err)
+        meta = json.loads(out)
+        self.assertEqual(meta["clusters_evaluated"], 2)
+        self.assertEqual(meta["summary"]["drifted"], 2)
+        saved = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertNotIn("compliant", saved)
+        self.assertNotIn("clusters", saved)
+        self.assertEqual(len(saved["drifted"]), 1)
+        self.assertTrue(saved["truncated"])
+        self.assertTrue(saved["summarized"])
+        self.assertEqual(saved["cohort"], "prod")
+        self.assertEqual(saved["grouped"], {"us-central1": 2})
+
+        with mock.patch.object(cli, "MAX_FACTS_FILE_BYTES", 10):
+            code, _, err = _run_cli([
+                "blueprint-diff",
+                "--blueprint",
+                str(bp_file),
+                "--facts",
+                str(facts_file),
+            ])
+            self.assertEqual(code, schema.EXIT_INVALID)
+            self.assertIn("exceeds maximum", err)
+
+    def test_shipped_24_packs_delivery_and_trigger_selectivity(self) -> None:
+        caps_dir = REPO_ROOT / "agents" / "platform" / "capabilities"
+        packs = loader.discover_packs(
+            builtin_dir=caps_dir, skills_dir=REPO_ROOT / "agents" / "platform" / "skills"
+        )
+        self.assertEqual(len(packs), 24)
+        self.assertNotIn("_shared", packs)
+        for name, pack in packs.items():
+            self.assertIn("delivery", pack.data, f"{name} missing delivery block")
+
+        for generic_sig in (
+            {"kind": "alert", "severity": "warning", "state": "firing"},
+            {"kind": "alert", "severity": "warning", "state": "firing", "reason": "GenericAlert"},
+            {"kind": "alert", "severity": "warning", "state": "firing", "reason": "HighCPU"},
+        ):
+            matched = [m["name"] for m in runner.match_event(generic_sig, packs)]
+            self.assertEqual(matched, ["incident-triage-and-timeline"], generic_sig)
+
+        cert_matched = {
+            m["name"]
+            for m in runner.match_event(
+                {"kind": "alert", "severity": "warning", "state": "firing", "reason": "KubeCertExpiringSoon"},
+                packs,
+            )
+        }
+        self.assertIn("cert-and-secret-expiry", cert_matched)
+
+        resolved_matched = [
+            m["name"]
+            for m in runner.match_event(
+                {"kind": "alert", "severity": "critical", "state": "resolved", "reason": "CoreDNSDown"},
+                packs,
+            )
+        ]
+        self.assertEqual(resolved_matched, ["blameless-postmortem"])
+
+        deploy_pr = sorted(
+            name for name, pack in packs.items()
+            if runner.pr_trigger_matches(pack, ["apps/checkout/deployment.yaml"])
+        )
+        self.assertIn("iac-pr-risk-gate", deploy_pr)
+        self.assertLessEqual(len(deploy_pr), 3, deploy_pr)
+
+        pvc_pr = {
+            name for name, pack in packs.items()
+            if runner.pr_trigger_matches(pack, ["infra/storage/pvc.yaml"])
+        }
+        self.assertIn("iac-pr-risk-gate", pvc_pr)
+        self.assertIn("storage-csi-guard", pvc_pr)
+
 
 if __name__ == "__main__":
     unittest.main()

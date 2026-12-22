@@ -24,7 +24,19 @@ triggers:
         - UpdateFailed
     - kind: alert
       severity_min: warning
-  pr: true
+      reason_regex: (?i)(wif|workload.?identity|iam|403|permission.?denied|unauthenticated|forbidden|getaccesstoken|serviceaccount|gke.?metadata|metadata.?server)
+  pr:
+    enabled: true
+    paths:
+      - "**/*iam*"
+      - "**/*iam*/**"
+      - "**/*wif*"
+      - "**/*workload-identity*"
+      - "**/*serviceaccount*"
+      - "**/*service-account*"
+      - "**/*rbac*"
+      - "**/*rbac*/**"
+      - "**/*rolebinding*"
 scope:
   default: namespace
   allow_override: true
@@ -66,3 +78,19 @@ tools_required:
   - fleet_query
   - kubectl_readonly
   - gcloud_readonly
+delivery:
+  mode: wave-pr
+  group_by: repo
+  target_repo: owning-repo
+  max_open_prs: 5
+  max_open_issues: 3
+  max_prs_per_run: 3
+  max_issues_per_run: 1
+  max_clusters_per_pr: 10
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 from . import (
@@ -16,9 +17,12 @@ from . import (
     EXIT_INVALID_ARGS,
     EXIT_OK,
     EXIT_POLICY_REFUSED,
+    JSON_COMPACT_SEPARATORS,
+    UTF8_ENCODING,
     FleetQueryError,
     InvalidQueryError,
     PolicyRefusedError,
+    sha256_hex,
 )
 from .analyzer import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -30,8 +34,25 @@ from .analyzer import (
     run_analysis,
 )
 from .cache import DEFAULT_CACHE_TTL_SECONDS
-from .gcp import AUTH_MODE_AUTO, METHOD_GET, SUPPORTED_AUTH_MODES, query_gcp
-from .k8s import DEFAULT_MAX_WORKERS, DEFAULT_PAGE_SIZE, query_k8s, split_aware_csv
+from .gcp import (
+    AUTH_MODE_AUTO,
+    DEFAULT_GCP_MAX_WORKERS,
+    DEFAULT_MAX_PAGES as GCP_DEFAULT_MAX_PAGES,
+    METHOD_GET,
+    SUPPORTED_AUTH_MODES,
+    query_gcp,
+)
+from .k8s import (
+    COMPACT_AUTO_BYTES_THRESHOLD,
+    COMPACT_AUTO_CLUSTERS_THRESHOLD,
+    DEFAULT_MAX_OUTPUT_BYTES as K8S_DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_RETRIES as K8S_DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_WORKERS,
+    DEFAULT_PAGE_SIZE,
+    DEFAULT_TOP,
+    query_k8s,
+    split_aware_csv,
+)
 from .knowledge import SUPPORTED_KINDS, query_knowledge
 from .pricing import (
     DEFAULT_HOURS_PER_MONTH,
@@ -53,9 +74,127 @@ HTTP_OK_MIN = int(HTTPStatus.OK)
 HTTP_OK_MAX = int(HTTPStatus.MULTIPLE_CHOICES)
 
 
-def _write_json(payload: Any, stream: Any = None) -> None:
+OUTPUT_GUIDANCE = (
+    "Output exceeded --max-output-bytes; pass --out <file>, --summary, --count, "
+    "--limit, --sample, --shard K/N, or raise --max-output-bytes."
+)
+SUMMARY_ERRORS_CAP = 50
+TRUNCATED_LIST_CAP = 20
+
+
+def _format_json(payload: Any, *, compact: bool = False) -> str:
+    if compact:
+        return json.dumps(payload, separators=JSON_COMPACT_SEPARATORS, default=str) + "\n"
+    return json.dumps(payload, indent=JSON_INDENT, default=str) + "\n"
+
+
+def _write_json(payload: Any, stream: Any = None, *, compact: bool = False) -> None:
     target = sys.stdout if stream is None else stream
-    target.write(json.dumps(payload, indent=JSON_INDENT, default=str) + "\n")
+    target.write(_format_json(payload, compact=compact))
+
+
+def _trim_aggregates(aggregates: Any, *, cap: int) -> Any:
+    if not isinstance(aggregates, dict):
+        return aggregates
+    trimmed = dict(aggregates)
+    for key in ("by_cluster", "by_group"):
+        mapping = trimmed.get(key)
+        if isinstance(mapping, dict) and len(mapping) > cap:
+            items = sorted(mapping.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+            trimmed[key] = dict(items[:cap])
+            trimmed[f"{key}_total"] = max(int(trimmed.get(f"{key}_total", 0)), len(mapping))
+            trimmed[f"{key}_truncated"] = True
+    return trimmed
+
+
+def _build_out_summary(result: dict[str, Any], out_path: str, out_bytes: bytes) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        k: v
+        for k, v in result.items()
+        if k not in ("rows", "receipts")
+    }
+    if "aggregates" in summary:
+        summary["aggregates"] = _trim_aggregates(summary["aggregates"], cap=DEFAULT_TOP)
+    errors = summary.get("errors")
+    if isinstance(errors, list) and len(errors) > SUMMARY_ERRORS_CAP:
+        summary["errors"] = errors[:SUMMARY_ERRORS_CAP]
+        summary["errors_total"] = len(errors)
+        summary["errors_truncated"] = True
+    summary["output_file"] = out_path
+    summary["output_bytes"] = len(out_bytes)
+    summary["output_sha256"] = sha256_hex(out_bytes)
+    return summary
+
+
+def _emit_k8s_output(
+    result: dict[str, Any],
+    *,
+    compact_flag: bool,
+    out_file: str | None,
+    max_output_bytes: int,
+    stream: Any = None,
+) -> None:
+    clusters_total = int(result.get("clusters_total", 0)) if isinstance(result, dict) else 0
+    if out_file:
+        out_path = Path(out_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        full_compact = bool(compact_flag or clusters_total > COMPACT_AUTO_CLUSTERS_THRESHOLD)
+        full_bytes = _format_json(result, compact=full_compact).encode(UTF8_ENCODING)
+        out_path.write_bytes(full_bytes)
+        payload = _build_out_summary(result, str(out_file), full_bytes)
+    else:
+        payload = result
+
+    compact = bool(compact_flag or out_file or clusters_total > COMPACT_AUTO_CLUSTERS_THRESHOLD)
+    text = _format_json(payload, compact=compact)
+    encoded_len = len(text.encode(UTF8_ENCODING))
+    if not compact and encoded_len > COMPACT_AUTO_BYTES_THRESHOLD:
+        compact = True
+        text = _format_json(payload, compact=True)
+        encoded_len = len(text.encode(UTF8_ENCODING))
+
+    if max_output_bytes > 0 and encoded_len > max_output_bytes and isinstance(payload, dict):
+        trimmed = dict(payload)
+        trimmed.pop("rows", None)
+        trimmed["output_truncated"] = True
+        trimmed["max_output_bytes"] = max_output_bytes
+        trimmed["output_guidance"] = OUTPUT_GUIDANCE
+        text = _format_json(trimmed, compact=True)
+        if len(text.encode(UTF8_ENCODING)) > max_output_bytes:
+            if "receipts" in trimmed:
+                trimmed.pop("receipts", None)
+                trimmed["receipts_omitted"] = True
+            if "aggregates" in trimmed:
+                trimmed["aggregates"] = _trim_aggregates(trimmed["aggregates"], cap=TRUNCATED_LIST_CAP)
+            for list_key in ("errors", "clusters_excluded", "deferred_clusters"):
+                val = trimmed.get(list_key)
+                if isinstance(val, list) and len(val) > TRUNCATED_LIST_CAP:
+                    trimmed[list_key] = val[:TRUNCATED_LIST_CAP]
+                    trimmed[f"{list_key}_total"] = len(val)
+                    trimmed[f"{list_key}_truncated"] = True
+            text = _format_json(trimmed, compact=True)
+        if len(text.encode(UTF8_ENCODING)) > max_output_bytes:
+            minimal = {
+                "schema": trimmed.get("schema", ""),
+                "resource": trimmed.get("resource", ""),
+                "clusters_total": trimmed.get("clusters_total", 0),
+                "clusters_succeeded": trimmed.get("clusters_succeeded", 0),
+                "clusters_failed": trimmed.get("clusters_failed", 0),
+                "clusters_deferred": trimmed.get("clusters_deferred", 0),
+                "items_matched": trimmed.get("items_matched", 0),
+                "receipt_summary": trimmed.get("receipt_summary", {}),
+                "next_cursor": trimmed.get("next_cursor", ""),
+                "output_truncated": True,
+                "max_output_bytes": max_output_bytes,
+                "output_guidance": OUTPUT_GUIDANCE,
+            }
+            if out_file:
+                minimal["output_file"] = str(out_file)
+                minimal["output_sha256"] = trimmed.get("output_sha256", "")
+            text = _format_json(minimal, compact=True)
+
+    target = sys.stdout if stream is None else stream
+    target.write(text)
 
 
 def _split_csv_flags(values: Sequence[str] | None) -> list[str]:
@@ -76,25 +215,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_k8s.add_argument("--version", default=None, help="Explicit API version (e.g. v1).")
     p_k8s.add_argument("--clusters", action="append", default=None, help="CSV or repeatable project/location/cluster.")
     p_k8s.add_argument("--contexts", action="append", default=None, help="CSV or repeatable kubeconfig context.")
+    p_k8s.add_argument("--clusters-file", default=None, help="File of cluster contexts/specs, JSON, .json.gz, or '-'.")
+    p_k8s.add_argument("--scope-file", default=None, help="Resolved scope JSON file (defaults to env when set).")
+    p_k8s.add_argument("--clusters-matching", action="append", default=None, help="CSV or repeatable glob pattern.")
+    p_k8s.add_argument("--cohort", default="", help="Comma-separated key=value filter (e.g. project=foo,region=us-central1).")
+    p_k8s.add_argument("--shard", default="", help="Deterministic 0-indexed hash shard K/N (0 <= K < N).")
+    p_k8s.add_argument("--cursor", default="", help="Resume cursor (last sorted context returned).")
+    p_k8s.add_argument("--page-clusters", type=int, default=0, help="Maximum clusters to query per page (0 = all).")
     p_k8s.add_argument("--exclude", action="append", default=None, help="CSV or repeatable cluster/context to exclude.")
     p_k8s.add_argument("--namespace", default=None, help="Namespace for namespaced resources.")
     p_k8s.add_argument("--label-selector", default=None, help="Kubernetes labelSelector expression.")
+    p_k8s.add_argument("--field-selector", default=None, help="Kubernetes fieldSelector expression.")
+    p_k8s.add_argument("--resource-version", default=None, help="Optional resourceVersion (e.g. 0 for watch cache).")
     p_k8s.add_argument("--fields", action="append", default=None, help="CSV or repeatable alias=dot.path projections.")
     p_k8s.add_argument("--where", action="append", default=None, help="Repeatable filter predicate (AND-ed).")
     p_k8s.add_argument("--group-by", default=None, help="Field alias or dot-path for aggregate counts.")
     p_k8s.add_argument("--limit", type=int, default=None, help="Maximum projected rows to return.")
+    p_k8s.add_argument("--sample", type=int, default=None, help="Deterministic balanced sample of N rows across clusters.")
+    p_k8s.add_argument("--top", type=int, default=None, help="Cap by_cluster/by_group entries (default 50 with --summary).")
+    p_k8s.add_argument("--summary", action="store_true", help="Omit rows and raw receipts; show top nonzero aggregates.")
+    p_k8s.add_argument("--count", action="store_true", help="Implies --summary; return totals and by_group only.")
+    p_k8s.add_argument("--only-nonzero", action="store_true", help="Omit zero-count entries from by_cluster.")
+    p_k8s.add_argument("--compact", action="store_true", help="Emit single-line compact JSON (auto for >20 clusters or >16 KiB).")
+    p_k8s.add_argument("--out", default=None, help="Write full JSON output to file and print compact summary to stdout.")
+    p_k8s.add_argument("--receipts-out", default=None, help="Write full command receipts JSON array to file.")
+    p_k8s.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=K8S_DEFAULT_MAX_OUTPUT_BYTES,
+        help="Maximum stdout JSON bytes before omitting rows (0 = unlimited).",
+    )
+    p_k8s.add_argument("--include-receipts", action="store_true", help="Include raw receipts[] even with --summary or >100 receipts.")
     p_k8s.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE, help="Kubernetes API pagination limit.")
-    p_k8s.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS, help="Bounded cluster concurrency.")
+    p_k8s.add_argument(
+        "--max-workers",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help="Bounded cluster concurrency (0 = auto via broker_admission or 8).",
+    )
     p_k8s.add_argument("--timeout", type=float, default=DEFAULT_SUBPROCESS_TIMEOUT_SECONDS, help="Per-cluster timeout (s).")
+    p_k8s.add_argument(
+        "--total-timeout",
+        type=float,
+        default=None,
+        help="Fleet-wide wall-clock timeout in seconds (default 120s when >50 clusters, 0 = none).",
+    )
+    p_k8s.add_argument("--max-retries", type=int, default=K8S_DEFAULT_MAX_RETRIES, help="Retries on 429/503/410 per page.")
     p_k8s.add_argument("--cache-dir", default=None, help="Optional TTL cache directory.")
     p_k8s.add_argument("--cache-ttl", type=float, default=DEFAULT_CACHE_TTL_SECONDS, help="Cache TTL in seconds.")
 
     # gcp
     p_gcp = sub.add_parser("gcp", help="Allowlisted read-only Google Cloud REST query.")
-    p_gcp.add_argument("--path", required=True, help="Target <host>/<path>[?<query>] without scheme.")
+    p_gcp.add_argument("--path", required=True, help="Target <host>/<path>[?<query>] without scheme (supports {project}).")
     p_gcp.add_argument("--method", default=METHOD_GET, help="HTTP method (GET or allowlisted POST).")
     p_gcp.add_argument("--body-file", default=None, help="JSON request body file for allowlisted POST.")
     p_gcp.add_argument("--project", default=None, help="Quota/billing project header (x-goog-user-project) for ADC.")
+    p_gcp.add_argument("--projects", action="append", default=None, help="CSV or repeatable project IDs for concurrent fan-out.")
+    p_gcp.add_argument("--projects-file", default=None, help="File of project IDs (newline, JSON list, or '-').")
+    p_gcp.add_argument("--paginate", action="store_true", help="Follow nextPageToken across pages.")
+    p_gcp.add_argument("--max-pages", type=int, default=GCP_DEFAULT_MAX_PAGES, help="Max pages when --paginate is set.")
+    p_gcp.add_argument("--max-items", type=int, default=None, help="Max items to merge when --paginate is set.")
+    p_gcp.add_argument("--max-workers", type=int, default=DEFAULT_GCP_MAX_WORKERS, help="Concurrent workers for --projects.")
     p_gcp.add_argument("--auth-mode", default=AUTH_MODE_AUTO, choices=SUPPORTED_AUTH_MODES, help="Auth mode.")
     p_gcp.add_argument("--timeout", type=float, default=DEFAULT_HTTP_TIMEOUT_SECONDS, help="HTTP timeout (s).")
     p_gcp.add_argument("--cache-dir", default=None, help="Optional TTL cache directory.")
@@ -163,36 +344,69 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.subcommand == "k8s":
+            if args.max_output_bytes < 0:
+                raise InvalidQueryError("--max-output-bytes must be >= 0")
             result = query_k8s(
                 resource=args.resource,
                 group=args.group,
                 version=args.version,
                 clusters=_split_csv_flags(args.clusters),
                 contexts=_split_csv_flags(args.contexts),
+                clusters_file=args.clusters_file,
+                scope_file=args.scope_file,
+                clusters_matching=_split_csv_flags(args.clusters_matching),
+                cohort=args.cohort,
+                shard=args.shard,
+                cursor=args.cursor,
+                page_clusters=args.page_clusters,
                 exclude=_split_csv_flags(args.exclude),
                 namespace=args.namespace,
                 label_selector=args.label_selector,
+                field_selector=args.field_selector,
+                resource_version=args.resource_version,
                 fields=args.fields,
                 where=args.where,
                 group_by=args.group_by,
                 limit=args.limit,
+                sample=args.sample,
+                top=args.top,
+                summary=args.summary,
+                count=args.count,
+                only_nonzero=args.only_nonzero,
+                include_receipts=bool(args.include_receipts or args.out),
+                receipts_out=args.receipts_out,
                 page_size=args.page_size,
                 max_workers=args.max_workers,
                 timeout_seconds=args.timeout,
+                total_timeout_seconds=args.total_timeout,
+                auto_total_timeout=args.total_timeout is None,
+                max_retries=args.max_retries,
                 cache_dir=args.cache_dir,
                 cache_ttl=args.cache_ttl,
             )
-            _write_json(result)
-            if result["clusters_total"] > 0 and result["clusters_succeeded"] == 0:
+            _emit_k8s_output(
+                result,
+                compact_flag=args.compact,
+                out_file=args.out,
+                max_output_bytes=args.max_output_bytes,
+            )
+            if result.get("clusters_total", 0) > 0 and result.get("clusters_succeeded", 0) == 0:
                 return EXIT_ERROR
             return EXIT_OK
 
         if args.subcommand == "gcp":
+            projects_list = _split_csv_flags(args.projects) if args.projects is not None else None
             result = query_gcp(
                 path=args.path,
                 method=args.method,
                 body_file=args.body_file,
                 project=args.project,
+                projects=projects_list,
+                projects_file=args.projects_file,
+                paginate=args.paginate,
+                max_pages=args.max_pages,
+                max_items=args.max_items,
+                max_workers=args.max_workers,
                 auth_mode=args.auth_mode,
                 timeout_seconds=args.timeout,
                 cache_dir=args.cache_dir,

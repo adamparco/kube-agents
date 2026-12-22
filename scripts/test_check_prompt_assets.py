@@ -2171,5 +2171,49 @@ class AnnotationTests(unittest.TestCase):
         )
 
 
+class OutputStandardAndCapabilitiesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_instruction_files_include_shared_and_capability_references(self):
+        shared = self._write("agents/platform/capabilities/_shared/guide.md", "# Guide\n")
+        ref = self._write("agents/platform/capabilities/sample/references/rules.md", "# Rules\n")
+        with mock.patch.object(cpa, "REPO", self.root):
+            files = set(cpa.instruction_files())
+        self.assertIn(shared, files)
+        self.assertIn(ref, files)
+
+    def test_check_output_standard_rejects_retired_boilerplate_in_platform_skills(self):
+        bad_skill = self._write(
+            "agents/platform/skills/demo/SKILL.md",
+            "---\nname: demo\ndescription: demo\n---\n\n"
+            "Generated automatically by the **Platform Agent** control plane.\n"
+            "### " + "\U0001f680" + " Functional Impact:\n",
+        )
+        other_profile = self._write(
+            "agents/cluster/skills/demo/SKILL.md",
+            "Generated automatically by the **Platform Agent** control plane.\n",
+        )
+        with mock.patch.object(cpa, "REPO", self.root):
+            findings = cpa.check_output_standard([bad_skill, other_profile])
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(f.rule == "output-standard" for f in findings))
+        self.assertEqual(
+            {f.where for f in findings},
+            {
+                "agents/platform/skills/demo/SKILL.md:6",
+                "agents/platform/skills/demo/SKILL.md:7",
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

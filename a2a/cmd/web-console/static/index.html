@@ -1606,6 +1606,46 @@
         background: #5f6368;
       }
 
+      .md-h {
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin: 10px 0 4px;
+        line-height: 1.35;
+      }
+      .md-h:first-child {
+        margin-top: 0;
+      }
+      .md-list {
+        margin: 4px 0 8px 20px;
+        padding: 0;
+        line-height: 1.45;
+      }
+      .md-list li + li {
+        margin-top: 2px;
+      }
+      .md-table-wrap {
+        overflow-x: auto;
+        margin: 8px 0;
+        max-width: 100%;
+      }
+      .md-table-wrap table {
+        border-collapse: collapse;
+        font-size: 12px;
+        width: 100%;
+      }
+      .md-table-wrap th,
+      .md-table-wrap td {
+        border: 1px solid var(--border-color);
+        padding: 4px 8px;
+        text-align: left;
+        vertical-align: top;
+      }
+      .md-table-wrap th {
+        background: var(--bg-page);
+        font-weight: 600;
+      }
+
       /* Composer wrapper with @mention & /slash autocomplete popup */
       .composer {
         position: relative;
@@ -5245,8 +5285,12 @@
       // The URL may hold one level of balanced parentheses, as the gateway's
       // link patterns allow (chatLinkURLPattern), and a label never takes in
       // an earlier [ on the line.
-      function renderInline(text) {
-        let html = escapeHtml(String(text).replace(/[\u0000\u0001]/g, ""));
+      function renderInline(text, inlineOnly) {
+        let html = escapeHtml(
+          String(text)
+            .replace(/<!-- kube-agents-[^>]*-->/g, "")
+            .replace(/[\u0000\u0001]/g, ""),
+        );
         const codeSpans = [];
         html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
           codeSpans.push(code);
@@ -5296,6 +5340,7 @@
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
+        if (inlineOnly) return html.replace(/\n/g, "<br>");
         return html
           .split(/\n{2,}/)
           .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
@@ -5385,8 +5430,125 @@
             </div>
             <pre><code>${escapeHtml(body)}</code></pre>
           </div>`;
-          } else if (part.trim()) {
-            html += renderInline(part.trim());
+          } else if (part) {
+            const cleaned = part.replace(/<!-- kube-agents-[^>]*-->/g, "");
+            if (!cleaned.trim()) return;
+            const splitTableRow = (rowLine) => {
+              let s = rowLine.trim();
+              if (s.startsWith("|")) s = s.slice(1);
+              if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+              const cells = [];
+              let cur = "";
+              let inCode = false;
+              for (let j = 0; j < s.length; j++) {
+                const ch = s[j];
+                if (ch === "\\" && j + 1 < s.length && s[j + 1] === "|" && !inCode) {
+                  cur += "|";
+                  j++;
+                } else if (ch === "`") {
+                  inCode = !inCode;
+                  cur += ch;
+                } else if (ch === "|" && !inCode) {
+                  cells.push(cur.trim());
+                  cur = "";
+                } else {
+                  cur += ch;
+                }
+              }
+              cells.push(cur.trim());
+              return cells;
+            };
+            const isTableSep = (sepLine, colCount) => {
+              if (!sepLine || !sepLine.includes("|")) return false;
+              const cells = splitTableRow(sepLine);
+              return (
+                cells.length === colCount &&
+                cells.every((c) => /^:?-{3,}:?$/.test(c))
+              );
+            };
+            const lines = cleaned.replace(/\r\n?/g, "\n").split("\n");
+            let idx = 0;
+            let para = [];
+            const flushPara = () => {
+              if (!para.length) return;
+              const joined = para.join("\n").trim();
+              para = [];
+              if (joined) html += renderInline(joined);
+            };
+            while (idx < lines.length) {
+              const line = lines[idx];
+              const trimmed = line.trim();
+              if (!trimmed) {
+                flushPara();
+                idx++;
+                continue;
+              }
+              const heading = trimmed.match(/^#{2,3}\s+(.+)$/);
+              if (heading) {
+                flushPara();
+                html += `<h3 class="md-h">${renderInline(heading[1], true)}</h3>`;
+                idx++;
+                continue;
+              }
+              if (trimmed.includes("|") && idx + 1 < lines.length) {
+                const headers = splitTableRow(trimmed);
+                const looksLikeTable =
+                  headers.length >= 2 ||
+                  (trimmed.startsWith("|") && trimmed.endsWith("|"));
+                if (looksLikeTable && isTableSep(lines[idx + 1], headers.length)) {
+                  flushPara();
+                  const headHtml = headers
+                    .map((c) => `<th>${renderInline(c, true)}</th>`)
+                    .join("");
+                  idx += 2;
+                  const bodyRows = [];
+                  while (idx < lines.length) {
+                    const rowTrimmed = lines[idx].trim();
+                    if (!rowTrimmed || !rowTrimmed.includes("|")) break;
+                    const cells = splitTableRow(rowTrimmed);
+                    while (cells.length < headers.length) cells.push("");
+                    const rowHtml = cells
+                      .slice(0, headers.length)
+                      .map((c) => `<td>${renderInline(c, true)}</td>`)
+                      .join("");
+                    bodyRows.push(`<tr>${rowHtml}</tr>`);
+                    idx++;
+                  }
+                  const tbodyHtml = bodyRows.length
+                    ? `<tbody>${bodyRows.join("")}</tbody>`
+                    : "";
+                  html += `<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead>${tbodyHtml}</table></div>`;
+                  continue;
+                }
+              }
+              if (/^[-*]\s+(.+)$/.test(trimmed)) {
+                flushPara();
+                const items = [];
+                while (idx < lines.length) {
+                  const m = lines[idx].trim().match(/^[-*]\s+(.+)$/);
+                  if (!m) break;
+                  items.push(`<li>${renderInline(m[1], true)}</li>`);
+                  idx++;
+                }
+                html += `<ul class="md-list">${items.join("")}</ul>`;
+                continue;
+              }
+              if (/^\d+\.\s+(.+)$/.test(trimmed)) {
+                flushPara();
+                const items = [];
+                while (idx < lines.length) {
+                  const m = lines[idx].trim().match(/^\d+\.\s+(.+)$/);
+                  if (!m) break;
+                  items.push(`<li>${renderInline(m[1], true)}</li>`);
+                  idx++;
+                }
+                html += `<ol class="md-list">${items.join("")}</ol>`;
+                continue;
+              }
+              para.push(line);
+              idx++;
+            }
+            flushPara();
           }
         });
         return html;
@@ -5489,6 +5651,34 @@
         if (role === "user" && text && text.length > 1500) {
           const preview = escapeHtml(text.slice(0, 300).trim()) + "\u2026";
           return `<p>${preview}</p><details class="prompt-details"><summary>Show full message (${escapeHtml(formatCount(text.length))} chars)</summary><div class="prompt-raw">${renderMarkdown(text)}</div></details>`;
+        }
+        if (
+          (role === "agent" || role === "assistant") &&
+          text &&
+          text.length > 2500
+        ) {
+          const preview =
+            escapeHtml(
+              text
+                .replace(/<!-- kube-agents-[^>]*-->/g, "")
+                .slice(0, 500)
+                .trim(),
+            ) + "\u2026";
+          const charLabel =
+            typeof formatCount === "function"
+              ? formatCount(text.length)
+              : String(text.length);
+          const artId =
+            typeof registerArtifact === "function"
+              ? registerArtifact("Assistant message", text, false, "markdown")
+              : "";
+          const expandBtn = artId
+            ? `<div style="display:flex;align-items:center;gap:8px;margin-top:4px;"><button type="button" class="btn-msg-act" data-open-art="${artId}" title="Expand full message in modal">&#10530; Expand</button></div>`
+            : "";
+          return (
+            renderStepsSummaryHtml(meta) +
+            `<p>${preview}</p>${expandBtn}<details class="prompt-details"><summary>Show full message (${escapeHtml(charLabel)} chars)</summary><div class="prompt-raw">${renderMarkdown(text)}</div></details>`
+          );
         }
         return renderStepsSummaryHtml(meta) + renderMarkdown(text);
       }
@@ -7763,10 +7953,18 @@
           `${formatCount(t.runs_total)} runs · ${formatCount(t.findings_fixed)}/${formatCount(t.findings_total)} findings fixed`,
         );
         setText("val-spend", formatUSD(t.total_agent_cost_usd));
-        setText(
-          "val-spend-sub",
-          `LLM ${formatUSD(t.llm_cost_usd)} · Host ${formatUSD(t.estimated_host_cost_usd)}`,
-        );
+        let spendSub = `LLM ${formatUSD(t.llm_cost_usd)} · Host ${formatUSD(t.estimated_host_cost_usd)}`;
+        if (t.runs_total > 0 && t.llm_cost_source === "unattributed") {
+          spendSub = `LLM untracked in ledger · Host ${formatUSD(t.estimated_host_cost_usd)}`;
+          if (
+            data.install_usage &&
+            typeof data.install_usage.spend_usd === "number" &&
+            data.install_usage.spend_usd > 0
+          ) {
+            spendSub += ` · Install LLM ${formatUSD(data.install_usage.spend_usd)} (since install)`;
+          }
+        }
+        setText("val-spend-sub", spendSub);
         setText("val-roi", roi);
         setText("val-roi-sub", `Window-aligned (${days}d) · Verified only`);
       }

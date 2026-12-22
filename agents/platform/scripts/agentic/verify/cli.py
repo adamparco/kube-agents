@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections.abc import Sequence
@@ -63,6 +64,40 @@ def _read_receipts(path: str | None) -> list[dict[str, Any]]:
     raise ValueError("--receipts must be a JSON list or object containing `receipts`")
 
 
+def _render_summary(result: dict[str, Any]) -> dict[str, Any]:
+    rendered_files = [
+        {
+            **{k: v for k, v in entry.items() if k not in ("before", "after")},
+            "before_bytes": len(str(entry.get("before") or "").encode("utf-8")),
+            "after_bytes": len(str(entry.get("after") or "").encode("utf-8")),
+        }
+        for entry in (result.get("rendered_files") or [])
+        if isinstance(entry, dict)
+    ]
+    summary = {
+        "rendered_formats": result.get("rendered_formats", []),
+        "changed_files": result.get("changed_files", []),
+        "changed_files_count": len(result.get("changed_files") or []),
+        "diff_stats": result.get("diff_stats", {}),
+        "objects_before_count": len(result.get("objects_before") or []),
+        "objects_after_count": len(result.get("objects_after") or []),
+        "rendered_files": rendered_files,
+        "attribute_changes": result.get("attribute_changes", []),
+        "disruption": result.get("disruption", ""),
+        "errors": result.get("errors", []),
+        "has_unknown": bool(result.get("has_unknown", False)),
+    }
+    if result.get("diff_truncated"):
+        summary["diff_truncated"] = True
+    return summary
+
+
+def _dump_json(payload: Any, *, compact: bool = False) -> str:
+    if compact:
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    return json.dumps(payload, indent=JSON_INDENT, sort_keys=True)
+
+
 def _cmd_render(args: argparse.Namespace) -> int:
     result = render.render_changes(
         repo_dir=args.repo,
@@ -73,7 +108,22 @@ def _cmd_render(args: argparse.Namespace) -> int:
         provider_schema=_read_json(args.provider_schema),
         no_hooks=args.no_hooks,
     )
-    print(json.dumps(result, indent=JSON_INDENT, sort_keys=True))
+    compact = bool(args.compact)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        full_text = _dump_json(result, compact=compact) + "\n"
+        encoded = full_text.encode("utf-8")
+        out_path.write_bytes(encoded)
+        stdout_payload = {
+            **_render_summary(result),
+            "output_file": str(out_path),
+            "output_sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+        print(_dump_json(stdout_payload, compact=compact))
+        return EXIT_PASS
+    stdout_payload = _render_summary(result) if args.summary else result
+    print(_dump_json(stdout_payload, compact=compact))
     return EXIT_PASS
 
 
@@ -150,8 +200,19 @@ def _cmd_autonomy(args: argparse.Namespace) -> int:
 
 
 def _cmd_killswitch(args: argparse.Namespace) -> int:
+    repos_arg: list[str] | None = None
+    if args.repos:
+        repos_arg = []
+        for item in args.repos:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    repos_arg.append(cleaned)
     out = killswitch.run_killswitch(
         repo=args.repo,
+        repos=repos_arg,
+        repos_file=args.repos_file,
+        all_managed_repos=args.all_managed_repos,
         forge_name=args.forge,
         actor=args.actor,
         reason=args.reason,
@@ -160,6 +221,10 @@ def _cmd_killswitch(args: argparse.Namespace) -> int:
         state_file=args.state_file,
         api_base=args.api_base,
         token_env=args.token_env,
+        max_workers=args.max_workers,
+        state_cursor=args.state_cursor,
+        max_mutations_per_minute=args.max_mutations_per_minute,
+        via_broker=args.via_broker,
     )
     print(json.dumps(out, indent=JSON_INDENT, sort_keys=True))
     return EXIT_PASS
@@ -177,6 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--plan-json", default=None, help="Path to `tofu`/`terraform show -json` output.")
     p_render.add_argument("--provider-schema", default=None, help="Path to `providers schema -json` cache.")
     p_render.add_argument("--no-hooks", action="store_true", help="Pass --no-hooks to `helm template`.")
+    p_render.add_argument("--summary", action="store_true", help="Emit a compact summary omitting raw rendered YAML and full objects.")
+    p_render.add_argument("--compact", action="store_true", help="Emit compact single-line JSON without indentation.")
+    p_render.add_argument("--out", default=None, help="Write full render JSON to this file and print a summary to stdout.")
     p_render.set_defaults(func=_cmd_render)
 
     p_check = sub.add_parser("check", help="Evaluate a verification contract and emit `kube-agents.verify/v1`.")
@@ -218,11 +286,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.set_defaults(func=_cmd_autonomy)
 
     p_kill = sub.add_parser("killswitch", help="Pause autonomy and clear auto-merge marks across open PRs/MRs.")
-    p_kill.add_argument("--repo", required=True, help="Local git repo path, URL, or owner/repo slug.")
+    p_kill.add_argument("--repo", default=None, help="Local git repo path, URL, or owner/repo slug.")
+    p_kill.add_argument("--repos", nargs="+", default=None, help="One or more repository slugs/URLs (space- or comma-separated).")
+    p_kill.add_argument("--repos-file", default=None, help="File listing one repository per line (or comma-separated).")
+    p_kill.add_argument("--all-managed-repos", action="store_true", help="Read all managed repositories via `gitops_workspace.get_managed_repos()`.")
     p_kill.add_argument("--forge", choices=killswitch.SUPPORTED_FORGES, default=killswitch.DEFAULT_FORGE)
     p_kill.add_argument("--api-base", default="", help="Override forge API base URL.")
     p_kill.add_argument("--token-env", default=killswitch.FORGE_AUTH_TOKEN_ENV, help="Env var holding the forge token.")
     p_kill.add_argument("--state-file", default=None, help="Path to autonomy state JSON file.")
+    p_kill.add_argument("--state-cursor", default=None, help="Checkpoint JSON file for resuming multi-repo runs.")
+    p_kill.add_argument("--max-workers", type=int, default=killswitch.DEFAULT_MAX_WORKERS, help="Max concurrent repositories to process (default: 4).")
+    p_kill.add_argument(
+        "--max-mutations-per-minute",
+        type=int,
+        default=killswitch.DEFAULT_MAX_MUTATIONS_PER_MINUTE,
+        help="Cap write mutations per minute in direct mode (default: 60).",
+    )
+    p_kill.add_argument(
+        "--via-broker",
+        dest="via_broker",
+        action="store_true",
+        default=None,
+        help="Route `clear-automerge-marks` through the credential broker (default when CREDENTIAL_PROXY_URL is set).",
+    )
+    p_kill.add_argument("--no-via-broker", dest="via_broker", action="store_false", help="Call the forge API directly instead of the broker.")
     p_kill.add_argument("--scope", default=autonomy.SCOPE_GLOBAL, help="Scope to pause.")
     p_kill.add_argument("--actor", default="operator", help="Actor identifier recorded on pause.")
     p_kill.add_argument("--reason", default=killswitch.DEFAULT_REASON, help="Reason recorded on pause and status reset.")

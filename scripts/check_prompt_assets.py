@@ -1155,6 +1155,8 @@ def instruction_files() -> list[Path]:
             if (home / name).is_file():
                 found.append(home / name)
         found.extend(sorted((home / "governance").glob("*.md")))
+        found.extend(sorted((home / "capabilities" / "_shared").glob("*.md")))
+        found.extend(sorted((home / "capabilities").glob("*/references/*.md")))
         # `docs` is not a profile-home item and the layer does not take the
         # directory: the Dockerfile bakes named files out of it into
         # /opt/defaults/docs and leaves the rest. Those others are design docs
@@ -1559,6 +1561,43 @@ def check_cluster_skill_kubeconfig(
     return findings
 
 
+RETIRED_OUTPUT_BOILERPLATE: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "generated automatically by the **Platform Agent**",
+        re.compile(
+            r"generated automatically by the \*\*platform agent\*\*",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rocket Functional Impact",
+        re.compile("\U0001f680\\s*functional impact", re.IGNORECASE),
+    ),
+)
+
+
+def check_output_standard(files: list[Path]) -> list[Finding]:
+    """Reject retired robot-boilerplate phrases inside platform skill docs."""
+    findings: list[Finding] = []
+    for path in files:
+        if _profile_of(path) != "platform" or _skill_dir_of(path) is None:
+            continue
+        rel_str = path.relative_to(REPO).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for number, line in enumerate(lines, 1):
+            for label, pattern in RETIRED_OUTPUT_BOILERPLATE:
+                if pattern.search(line):
+                    findings.append(
+                        Finding(
+                            "output-standard",
+                            f"{rel_str}:{number}",
+                            f"reintroduces retired output boilerplate ({label!r}); "
+                            "follow capabilities/_shared/human-friendly-output.md",
+                        )
+                    )
+    return findings
+
+
 def check_cron_assets() -> list[Finding]:
     """Every SOP a cron prompt sends its worker to has to be there.
 
@@ -1815,6 +1854,7 @@ def main(argv: list[str] | None = None) -> int:
         + check_skill_refs(files, skills)
         + check_skill_manifests(manifests)
         + check_cluster_skill_kubeconfig(files)
+        + check_output_standard(files)
         + check_cron_assets()
         + check_cron_delivery()
         + check_cron_risk()

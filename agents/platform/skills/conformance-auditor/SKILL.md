@@ -94,21 +94,26 @@ Evaluate fleet or repository state against a declared contract (never blind peer
        --receipts <receipts.json>
      ```
      Never mark a PR safe if `verdict` is `fail` or `unknown`. If the workspace has no `.git` directory, do not retry `agentic.verify` or `--help`; report the drafted file path and note that verification runs once opened against a git repo.
-   - On scheduled or proactive runs of a `pre-pr` pack, open a verified draft PR via `submit-suggestion` (or the matched `edit-manifest` recipe) for each confirmed, fixable finding in a managed repo when no equivalent open PR already exists, honoring autonomy `explain`/killswitch and never mutating `Reconcile`-managed add-ons.
+   - On scheduled or proactive runs of a `pre-pr` pack, honor the pack's `delivery` caps (`max_prs_per_run`, `max_open_prs`, `max_clusters_per_pr`, `waves`). Batch confirmed, fixable findings into at most `max_prs_per_run` verified canary/wave draft PRs via `submit-suggestion` (or the matched `edit-manifest` recipe) in owning managed repos when no equivalent open PR already exists, summarize remaining waves in one deduplicated rollup issue in the primary `gitops` repo, honor autonomy `explain`/killswitch, and never mutate `Reconcile`-managed add-ons.
 
 5. **Record outcome and report**.
    - When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is configured), record a `kube-agents.outcome/v1` entry via `record_outcome` or `python3 -m agentic.ledger record --input <outcome.json>` containing exact command receipts and finding counts. Keep `verified_monthly_usd` at `0.0` (conformance audits do not claim verified savings before post-merge confirmation).
    - Only on `schedule` or `event` triggers with zero findings and zero errors, call `python3 -m agentic.capabilities should-report --pack <name> --status clean --trigger <trigger>` and stay silent unless `report` is `true` (for example `criteria_changed` or `force_report`). Skip `should-report` on `chat` triggers or whenever findings exist.
 
+## Fleet Scale (>20 clusters)
+
+- Use `agentic.fleet_query k8s` with `--clusters-file <path>`, `--summary` (or `--out <file>` plus `agentic.fleet_query analyze`), `--shard K/N`, and `--cache-dir <dir>` instead of unsharded single-kubeconfig sweeps.
+- Run `agentic.capabilities blueprint-diff` with `--summary --only-drifted --limit <N> --group-by field|cohort|region --out <file>` so compliant clusters never flood context.
+- Never print full per-cluster tables past 10 rows. Lead with totals grouped by cohort/region/rule, show top 10 rows plus `... and N more`, and use `agentic.capabilities plan-waves` for wave-PR delivery plus one deduplicated rollup issue in the primary `gitops` repo for deferred waves.
+
 ## Output Format
 
-Lead with the one-line verdict (`clean`, `findings`, or `partial / error`) including scanned cluster/object counts, finding counts by severity, excepted count, expired-exception count, and unscanned count.
+Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D). Start PR/issue bodies at `##` (no `#` H1), use plain-English titles (avoid internal suffixes like `(conformance-auditor pre-pr)`), never narrate internal harness mechanics, and never use em dashes or decorative emojis.
 
-Follow with concise tables (omit empty sections and horizontal rules; keep each cell to one short sentence and avoid pasting full YAML files you already wrote so the reply stays well within output limits):
-
-1. **Findings**: `Severity | Target | Rule / Check | Expected | Actual | Remediation`
-2. **Excepted (Active)**: `Target | Field | Exception ID | Owner | Expires At | Reason`
-3. **Expired Exceptions**: `Target | Field | Exception ID | Status (Drift / Compliant) | Expired At | Action`
-4. **Unscanned / Unevaluated**: `Target | Reason`
-5. **Drafted Changes & Verification**: file paths written, verification verdict (`pass` / `fail` / `unknown`), and required human review or operator steps (such as non-destructive restore-drill execution).
-6. **Command Receipts**: exact commands run (or workspace files read) and exit codes / key outcomes.
+- **Bottom line first:** 1-2 plain-English sentences giving the verdict (`clean`, `findings`, or `partial / error`), scanned counts, finding counts by severity, excepted, expired-exception, and unscanned counts, and whether anything is broken today. Explain Kubernetes/GKE terms first with exact tokens in parentheses (for example `Backup for GKE`, `OnRootMismatch`, `fsgroup-on-root-mismatch`, `volumeClaimTemplates`, `managedFields`, `Reconcile`, `EnsureExists`, `ReferenceGrant`, `InvalidCertificateRef`, `RefNotPermitted`, `MAX_THROUGHPUT`).
+- **Why this matters / if ignored:** Concrete operational impact if drift or expired exceptions stay unfixed.
+- **Owner and checklist (`- [ ]`):** Who reviews or acts and exact next steps (keep active exceptions in `Excepted` with ID, owner, `expires_at`, and reason; flag expired exceptions and unscanned targets clearly).
+- **Affected items (compact):** Omit empty sections, keep cells to one short phrase, and cap visible tables at 10 rows (`Target | Status | Current -> Needed | Next action`).
+- **Risk, rollback, and verification:** Drafted file paths (do not paste full written YAML), verification verdict (`pass` / `fail` / `unknown`), blast radius, how to undo, and a copy-pasteable read-only verification command (do not duplicate `## Evidence` or `**Verify after merge:**` when using `submit_suggestion.py`).
+- **Progressive disclosure:** On **GitHub/GitLab only**, collapse full command receipts, workspace files read, passed checks, internal invariant/pack names, and extra rows (up to 50) inside `<details><summary>...</summary>` (blank line after `</summary>` and before `</details>`).
+- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner, and link to the opened PR or issue.

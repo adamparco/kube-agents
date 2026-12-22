@@ -76,6 +76,7 @@ import logging
 import re
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -249,6 +250,8 @@ class ForgeError(Exception):
         *,
         revision: Optional[str] = None,
         entries: Optional[list[dict]] = None,
+        retry_at: Optional[int] = None,
+        held_by: str = "",
     ):
         super().__init__(f"{reason}: {value}" if value else reason)
         self.reason = reason
@@ -259,6 +262,10 @@ class ForgeError(Exception):
         self.entries: Optional[list[dict]] = (
             entries if isinstance(entries, list) else None
         )
+        self.retry_at: Optional[int] = (
+            retry_at if isinstance(retry_at, int) and not isinstance(retry_at, bool) else None
+        )
+        self.held_by: str = str(held_by or "")
 
 
 class RepoUnparseable(ForgeError):
@@ -497,11 +504,16 @@ def _as_forge_error(repo: str):
         detail = (refusal.detail or str(refusal)).strip()[:MAX_DETAIL_CHARS]
         if refusal.code == BROKER_UNSUPPORTED:
             raise UnknownForgeHost(_host_of(repo) or repo) from refusal
+        held_by = str(getattr(refusal, "held_by", "") or "")
+        if not held_by and "the broker held this call" in str(refusal).lower():
+            held_by = "broker"
         raise ForgeError(
             refusal.code or REASON_UNREACHABLE,
             detail,
             revision=refusal.revision,
             entries=refusal.entries,
+            retry_at=getattr(refusal, "retry_at", None),
+            held_by=held_by,
         ) from refusal
 
 
@@ -513,6 +525,22 @@ def _host_of(repo: str) -> str:
         return ""
 
 
+def _viewer_scope_key(repo: str) -> Optional[tuple[str, str]]:
+    """Return `(host, owner)` quota/forge scope for caching `viewer_login`, or None."""
+    try:
+        parsed = repo_ref.parse(repo)
+    except repo_ref.RepoRefError:
+        return None
+    host = (parsed.host or repo_ref.GITHUB_CANONICAL_HOST).lower()
+    path = (parsed.path or "").strip("/")
+    if "/" not in path:
+        return None
+    owner = path.split("/", 1)[0].lower()
+    if not owner:
+        return None
+    return (host, owner)
+
+
 def call(
     verb: str,
     payload: dict,
@@ -520,6 +548,7 @@ def call(
     *,
     retry_transient: bool = False,
     timeout_s: Optional[float] = None,
+    job: str = "",
 ) -> dict:
     """One version-control verb against one repository, wherever this is running.
 
@@ -585,7 +614,13 @@ def call(
         try:
             with _as_forge_error(repo):
                 if sandbox_exec.sandbox_enabled():
+                    if job:
+                        return _forward(verb, payload, repo, ceiling, job=job)
                     return _forward(verb, payload, repo, ceiling)
+                if job:
+                    sent = {k: v for k, v in payload.items() if v is not None}
+                    sent["repository"] = repo
+                    return vcs_client.call(verb, sent, job=job)
                 return vcs_client.forge(verb, dict(payload), repository=repo)
         except ForgeError as error:
             if attempt == attempts or error.reason not in TRANSIENT_CODES:
@@ -678,18 +713,27 @@ def _run_sandbox_forge(
                 f"{label} on {repo} answered with an unreadable refusal envelope",
                 code=REASON_SANDBOX_UNREACHABLE,
             )
-        raise vcs_client.VcsError(
+        err = vcs_client.VcsError(
             str(refusal.get("message") or f"{label} was refused"),
             code=refusal.get("code"),
             detail=refusal.get("detail"),
             revision=refusal.get("revision"),
             entries=refusal.get("entries"),
+            retry_at=refusal.get("retry_at"),
         )
+        if refusal.get("held_by"):
+            err.held_by = str(refusal.get("held_by"))  # type: ignore[attr-defined]
+        raise err
     return answer.get("answer") or {}
 
 
 def _forward(
-    verb: str, payload: dict, repo: str, timeout_s: Optional[float] = None
+    verb: str,
+    payload: dict,
+    repo: str,
+    timeout_s: Optional[float] = None,
+    *,
+    job: str = "",
 ) -> dict:
     """Ask a copy of this file inside the sandbox, and read its answer back.
 
@@ -710,9 +754,10 @@ def _forward(
     `timeout_s` is the caller's ceiling on the hop; `None` is `FORWARD_TIMEOUT_S`.
     """
     ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
-    return _run_sandbox_forge(
-        ["call", verb, "--repository", repo], verb, repo, payload, ceiling
-    )
+    cmd_args = ["call", verb, "--repository", repo]
+    if job:
+        cmd_args.extend(["--job", job])
+    return _run_sandbox_forge(cmd_args, verb, repo, payload, ceiling)
 
 
 def validate_memory_proposal_target(
@@ -871,6 +916,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     call_parser = sub.add_parser("call")
     call_parser.add_argument("verb", help="the version-control verb to send")
     call_parser.add_argument("--repository", required=True)
+    call_parser.add_argument("--job", default="", help="optional forge-budget job name")
     mem_parser = sub.add_parser("open-memory-pr")
     mem_parser.add_argument("--repository", required=True)
     install_parser = sub.add_parser(INSTALL_CALL_COMMAND)
@@ -897,6 +943,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         elif args.command == INSTALL_CALL_COMMAND:
             answer = vcs_client.call(args.verb, payload)
+        elif args.job:
+            sent = {k: v for k, v in payload.items() if v is not None}
+            sent["repository"] = args.repository
+            answer = vcs_client.call(args.verb, sent, job=args.job)
         else:
             answer = vcs_client.forge(args.verb, payload, repository=args.repository)
     except vcs_client.VcsError as refusal:
@@ -909,6 +959,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             refusal_payload["revision"] = refusal.revision
         if refusal.entries is not None:
             refusal_payload["entries"] = refusal.entries
+        if getattr(refusal, "retry_at", None) is not None:
+            refusal_payload["retry_at"] = refusal.retry_at
+        if getattr(refusal, "held_by", None):
+            refusal_payload["held_by"] = refusal.held_by
         print(json.dumps({"refusal": refusal_payload}))
         return 0
     print(json.dumps({"answer": answer}))
@@ -928,16 +982,19 @@ class BrokerProvider:
     yesterday's answer would refuse them for as long as the process lived.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, job: str = "") -> None:
         # Keyed on (repository, login, bot), because writing is a permission on
         # a repository and not a property of the account, and an automation and
         # a person can share a login. None is a cached "nothing answered", which
         # is not the same as False -- see `_has_write`.
         self._permissions: dict[tuple[str, str, bool], Optional[bool]] = {}
-        # Per repository for the same reason the credential is: two forges in
-        # one install authenticate as two different accounts. "" is a real
-        # answer, meaning the credential could not name itself, and is cached.
+        # Per repository and per `(host, owner)` quota/forge scope for non-empty
+        # viewers so sibling repositories on the same org/forge reuse one
+        # identity lookup while separate forges and orgs stay isolated.
         self._viewers: dict[str, str] = {}
+        self._viewer_scopes: dict[tuple[str, str], str] = {}
+        self._job: str = str(job or "")
+        self._job_local = threading.local()
         self._acknowledges: dict[str, bool] = {}
         self._labels: dict[str, bool] = {}
         # Every listing this instance read that filled its page, in the words an
@@ -948,9 +1005,28 @@ class BrokerProvider:
         self._truncations: list[str] = []
 
     # -- the seam ----------------------------------------------------------
+    @contextmanager
+    def using_job(self, job: str):
+        """Temporarily tag outgoing broker verbs on this thread with `job`."""
+        previous = getattr(self._job_local, "job", "")
+        self._job_local.job = str(job or "")
+        try:
+            yield
+        finally:
+            self._job_local.job = previous
+
     def _verb(
-        self, verb: str, payload: dict, repo: str, *, retry_transient: bool = False
+        self,
+        verb: str,
+        payload: dict,
+        repo: str,
+        *,
+        retry_transient: bool = False,
+        job: str = "",
     ) -> dict:
+        effective_job = job or getattr(self._job_local, "job", "") or self._job
+        if effective_job:
+            return call(verb, payload, repo, retry_transient=retry_transient, job=effective_job)
         return call(verb, payload, repo, retry_transient=retry_transient)
 
     def _pages(self, verb: str, payload: dict, key: str, repo: str, what: str) -> list:
@@ -1030,7 +1106,11 @@ class BrokerProvider:
         accounts, and the one that matters is the one that can write here.
         """
         if repo not in self._viewers:
-            self._viewers[repo] = self._identity(repo, None)["login"]
+            scope_key = _viewer_scope_key(repo)
+            if scope_key is not None and scope_key in self._viewer_scopes:
+                self._viewers[repo] = self._viewer_scopes[scope_key]
+            else:
+                self._viewers[repo] = self._identity(repo, None)["login"]
         return self._viewers[repo]
 
     def _identity(self, repo: str, login: Optional[str], bot: bool = False) -> dict:
@@ -1051,6 +1131,10 @@ class BrokerProvider:
         # asked for somebody else's permission, so a sweep that resolves a
         # commenter first has already learned it and spends no second call.
         self._viewers.setdefault(repo, viewer)
+        if viewer:
+            scope_key = _viewer_scope_key(repo)
+            if scope_key is not None:
+                self._viewer_scopes.setdefault(scope_key, viewer)
         return {"login": viewer, "canWrite": identity.get("canWrite")}
 
     def _has_write(self, repo: str, login: str, bot: bool = False) -> Optional[bool]:
@@ -1337,7 +1421,7 @@ class BrokerProvider:
         return commits
 
 
-def provider_for(repo: Optional[str] = None) -> ForgeProvider:
+def provider_for(repo: Optional[str] = None, *, job: str = "") -> ForgeProvider:
     """A provider, after checking `repo` is at least readable as a repository.
 
     The parse is local and costs nothing, and it separates two faults an
@@ -1355,7 +1439,7 @@ def provider_for(repo: Optional[str] = None) -> ForgeProvider:
             repo_ref.parse(repo)
         except repo_ref.RepoRefError as error:
             raise RepoUnparseable(str(repo)) from error
-    return BrokerProvider()
+    return BrokerProvider(job=job) if job else BrokerProvider()
 
 
 if __name__ == "__main__":

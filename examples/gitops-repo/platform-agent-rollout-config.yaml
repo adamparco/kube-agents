@@ -37,12 +37,14 @@ data:
 #           app.kubernetes.io/name: alertmanager-forwarder
 #   deployment:
 #     env:
+#       - name: CRON_IDLE_THROTTLE_DAYS
+#         value: "0"      # disable idle cron throttling/hibernation for installs driven via Web Console, A2A, or proactive PRs without Slack/Google Chat traffic
 #       - name: PR_RISK_GATE_ENABLED
 #         value: "true"   # set "false" to disable the 10-minute fallback PR sweep
 #       - name: PR_RISK_GATE_MAX_PER_TICK
-#         value: "3"
+#         value: "10"     # raise from 3 (e.g. 10) for larger fleets/multi-repo installs
 #       - name: VALUE_LEDGER_HOST_MONTHLY_USD
-#         value: "185"
+#         value: "185"    # monthly hosting baseline used in the outcome ledger Value & ROI summary
 #     # Note: when patching a Helm-rendered PlatformAgent directly, keep the
 #     # existing redaction-rules volume and mount (/etc/kube-agents-redaction)
 #     # alongside signals-config so redaction rules are not dropped.
@@ -60,3 +62,25 @@ data:
 #     overrides:
 #       - name: standard-to-autopilot-migration
 #         suspend: false
+#
+# Fleet-scale delivery overlay example (1,000+ clusters):
+# Place a repo pack extension at `.kube-agents/capabilities/<pack>/capability.yaml`
+# to tighten `delivery` caps, wave sizes, or `cooldown_hours` (repo overlays can
+# only tighten caps or lengthen cooldown_hours; they can never raise caps above
+# the built-in pack's defaults):
+#
+# schema: kube-agents.capability/v1
+# name: golden-blueprint-drift
+# delivery:
+#   mode: wave-pr                 # or rollup-issue for read-only fleet tracking
+#   group_by: repo                # fleet | repo | cohort | region | rule
+#   target_repo: owning-repo      # primary-gitops | owning-repo
+#   max_open_prs: 3
+#   max_open_issues: 1
+#   max_prs_per_run: 2
+#   max_issues_per_run: 1
+#   max_clusters_per_pr: 5
+#   max_findings_per_run: 25
+#   cooldown_hours: 48
+#   waves: [1, 5, 25]
+#   shard_by: region              # none | cluster | project | region

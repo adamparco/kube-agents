@@ -53,18 +53,19 @@ Identify every input format present:
 
 ## 2. Render and Preflight Deterministically
 
-For git repositories or diffs, run `agentic.verify` before drawing conclusions. Omitting `--base` compares against `HEAD~1`; omitting `--head` reads the working tree. Pass explicit `--base` and `--head` refs when reviewing a PR branch (for example `main` and `HEAD`). Run `preflight` and `render` in parallel with the exact flags below (do not run `--help`). If `render` reports empty `changed_files` for `--base main --head HEAD`, retry once with `--base HEAD~1 --head HEAD` in case both commits sit on `main`. Once `preflight` and `render` succeed with the diff and evidence needed, stop running redundant `agentic.verify` calls unless evaluating a separate custom contract.
+For git repositories or diffs, run `agentic.verify` before drawing conclusions. Omitting `--base` compares against `HEAD~1`; omitting `--head` reads the working tree. Pass explicit `--base` and `--head` refs when reviewing a PR branch (for example `main` and `HEAD`). Run `preflight --format json` first (or on large PRs, run `render --summary --out /opt/data/scratch/render.json` once and then `check --rendered /opt/data/scratch/render.json`) rather than running `preflight` and `render` in parallel and doubling monorepo rendering. If `changed_files` is empty for `--base main --head HEAD`, retry once with `--base HEAD~1 --head HEAD` in case both commits sit on `main`. Do not run `--help`. Once `preflight` succeeds with the diff and evidence needed, only run `render` on small PRs when deeper rendered-object inspection is required, and stop running redundant `agentic.verify` calls unless evaluating a separate custom contract.
 
 ```bash
-# Render YAML, Helm, Kustomize, Terraform/OpenTofu, and KCC changes
-python3 -m agentic.verify render --repo <dir> --base <base> --head <head>
+# Run PR preflight (renders + evaluates 4 universal invariants + grades risk; pass --receipts when needed)
+python3 -m agentic.verify preflight --repo <dir> --base <base> --head <head> --format json
+
+# On large PRs, render once to a summary/file instead of dumping full objects to stdout
+python3 -m agentic.verify render --repo <dir> --base <base> --head <head> \
+  --summary --out /opt/data/scratch/render.json
 
 # Render with optional plan JSON and provider schema JSON (only when files exist)
 python3 -m agentic.verify render --repo <dir> --base <base> --head <head> \
   --plan-json <plan.json> --provider-schema <schema.json>
-
-# Run PR preflight (pass --format json for structured inspection, md for PR comments)
-python3 -m agentic.verify preflight --repo <dir> --base <base> --head <head> --format json
 ```
 
 Check `agentic.verify` exit codes:
@@ -74,9 +75,9 @@ Check `agentic.verify` exit codes:
 - `2`: invalid arguments, unreadable file, or malformed contract
 - `3`: `unknown` (missing binary, render error, unknown field, or missing required context)
 
-Note: `preflight` already executes the four universal built-in invariants (`no_secret_values`, `no_privileged`, `system_namespaces_excluded`, `pdb_allows_disruption`) and does not accept a `--receipts` flag. Call `python3 -m agentic.verify check --contract <contract-path> --repo <dir> --base <base> --head <head> --receipts <receipts-path>` **only** when the caller explicitly provides a custom contract file or requests a contract check against `capability.yaml` (never create a throwaway contract to repeat the four default invariants, and note `check` needs `--receipts` or `receipts` in `--context-json` whenever `require_receipts: true`).
+Note: `preflight` already executes the four universal built-in invariants (`no_secret_values`, `no_privileged`, `system_namespaces_excluded`, `pdb_allows_disruption`) and accepts optional `--receipts <receipts-path>` (just like `check`). Call `python3 -m agentic.verify check --contract <contract-path> --repo <dir> --base <base> --head <head> --receipts <receipts-path>` **only** when the caller explicitly provides a custom contract file or requests a contract check against `capability.yaml` (never create a throwaway contract to repeat the four default invariants, and note `check` needs `--receipts` or `receipts` in `--context-json` whenever `require_receipts: true`).
 
-Always inspect the full `render` output (`rendered_formats`, `changed_files`, `objects_before`, `objects_after`, `attribute_changes`, `errors`, `has_unknown`, `diff`) even when `preflight` exits `0` or `1`:
+Inspect `render` summaries and targeted changes (`rendered_formats`, `changed_files`, `attribute_changes`, `errors`, `has_unknown`, and on small PRs `objects_before`/`objects_after`/`diff`) even when `preflight` exits `0` or `1` (never dump full raw `objects_before`, `objects_after`, or `diff` on large PRs):
 
 - Catch defects outside the four default invariants (such as missing CPU/memory `resources.requests`, Autopilot 1:1 to 1:6.5 CPU-to-memory ratio, or memory headroom below `1.25x` p95 working set).
 - Catch plaintext credential literals in `ConfigMap`, `env[].value`, Helm values, or `.tf` files in addition to `Secret` manifests and token regexes.
@@ -114,7 +115,7 @@ Separate live observed facts from hypothetical what-if assumptions when both app
 
 When invoked proactively by a push `pr-event` webhook (`github-pr` or `gitlab-mr`) or the `pr_risk_gate` 10-minute fallback sweep for an open non-agent PR at `<head_sha>`, check existing PR comments first and stop if a comment already contains `<!-- kube-agents-pr-gate:<head_sha_12> -->` (first 12 hex characters). Otherwise post one concise review comment beginning with that marker on line 1 and `<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->` on line 2 (covering `gke-change-impact-preflight` for GKE Terraform/OpenTofu/KCC changes, `iac-pr-risk-gate` for Helm/Kustomize/YAML/TF changes, and any other `triggers.pr: true` pack matching touched files such as storage, networking, GitOps/policy, blueprint, backup, maintenance, CVE, WIF, or golden-path onboarding) and never merge, approve, or mutate the PR branch.
 
-When running `maintenance-policy-precedence` (`advisory`) proactively on schedule or event with findings (such as unexpected auto-upgrades or maintenance exclusions expiring within 14 days), open or update one deduplicated forge issue via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:advisory`) carrying `<!-- kube-agents-finding:maintenance-policy-precedence:<fingerprint> -->` (never open a PR or duplicate an existing open issue).
+When running `maintenance-policy-precedence` (`advisory`) proactively on schedule or event with findings (such as unexpected auto-upgrades or maintenance exclusions expiring within 14 days), open or update one deduplicated fleet-level rollup forge issue in the primary `gitops` repository via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:advisory`) carrying `<!-- kube-agents-finding:maintenance-policy-precedence:<fingerprint> -->` (never open a PR or duplicate an existing open issue).
 
 When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger SQLite database path is configured), record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary` (for incoming PR-gate reviews where `trigger_kind` is `pr`, keep `pr.state` as `none` and reference the reviewed PR in `trigger_id`/`evidence_refs` because non-`none` `pr.state` tracks agent-opened PRs; via `record_outcome` in-cluster, or locally via CLI):
 
@@ -125,15 +126,22 @@ python3 -m agentic.ledger evidence --db <ledger-db> --run-id <run-id> --format m
 
 Do not invent a ledger database path or write outside the designated workspace when none is supplied.
 
+## Fleet Scale (>20 clusters)
+
+- On large monorepo PRs, run a single `agentic.verify render --summary --out <file>` (never duplicate full renders by running `preflight` and `render` in parallel, and never inspect raw `objects_before`/`objects_after`/`diff` in full).
+- For fleet-wide maintenance checks or live PDB lookups, pass `--clusters-file <path>`, `--summary` (or `--out <file>`), `--shard K/N`, and `--cache-dir <dir>` to `agentic.fleet_query k8s`.
+- Summarize `>10` changed or affected items by cohort/region/resource and show top 10 above the fold (tuck up to 50 extra rows inside `<details>` on GitHub/GitLab). Keep `maintenance-policy-precedence` rollups to **one** deduplicated issue in the primary `gitops` repo.
+
 # Output Format
 
-Respond concisely (target under 700 words so output is never truncated; shorten SHA-256 digests to 12 hex chars and omit filler) with these five sections in order (adapt heading level to fit the PR comment template when running `iac-pr-risk-gate`):
+Follow `capabilities/_shared/human-friendly-output.md` (Template C for PR review comments, aligning with `iac-pr-risk-gate/references/pr-risk-gate.md`, Template B1 for advisory issues, and Template D for chat). Target under 700 words, start at `##` (no `#` H1), use plain-English titles, never narrate internal harness mechanics, and never use em dashes or decorative emojis.
 
-1. **Verdict:** `PASS`, `FAIL` (block), or `UNKNOWN`; exact disruption (`in-place`, `drain`, `node-recreate`, `forces-new`, or `unknown`); exact `risk.level` returned by `agentic.verify` (`low`, `medium`, `high`, `critical`, or `unknown`, never downgraded); and exact `automerge_eligible` boolean returned by `agentic.verify` when gating a PR (never write `Eligible` when `automerge_eligible` is `false`).
-2. **Per-Change Breakdown:** compact Markdown table (`Resource / File`, `Field / Flag`, `Before -> After`, `Disruption`, `Evidence / Source`) covering every change and every blocking defect individually.
-3. **Blast Radius:** concrete runtime impact (cluster replacement vs node-pool replacement vs node VM recreation vs pod drain vs metadata-only), control plane vs nodes, ephemeral storage, PDB or skew constraints, prerequisites, and observed live cluster details (when queried).
-4. **Safe Rollout or Required Fixes:** numbered, actionable mitigation steps (canary cluster, parallel/blue-green node pool, surge settings with `max_surge` and `max_unavailable`, drain/soak checks, or exact minimal manifest fixes for each blocker).
-5. **Receipts and Gaps:** exact commands executed with exit codes and key outputs/digests, plus any unverified schemas, metrics, or live state causing `unknown`.
+- **PR comment markers (lines 1-2, outside code fences):** Keep `<!-- kube-agents-pr-gate:<head_sha_12> -->` on line 1 and `<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->` on line 2. On `PASS`, never write stray `BLOCK MERGE` or `Status: FAIL` lines outside code fences.
+- **Plain-English headline & decision (`## PR Check: ...`):** 1 plain-English sentence first, then separate **Merge decision (Verdict)** (`PASS` / `FAIL` / `UNKNOWN`), **Runtime disruption** (`in-place` = no pod restarts expected, NOT "safe to merge"; `drain`, `node-recreate`, `forces-new`, `unknown`), and exact **Risk level** (`low`, `medium`, `high`, `critical`, `unknown`, never downgraded). On a clean `PASS` PR, keep the visible body to ~6-8 lines plus one `<details>` block.
+- **`## What to fix before merging` (above the fold on `FAIL`/`UNKNOWN`; omit on `PASS`):** Numbered items naming where (`<file>`, `<Kind/name>`, `<field>`), why it matters in plain English (and what happens if ignored), and exact minimal fenced `diff` blocks or checklist steps (never `suggestion` blocks in PR conversation comments). Keep exact tokens such as `forces-new`, `privileged`, `kube-system`, `minAvailable`, `NO_MINOR_UPGRADES` in parentheses or inline code.
+- **`## Blast Radius` (and rollback/verification):** Concrete impact if merged as-is (cluster vs node-pool vs VM recreate vs drain vs metadata-only, ephemeral storage, PDB/skew, staged rollout steps), how to undo/revert (including secret rotation if a credential was committed), owner, and a read-only verification command.
+- **Progressive disclosure:** On **GitHub/GitLab only**, collapse the full checks / per-change table, exact `automerge_eligible` boolean (never claim eligible when `false`), raw `SCREAMING_SNAKE_CASE` risk codes, matched pack slugs, commit SHA, and command receipts (12-char `sha256` prefixes) + gaps inside `<details><summary>...</summary>` (blank line after `</summary>` and before `</details>`).
+- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner, and link to the PR comment or issue.
 
 # Red Lines
 

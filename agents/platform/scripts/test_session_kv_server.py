@@ -21615,6 +21615,145 @@ class TestTheGatesBoundedSend(unittest.TestCase):
         self.assertIn("--timeout", run.call_args.args[0])
 
 
+class TestSignalScaleAndUx(unittest.TestCase):
+    """Scale Phase 2 guards and UX prompt polish for external signals and triage pool."""
+
+    def test_content_length_checked_before_reading_body(self) -> None:
+        import asyncio
+        from fastapi import BackgroundTasks, HTTPException
+
+        class _FakeRequest:
+            def __init__(self, headers: dict[str, str]):
+                self.headers = headers
+
+            async def body(self) -> bytes:
+                raise AssertionError("request.body() must not be read when Content-Length exceeds limit")
+
+        with self.assertRaises(HTTPException) as ctx_sig:
+            asyncio.run(
+                session_kv_server.post_external_signal(
+                    "alertmanager",
+                    _FakeRequest({"content-length": str(1_048_576 + 1)}),  # type: ignore[arg-type]
+                    BackgroundTasks(),
+                )
+            )
+        self.assertEqual(ctx_sig.exception.status_code, 413)
+
+        with self.assertRaises(HTTPException) as ctx_val:
+            asyncio.run(
+                session_kv_server.post_value_run(
+                    _FakeRequest({"content-length": str(2 * 1024 * 1024 + 1)}),  # type: ignore[arg-type]
+                )
+            )
+        self.assertEqual(ctx_val.exception.status_code, 413)
+
+    def test_triage_start_pool_bounds_queue_and_counts_overflow(self) -> None:
+        gate = threading.Event()
+        started = threading.Event()
+        pool = session_kv_server._TriageStartPool(workers=1, maxsize=2)
+        try:
+            def hold() -> None:
+                started.set()
+                gate.wait(5)
+
+            self.assertTrue(pool.submit(hold))
+            self.assertTrue(started.wait(2))
+            self.assertTrue(pool.submit(lambda: None))
+            self.assertTrue(pool.submit(lambda: None))
+            self.assertFalse(pool.submit(lambda: None))
+            self.assertEqual(pool.overflow_count, 1)
+        finally:
+            gate.set()
+
+    def test_post_external_signal_reuses_session_and_header(self) -> None:
+        from fastapi.testclient import TestClient
+
+        bridge = session_kv_server._load_agentic_bridge()
+        fp = f"fp-reuse-{uuid.uuid4().hex[:8]}"
+        firing = {
+            "alerts": [
+                {
+                    "status": "firing",
+                    "fingerprint": fp,
+                    "labels": {
+                        "alertname": "NodeNotReady",
+                        "severity": "critical",
+                        "cluster": "prod-a",
+                        "namespace": "kube-system",
+                    },
+                    "annotations": {"summary": "Node down"},
+                }
+            ]
+        }
+        resolved = copy.deepcopy(firing)
+        resolved["alerts"][0]["status"] = "resolved"
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(Path(tmp) / "session_kv.db")),
+            patch.dict(os.environ, {"SESSION_KV_API_KEY": API_KEY, bridge.SIGNALS_CONFIG_FILE_ENV: ""}),
+            patch.object(session_kv_server, "trigger_agent_troubleshooter") as trigger,
+            patch.object(bridge, "should_capture_live", return_value=(True, "alertmanager", "")),
+            patch.object(bridge, "capture_signal_snapshot", return_value={"snapshot_id": "snap1"}) as snap_mock,
+        ):
+            session_kv_server.init_db()
+            bridge.reset_caches()
+            client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+            try:
+                r1 = client.post("/v1/signals/alertmanager", json=firing)
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["dropped_count"], 0)
+                self.assertEqual(trigger.call_count, 1)
+                self.assertEqual(snap_mock.call_count, 1)
+                sid1, alert1, _, _ = trigger.call_args.args
+                self.assertTrue(alert1.startswith("**Incoming alert (alertmanager):**"))
+
+                r2 = client.post("/v1/signals/alertmanager", json=resolved)
+                self.assertEqual(r2.status_code, 200)
+                self.assertEqual(trigger.call_count, 2)
+                # Resolved does not re-capture a dispatch snapshot.
+                self.assertEqual(snap_mock.call_count, 1)
+                sid2, alert2, _, _ = trigger.call_args.args
+                self.assertEqual(sid2, sid1)
+                self.assertTrue(alert2.startswith("**Incoming alert (alertmanager):**"))
+            finally:
+                bridge.reset_caches()
+
+    def test_signal_agent_query_ux_markers_and_correlation(self) -> None:
+        pr_query = session_kv_server._signal_agent_query(
+            {
+                "source": "github-pr",
+                "signal_kind": "pr-event",
+                "severity": "warning",
+                "title": "PR #1",
+                "matched_packs": [{"name": "iac-pr-risk-gate", "mode": "advisory"}],
+                "signal": {"labels": {"head_sha": "abcdef1234567890"}},
+            }
+        )
+        self.assertIn("<!-- kube-agents-pr-gate:abcdef123456 -->", pr_query)
+        self.assertIn("<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->", pr_query)
+        self.assertIn("<!-- kube-agents-finding:<pack>:<fingerprint> -->", pr_query)
+        self.assertIn("capabilities/_shared/human-friendly-output.md", pr_query)
+        self.assertIn("<details>", pr_query)
+        self.assertNotIn("\u2014", pr_query)
+
+        corr_query = session_kv_server._signal_agent_query(
+            {
+                "source": "alertmanager",
+                "signal_kind": "alert",
+                "severity": "critical",
+                "title": "NodeNotReady",
+                "incident_key": "alertmanager/alert/us-central1/NodeNotReady",
+                "affected_cluster_count": 12,
+                "affected_clusters": ["c1", "c2", "c3"],
+                "signal": {},
+            }
+        )
+        self.assertIn("12 clusters", corr_query)
+        self.assertIn("rollup", corr_query.lower())
+        self.assertNotIn("\u2014", corr_query)
+
+
 class TestTheModuleRunsWhole(unittest.TestCase):
     """A direct `python3 test_session_kv_server.py` run reaches every test class."""
 

@@ -248,6 +248,73 @@ def _merge_criteria_bounds(
     return merged
 
 
+def _merge_delivery(
+    pack_name: str,
+    base_delivery: Mapping[str, Any] | None,
+    repo_delivery_raw: Any,
+) -> dict[str, Any]:
+    if repo_delivery_raw is None:
+        if base_delivery:
+            raise schema.PolicyViolationError(
+                f"repo pack '{pack_name}': cannot clear built-in '{schema.KEY_DELIVERY}' caps"
+            )
+        return {}
+    schema_errors: list[str] = []
+    repo_delivery = schema.validate_delivery(repo_delivery_raw, schema_errors)
+    if schema_errors:
+        raise schema.SchemaValidationError("; ".join(schema_errors), errors=schema_errors)
+    if not base_delivery:
+        return repo_delivery
+
+    policy_errors: list[str] = []
+    for cap_key in schema.DELIVERY_CAP_KEYS:
+        if cap_key in base_delivery and cap_key in repo_delivery:
+            if repo_delivery[cap_key] > base_delivery[cap_key]:
+                policy_errors.append(
+                    f"repo pack '{pack_name}': cannot raise {schema.KEY_DELIVERY}.{cap_key} "
+                    f"({repo_delivery[cap_key]}) above base cap ({base_delivery[cap_key]})"
+                )
+    if (
+        schema.KEY_COOLDOWN_HOURS in base_delivery
+        and schema.KEY_COOLDOWN_HOURS in repo_delivery
+        and repo_delivery[schema.KEY_COOLDOWN_HOURS] < base_delivery[schema.KEY_COOLDOWN_HOURS]
+    ):
+        policy_errors.append(
+            f"repo pack '{pack_name}': cannot lower {schema.KEY_DELIVERY}.{schema.KEY_COOLDOWN_HOURS} "
+            f"({repo_delivery[schema.KEY_COOLDOWN_HOURS]}) below base "
+            f"({base_delivery[schema.KEY_COOLDOWN_HOURS]})"
+        )
+    if schema.KEY_WAVES in base_delivery and schema.KEY_WAVES in repo_delivery:
+        base_waves = base_delivery[schema.KEY_WAVES]
+        repo_waves = repo_delivery[schema.KEY_WAVES]
+        if base_waves:
+            for idx, r_size in enumerate(repo_waves):
+                b_size = base_waves[min(idx, len(base_waves) - 1)]
+                if r_size > b_size:
+                    policy_errors.append(
+                        f"repo pack '{pack_name}': cannot widen {schema.KEY_DELIVERY}.{schema.KEY_WAVES}[{idx}] "
+                        f"({r_size}) above base wave cap ({b_size})"
+                    )
+                    break
+    if (
+        base_delivery.get(schema.KEY_MODE) == schema.DELIVERY_MODE_ROLLUP_ISSUE
+        and base_delivery.get(schema.KEY_MAX_OPEN_PRS, 0) == 0
+        and repo_delivery.get(schema.KEY_MODE)
+        in (schema.DELIVERY_MODE_WAVE_PR, schema.DELIVERY_MODE_SINGLE_PR)
+    ):
+        policy_errors.append(
+            f"repo pack '{pack_name}': cannot widen {schema.KEY_DELIVERY}.{schema.KEY_MODE} "
+            f"from '{schema.DELIVERY_MODE_ROLLUP_ISSUE}' to '{repo_delivery[schema.KEY_MODE]}' "
+            f"when base {schema.KEY_MAX_OPEN_PRS} is 0"
+        )
+    if policy_errors:
+        raise schema.PolicyViolationError("; ".join(policy_errors), errors=policy_errors)
+
+    merged = copy.deepcopy(dict(base_delivery))
+    merged.update(repo_delivery)
+    return merged
+
+
 def merge_repo_extension(
     builtin: LoadedPack,
     repo_raw: Any,
@@ -432,6 +499,15 @@ def merge_repo_extension(
     elif schema.KEY_METADATA in repo_raw:
         merged_raw[schema.KEY_METADATA] = repo_raw[schema.KEY_METADATA]
 
+    if schema.KEY_DELIVERY in repo_raw:
+        merged_delivery = _merge_delivery(
+            builtin.name,
+            builtin.data.get(schema.KEY_DELIVERY),
+            repo_raw[schema.KEY_DELIVERY],
+        )
+        if merged_delivery or repo_raw[schema.KEY_DELIVERY] is not None:
+            merged_raw[schema.KEY_DELIVERY] = merged_delivery
+
     merged_raw[schema.KEY_RED_LINES] = merged_red_lines
     merged_raw[schema.KEY_CRITERIA] = merged_criteria
     merged_raw[schema.KEY_CRITERIA_BOUNDS] = merged_bounds
@@ -462,6 +538,8 @@ def _iter_pack_dirs(root: Path) -> list[tuple[str, Path]]:
         return []
     entries: list[tuple[str, Path]] = []
     for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.name.startswith("_"):
+            continue
         if child.is_symlink():
             raise schema.SchemaValidationError(
                 f"{child}: symbolic link pack directories are not allowed"

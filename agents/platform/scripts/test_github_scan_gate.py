@@ -8025,5 +8025,217 @@ class ListingNoneSweepTest(unittest.TestCase):
         self.assertEqual([], self.sweep().warnings)
 
 
+class PrRiskGateScaleAndUxTest(unittest.TestCase):
+    def test_defaults_and_card_template_c(self):
+        self.assertEqual(gate.PR_RISK_GATE_DEFAULT_MAX_PER_TICK, 10)
+        self.assertEqual(gate.PR_RISK_GATE_MAX_SEEN_ENTRIES, 20_000)
+        self.assertEqual(gate.PR_LISTING_AUTO_ABOVE, 50)
+        self.assertEqual(gate.PR_RISK_GATE_RUN_LIMIT_S, 180.0)
+        sha = "abcdef1234567890"
+        pr = forge.PullRequest(number=9, head_ref="feat/x", author="alice", head_sha=sha, url="https://example/9")
+        card = gate._pr_risk_gate_card("acme/infra", pr)
+        self.assertIn("<!-- kube-agents-pr-gate:abcdef123456 -->", card.body)
+        self.assertIn("<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->", card.body)
+        self.assertIn("capabilities/_shared/human-friendly-output.md", card.body)
+        self.assertIn("Template C", card.body)
+        self.assertIn("<details>", card.body)
+        self.assertNotIn("Per-Change Breakdown", card.body)
+        self.assertNotIn("\u2014", card.body)
+
+    def test_seen_lru_legacy_migration_ttl_and_closed_pruning(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HERMES_HOME": tmp}):
+            rec_path = Path(tmp) / gate.PR_RISK_GATE_RECORD
+            rec_path.parent.mkdir(parents=True, exist_ok=True)
+            rec_path.write_text(json.dumps({"acme/a#1": "legacysha", "acme/a#2": {"sha": "s2", "ts": now - 10}}), encoding="utf-8")
+            loaded = gate._load_pr_risk_gate_seen(now=now)
+            self.assertEqual(loaded["acme/a#1"]["sha"], "legacysha")
+            self.assertEqual(loaded["acme/a#2"]["sha"], "s2")
+
+            entries = {
+                "acme/z#1": {"sha": "old_ttl", "ts": now - gate.PR_RISK_GATE_SEEN_TTL_SECONDS - 5},
+                "acme/z#2": {"sha": "closed", "ts": now - 1},
+                "acme/a#10": {"sha": "newest_a", "ts": now - 2},
+                "acme/m#11": {"sha": "mid", "ts": now - 50},
+                "acme/z#12": {"sha": "older_z", "ts": now - 100},
+            }
+            with mock.patch.object(gate, "PR_RISK_GATE_MAX_SEEN_ENTRIES", 2):
+                pruned = gate._prune_pr_risk_gate_seen(entries, now=now, closed_keys={"acme/z#2"})
+            # Must keep newest timestamps (including alphabetically-first acme/a#10), not last alphabetically.
+            self.assertEqual(set(pruned.keys()), {"acme/a#10", "acme/m#11"})
+
+    def test_listing_used_above_threshold_cursor_rate_limit_and_inflight_order(self):
+        sha = "1" * 40
+        repos = [f"acme/r{i:03d}" for i in range(52)]
+        listing_answer = {
+            "repositories": [
+                {
+                    "repository": f"github:github.com/{repos[i]}",
+                    "path": repos[i],
+                    "state": "listed",
+                    "login": "bot",
+                    "proposals": [],
+                    "externalProposals": (
+                        [{"number": 5, "source": "feat/a", "sourceRevision": sha, "author": "alice", "labels": [], "updated": "2026-12-01T00:00:00Z", "url": ""}]
+                        if i == 0
+                        else []
+                    ),
+                    "externalTruncated": False,
+                }
+                for i in range(50)
+            ]
+            + [
+                {
+                    "repository": f"github:github.com/{repos[50]}",
+                    "path": repos[50],
+                    "state": "listed",
+                    "login": "bot",
+                    "proposals": [],
+                    "externalProposals": [],
+                    "externalTruncated": True,
+                }
+            ]
+        }
+        listed_direct: list[str] = []
+        comment_calls: list[tuple[str, int]] = []
+        seen_jobs: list[str] = []
+
+        class _Prov:
+            def __init__(self):
+                self._job = ""
+
+            @contextlib.contextmanager
+            def using_job(self, job):
+                self._job = job
+                try:
+                    yield
+                finally:
+                    self._job = ""
+
+            def viewer_login(self, repo):
+                seen_jobs.append(self._job)
+                return "bot"
+
+            def list_open_prs(self, repo):
+                seen_jobs.append(self._job)
+                listed_direct.append(repo)
+                if repo == repos[50]:
+                    return [forge.PullRequest(number=7, head_ref="feat/b", author="bob", head_sha=sha)]
+                if repo == repos[51]:
+                    return [forge.PullRequest(number=8, head_ref="feat/c", author="carol", head_sha=sha)]
+                return []
+
+            def list_comments(self, repo, pr):
+                seen_jobs.append(self._job)
+                comment_calls.append((repo, pr.number))
+                if repo == repos[50]:
+                    return [forge.Comment(ref="c1", numeric_id=1, author="bot", body=f"<!-- kube-agents-pr-gate:{sha[:12]} -->", can_write=True, created_at="")]
+                return []
+
+        prov = _Prov()
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.dict(os.environ, {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "10"}),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=repos),
+                mock.patch.object(forge, "call_install", return_value=listing_answer) as ci_mock,
+                mock.patch.object(gate, "_push_pr_review_in_flight", side_effect=lambda r, n, s: r == repos[0] and n == 5),
+            ):
+                res = gate.sweep_pr_risk_gate(provider=prov)
+                assert res.settle is not None
+                res.settle(False)
+            ci_mock.assert_called_once()
+            self.assertEqual(ci_mock.call_args.args[1]["includeExternal"], True)
+            # Only truncated r050 and unlisted r051 were fetched directly.
+            self.assertEqual(listed_direct, [repos[50], repos[51]])
+            # In-flight r000#5 was skipped BEFORE list_comments.
+            self.assertNotIn((repos[0], 5), comment_calls)
+            self.assertTrue(all(j == "pr-risk-gate" for j in seen_jobs))
+            # Already-reviewed r050#7 persisted even though settle(False) failed filing r051#8.
+            saved = json.loads((Path(tmp) / gate.PR_RISK_GATE_RECORD).read_text(encoding="utf-8"))
+            self.assertIn(f"{repos[50]}#7", saved)
+            self.assertEqual(saved[f"{repos[50]}#7"]["sha"], sha)
+            self.assertNotIn(f"{repos[51]}#8", saved)
+
+    def test_cursor_advances_on_budget_and_stops_rate_limited_quota(self):
+        sha = "2" * 40
+        repos = ["acme/a", "acme/b", "acme/c", "other/x"]
+        visited: list[str] = []
+
+        class _Prov:
+            def viewer_login(self, repo):
+                return "bot"
+
+            def list_open_prs(self, repo):
+                visited.append(repo)
+                return [forge.PullRequest(number=1, head_ref="feat/x", author="alice", head_sha=sha)]
+
+            def list_comments(self, repo, pr):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "2"}
+            with mock.patch.dict(os.environ, env), mock.patch("gitops_workspace.get_managed_repos", return_value=repos):
+                res1 = gate.sweep_pr_risk_gate(provider=_Prov())
+            self.assertEqual(len(res1.cards), 2)
+            self.assertEqual(visited, ["acme/a", "other/x"])
+            visited.clear()
+            with mock.patch.dict(os.environ, env), mock.patch("gitops_workspace.get_managed_repos", return_value=repos):
+                res2 = gate.sweep_pr_risk_gate(provider=_Prov())
+            self.assertEqual(len(res2.cards), 2)
+            # Cursor rotated past acme/a to acme/b on acme quota.
+            self.assertEqual(visited[0], "acme/b")
+
+        # Rate limit stops only the affected quota.
+        rl_visited: list[str] = []
+
+        class _RLProv:
+            def viewer_login(self, repo):
+                rl_visited.append(repo)
+                if repo == "acme/a":
+                    raise forge.ForgeError("FORGE_RATE_LIMITED", "held", held_by="broker")
+                return "bot"
+
+            def list_open_prs(self, repo):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "10"}
+            with mock.patch.dict(os.environ, env), mock.patch("gitops_workspace.get_managed_repos", return_value=repos):
+                res = gate.sweep_pr_risk_gate(provider=_RLProv())
+            self.assertEqual(res.warnings, [])
+            self.assertIn("acme/a", rl_visited)
+            self.assertNotIn("acme/b", rl_visited)
+            self.assertNotIn("acme/c", rl_visited)
+            self.assertIn("other/x", rl_visited)
+
+    def test_main_shares_provider_and_viewer_scope_cache(self):
+        created: list[object] = []
+
+        def _make():
+            obj = mock.MagicMock()
+            obj.viewer_login.return_value = "bot"
+            obj.list_open_prs.return_value = []
+            obj.truncations.return_value = []
+            created.append(obj)
+            return obj
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"HERMES_HOME": tmp, gate.SWEEPS_ENV: "pr_comments,pr_risk_gate", "PR_RISK_GATE_ENABLED": "true"}),
+            mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r1"]),
+            mock.patch.object(forge, "provider_for", side_effect=_make),
+        ):
+            self.assertEqual(gate.main([]), 0)
+        self.assertEqual(len(created), 1)
+
+        # BrokerProvider caches viewer_login per (host, owner) scope.
+        with mock.patch.object(forge, "call", return_value={"identity": {"login": "bot[bot]"}}) as call_mock:
+            bp = forge.BrokerProvider()
+            self.assertEqual(bp.viewer_login("acme/r1"), "bot")
+            self.assertEqual(bp.viewer_login("acme/r2"), "bot")
+            self.assertEqual(bp.viewer_login("other/r1"), "bot")
+        self.assertEqual(call_mock.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

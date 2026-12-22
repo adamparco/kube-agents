@@ -7,11 +7,18 @@ import json
 import os
 import signal
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Sequence
 
 from . import aggregator, evidence, refinement, schema, server
-from .store import OutcomeStore, import_legacy_directory
+from .store import (
+    DEFAULT_FINDINGS_RETENTION_DAYS,
+    DEFAULT_PRUNE_BATCH_SIZE,
+    DEFAULT_RETENTION_DAYS,
+    OutcomeStore,
+    import_legacy_directory,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -45,19 +52,19 @@ def _read_json_input(source: str) -> Any:
 
 def _cmd_record(args: argparse.Namespace) -> int:
     payload = _read_json_input(args.input)
-    store = OutcomeStore(args.db)
-    result = store.record(payload, jsonl_path=args.jsonl)
+    with closing(OutcomeStore(args.db)) as store:
+        result = store.record(payload, jsonl_path=args.jsonl)
     print(json.dumps({"run_id": result["run_id"], "action": result["action"]}, indent=2))
     return EXIT_OK
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
-    store = OutcomeStore(args.db)
-    summary = aggregator.summarize_outcomes(
-        store,
-        days=args.days,
-        host_monthly_usd=args.host_monthly_usd,
-    )
+    with closing(OutcomeStore(args.db)) as store:
+        summary = aggregator.summarize_outcomes(
+            store,
+            days=args.days,
+            host_monthly_usd=args.host_monthly_usd,
+        )
     if args.format == "json":
         print(aggregator.format_json(summary))
     elif args.format == "md":
@@ -72,8 +79,8 @@ def _cmd_summary(args: argparse.Namespace) -> int:
 
 
 def _cmd_evidence(args: argparse.Namespace) -> int:
-    store = OutcomeStore(args.db)
-    record = store.get_run(args.run_id)
+    with closing(OutcomeStore(args.db)) as store:
+        record = store.get_run(args.run_id)
     if record is None:
         return _emit_error(f"run not found: {args.run_id}", EXIT_ERROR)
     packet = evidence.build_evidence_packet(record)
@@ -87,15 +94,15 @@ def _cmd_evidence(args: argparse.Namespace) -> int:
 
 
 def _cmd_refinements(args: argparse.Namespace) -> int:
-    store = OutcomeStore(args.db)
-    report = refinement.detect_refinements(
-        store,
-        days=args.days,
-        min_runs=args.min_runs,
-        max_close_rate=args.max_close_rate,
-        max_edit_rate=args.max_edit_rate,
-        max_error_rate=args.max_error_rate,
-    )
+    with closing(OutcomeStore(args.db)) as store:
+        report = refinement.detect_refinements(
+            store,
+            days=args.days,
+            min_runs=args.min_runs,
+            max_close_rate=args.max_close_rate,
+            max_edit_rate=args.max_edit_rate,
+            max_error_rate=args.max_error_rate,
+        )
     if args.format == "json":
         print(json.dumps(report, indent=2))
     elif args.format == "md":
@@ -106,8 +113,23 @@ def _cmd_refinements(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_legacy(args: argparse.Namespace) -> int:
-    store = OutcomeStore(args.db)
-    stats = import_legacy_directory(store, args.source_dir, jsonl_path=args.jsonl)
+    with closing(OutcomeStore(args.db)) as store:
+        stats = import_legacy_directory(store, args.source_dir, jsonl_path=args.jsonl)
+    print(json.dumps(stats, indent=2))
+    return EXIT_OK
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    with closing(OutcomeStore(args.db)) as store:
+        stats = store.prune_old_runs(
+            retention_days=args.retention_days,
+            findings_retention_days=args.findings_retention_days,
+            batch_size=args.batch_size,
+            now_iso=args.now,
+        )
+        mode = str(args.checkpoint or "").strip().lower()
+        if mode and mode != "none":
+            stats["checkpoint"] = store.checkpoint(mode=mode.upper())
     print(json.dumps(stats, indent=2))
     return EXIT_OK
 
@@ -245,6 +267,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--source-dir", required=True, help="Directory to scan read-only.")
     p_import.add_argument("--jsonl", default=None, help="Optional append-only JSONL mirror path.")
     p_import.set_defaults(func=_cmd_import_legacy)
+
+    p_prune = sub.add_parser(
+        "prune",
+        help="Delete expired raw outcome runs and findings while keeping daily rollups intact.",
+    )
+    _add_db_arg(p_prune)
+    p_prune.add_argument(
+        "--retention-days",
+        type=int,
+        default=DEFAULT_RETENTION_DAYS,
+        help="Days of raw outcome_runs rows to retain (default: 90).",
+    )
+    p_prune.add_argument(
+        "--findings-retention-days",
+        type=int,
+        default=DEFAULT_FINDINGS_RETENTION_DAYS,
+        help="Days of raw run_findings rows to retain (default: 30).",
+    )
+    p_prune.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_PRUNE_BATCH_SIZE,
+        help="Maximum rows deleted per transaction batch (default: 2000).",
+    )
+    p_prune.add_argument(
+        "--now",
+        default=None,
+        help="Optional UTC RFC 3339 reference timestamp for retention cutoffs.",
+    )
+    p_prune.add_argument(
+        "--checkpoint",
+        choices=("PASSIVE", "FULL", "RESTART", "TRUNCATE", "none"),
+        default="PASSIVE",
+        help="SQLite WAL checkpoint mode to run after pruning (default: PASSIVE).",
+    )
+    p_prune.set_defaults(func=_cmd_prune)
 
     p_serve = sub.add_parser("serve", help="Run the bounded-concurrency ledger HTTP server.")
     _add_db_arg(p_serve)

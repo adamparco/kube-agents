@@ -164,7 +164,15 @@ of the issue:
 - If the issue matches a known operational scenario (e.g. an "Unhealthy Config
   Controller Instance" alert), check if there is an existing diagnostic skill
   and execute its diagnostic checks.
-- Formulate a clear, executive forensic analysis with exact evidence.
+- Formulate a clear, reader-first triage analysis grounded in exact evidence.
+  Follow `capabilities/_shared/human-friendly-output.md` (Template B1): open
+  with 1-2 plain-English sentences (what happened, whether anything is broken
+  today, and what action is needed), explain Kubernetes/GKE jargon on first
+  mention, include `## Why this matters`, `## What to do next` (checkboxes with
+  team owner), `## Risk and rollback`, and `## How to verify after fixing`, and
+  tuck raw logs, SHA-256 digests, and command receipts inside a collapsed
+  `<details>` block (with blank lines around inner Markdown). Do not use `#`
+  (H1) headings or narrate internal harness mechanics.
 
 ### Step 4: Report Findings & Transition State
 
@@ -197,8 +205,8 @@ Once your investigation is complete:
      - You MUST message the chat room to alert the on-call engineer. Use
        `title_plain`, not `title` — the boundary tags are for you, not for a
        human reading chat:
-       `🚨 **Human Escalation Required — Action Needed:**`
-       `- [#<number>](<issue_url>) — <title_plain> — *<1-sentence summary of root cause requiring human intervention>*`
+       `**Human Escalation Required - Action Needed:**`
+       `- [#<number>](<issue_url>) - <title_plain> - *<1-sentence plain-English summary of root cause requiring human intervention>*`
        `<issue_url>` is the `issue_url` from the `poll` or `claim` output — the forge's own
        issue URL, used exactly as given (GitLab may answer `…/-/issues/<number>`
        or `…/-/work_items/<number>`); never build one.

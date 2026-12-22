@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -92,19 +94,68 @@ DOUBLE_STAR_DIR_REGEX = "(?:.*/)?"
 SINGLE_STAR_REGEX = "[^/]*"
 QUESTION_REGEX = "[^/]"
 MAX_CONTACTS = 16
+MAX_FILE_CACHE_ENTRIES = 512
+
+_ROUTING_CACHE_LOCK = threading.Lock()
+_ROUTING_CONFIG_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_CODEOWNERS_CACHE: dict[str, tuple[tuple[int, int], list[tuple[re.Pattern[str], list[str]]]]] = {}
 
 
-def load_routing_config(path: str | Path | None) -> dict[str, Any]:
-    """Load an optional routing YAML file into a dict."""
+def _stat_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _load_routing_config_cached(path: str | Path | None) -> dict[str, Any]:
     if path is None or str(path).strip() == "":
         return {}
     file_path = Path(path)
-    if not file_path.is_file():
+    sig = _stat_signature(file_path)
+    if sig is None:
         return {}
+    key = str(file_path.resolve())
+    with _ROUTING_CACHE_LOCK:
+        cached = _ROUTING_CONFIG_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
     raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        return {}
-    return raw
+    parsed = raw if isinstance(raw, dict) else {}
+    with _ROUTING_CACHE_LOCK:
+        if len(_ROUTING_CONFIG_CACHE) >= MAX_FILE_CACHE_ENTRIES:
+            _ROUTING_CONFIG_CACHE.clear()
+        _ROUTING_CONFIG_CACHE[key] = (sig, parsed)
+    return parsed
+
+
+def load_routing_config(path: str | Path | None) -> dict[str, Any]:
+    """Load an optional routing YAML file into a dict (cached by path and mtime)."""
+    parsed = _load_routing_config_cached(path)
+    return copy.deepcopy(parsed) if parsed else {}
+
+
+def _load_codeowners_cached(path: Path) -> list[tuple[re.Pattern[str], list[str]]]:
+    sig = _stat_signature(path)
+    if sig is None:
+        return []
+    key = str(path.resolve())
+    with _ROUTING_CACHE_LOCK:
+        cached = _CODEOWNERS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        rules = parse_codeowners(path.read_text(encoding="utf-8"))
+    except OSError:
+        return []
+    with _ROUTING_CACHE_LOCK:
+        if len(_CODEOWNERS_CACHE) >= MAX_FILE_CACHE_ENTRIES:
+            _CODEOWNERS_CACHE.clear()
+        _CODEOWNERS_CACHE[key] = (sig, rules)
+    return rules
 
 
 def _first_present(mapping: dict[str, str], keys: tuple[str, ...]) -> str:
@@ -380,7 +431,7 @@ def resolve_owner(
     """Resolve owner using annotation -> label -> CODEOWNERS -> routing default -> none."""
     cfg = dict(routing_config) if isinstance(routing_config, dict) else {}
     if not cfg and repo_dir:
-        cfg = load_routing_config(Path(repo_dir) / REPO_ROUTING_REL_PATH)
+        cfg = _load_routing_config_cached(Path(repo_dir) / REPO_ROUTING_REL_PATH)
 
     annotations = signal.get("annotations", {})
     labels = signal.get("labels", {})
@@ -408,10 +459,7 @@ def resolve_owner(
 
     codeowners_file = find_codeowners_file(repo_dir, cfg.get("codeowners_path"))
     if codeowners_file is not None:
-        try:
-            rules = parse_codeowners(codeowners_file.read_text(encoding="utf-8"))
-        except OSError:
-            rules = []
+        rules = _load_codeowners_cached(codeowners_file)
         if rules:
             explicit_paths, inferred_paths = _candidate_repo_paths(signal)
             contacts = _match_codeowners(

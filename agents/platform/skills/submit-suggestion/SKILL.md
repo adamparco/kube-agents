@@ -434,14 +434,32 @@ hostile one runs in the working copy you are about to publish:
 ```bash
 BODY=$(mktemp -p /opt/data/scratch pr_body.XXXXXX.md)
 cat > "$BODY" <<'EOF'
-This Pull Request was generated automatically by the **Platform Agent** control plane.
+<1-2 plain-English sentences: what this PR changes, on which resource/cluster, and what problem it solves.>
 
-### 🚀 Functional Impact:
-<detailed_markdown_bulleted_impact_description>
+## Why this matters
 
-Please review the code diffs and merge this PR to trigger the GitOps CI/CD rollout!
+- **Problem today:** <what is misconfigured or risky, with exact observed value>
+- **If left unfixed:** <concrete consequence, e.g., upgrades stall or ~$X/mo wasted>
+- **Who should review:** <team/owner from CODEOWNERS or labels, or Platform team>
+
+## Summary of changes
+
+- `<path/to/file.yaml>`: <plain-English change plus exact field delta>
+
+## Risk, blast radius, and rollback
+
+- **Risk:** <Low / Medium / High> - <1-line reason>
+- **Runtime impact:** <No pod restarts (`in-place`) / Rolling restart (`drain`) / Node VM rebuild (`node-recreate`)>
+- **How to undo:** Revert this PR (and let your reconciler sync, if one is verified). <Note any extra step, or "No data loss; fully reversible.">
+
+## Before you merge
+
+- [ ] Confirm the target and proposed value match expectations for this service
+- [ ] After merging, run the read-only verification check under **Evidence -> Verify after merge** below
 EOF
 ```
+
+Follow `capabilities/_shared/human-friendly-output.md` (Template A): start at `##` (never `#` or `###`), explain Kubernetes/GKE terms on first mention, tuck verbose metadata/checks inside `<details>` (with blank lines around inner Markdown), and do not duplicate `## Evidence` (since `submit` appends it automatically). Keep the PR title concise and action-oriented (`<Action verb> <plain-English change> for <target> (<optional impact>)`), without internal pack suffixes.
 
 The quoted `<<'EOF'` matters as much as `--body-file`: unquoted, the heredoc
 expands the same constructs the argument would have. `mktemp` matters because
@@ -499,6 +517,9 @@ python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py sub
 
 A refusal naming `--evidence-file` or an evidence field: fix the file and run
 the same `submit` again. Nothing was published.
+
+`--draft` opens the pull request as a draft (use this for proactive/scheduled
+`pre-pr` proposals so a human reviews before any auto-merge workflow can run).
 
 `--base <branch>` names what the change merges into, for the rare case where it
 is not the `base` Step 1 reported. It may not name the branch you are

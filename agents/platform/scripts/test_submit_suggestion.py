@@ -2153,6 +2153,81 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             )
         self.assertIn("--keep-description", str(caught.exception))
 
+    def test_render_evidence_collapses_multiple_checks_or_long_output(self):
+        # Exactly 6 lines on 1 check stays inline.
+        six_lines = {
+            **EVIDENCE,
+            "checks": [{"command": "kubectl get pods", "output": "\n".join(f"l{i}" for i in range(6))}],
+        }
+        inline = submit_suggestion.render_evidence(six_lines)
+        self.assertNotIn("<details>", inline)
+
+        # 7 lines on 1 check wraps the checks inside <details>.
+        seven_lines = {
+            **EVIDENCE,
+            "checks": [{"command": "kubectl get pods", "output": "\n".join(f"l{i}" for i in range(7))}],
+        }
+        wrapped_long = submit_suggestion.render_evidence(seven_lines)
+        self.assertIn("<details><summary>Read-only checks run (1)</summary>\n\n", wrapped_long)
+        self.assertIn("\n\n</details>", wrapped_long)
+
+        # More than 1 check wraps all checks inside <details> while keeping headings visible.
+        two_checks = {
+            **EVIDENCE,
+            "checks": [
+                {"command": "kubectl get pdb -n app", "output": "none"},
+                {"command": "kubectl get deploy -n app", "output": "web 2/2"},
+            ],
+        }
+        wrapped_multi = submit_suggestion.render_evidence(two_checks)
+        self.assertIn("<details><summary>Read-only checks run (2)</summary>\n\n", wrapped_multi)
+        details_start = wrapped_multi.index("<details>")
+        details_end = wrapped_multi.index("</details>")
+        self.assertLess(wrapped_multi.index("## Evidence"), details_start)
+        self.assertLess(wrapped_multi.index("**Finding:**"), details_start)
+        self.assertLess(wrapped_multi.index("**Reproduce with** (read-only):"), details_start)
+        self.assertGreater(wrapped_multi.index("**What this change does:**"), details_end)
+        self.assertGreater(wrapped_multi.index("**Verify after merge:**"), details_end)
+
+    def test_submit_draft_flag_sets_draft_in_proposal_create_payload(self):
+        branch_regular = "platform-agent/scale-web-regular"
+        self.edit(self.prepare(branch_regular))
+        code, _ = self.run_subject(
+            "submit", "--branch", branch_regular, "--title", "Scale web", "--body", "Revert PR to undo."
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("draft", self.broker.payloads("proposal-create")[0])
+
+        branch_draft = "platform-agent/scale-web-draft"
+        self.edit(self.prepare(branch_draft))
+        code, _ = self.run_subject(
+            "submit", "--branch", branch_draft, "--title", "Scale web", "--body", "Revert PR to undo.",
+            "--draft",
+        )
+        self.assertEqual(code, 0)
+        self.assertIs(self.broker.payloads("proposal-create")[1]["draft"], True)
+
+    def test_submit_logs_non_blocking_ux_lint_advisories(self):
+        prepared = self.prepare()
+        self.edit(prepared)
+        self.logged.clear()
+        code, url = self.run_subject(
+            "submit",
+            "--branch", "platform-agent/scale-web",
+            "--title", "Add PDB",
+            "--body", "# Raw H1\n\nAdds a PDB for checkout-gateway.",
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(url.endswith("/101"))
+        self.assertTrue(any("UX lint advisory (error):" in line for line in self.logged))
+        self.assertTrue(any("UX lint advisory (warning):" in line for line in self.logged))
+
+        # Missing agentic.formatting module must be skipped silently without failing submit.
+        self.logged.clear()
+        with mock.patch.dict(sys.modules, {"agentic": None, "agentic.formatting": None}):
+            submit_suggestion._log_body_lint("# Raw H1", "Add PDB")
+        self.assertEqual(self.logged, [])
+
     # -- the call shapes that outlive a roll -------------------------------
 
     def test_a_retired_flag_is_ignored_with_a_line_saying_so(self):

@@ -23,11 +23,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -35,6 +38,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,13 +47,18 @@ const (
 	envValueLedgerFile      = "VALUE_LEDGER_FILE"
 	envValueLedgerAuthToken = "VALUE_LEDGER_AUTH_TOKEN" // #nosec G101 -- environment variable name, not a credential
 
-	valueFetchTimeout   = 3 * time.Second
-	maxValueBodyBytes   = 1 << 20
-	valueMinDays        = 1
-	valueMaxDays        = 3650
-	valueDefaultAPIPath = "/api/value"
-	valueConfiguredKey  = "configured"
-	valueDaysParam      = "days"
+	valueFetchTimeout    = 3 * time.Second
+	valueCacheTTL        = 30 * time.Second
+	maxValueCacheEntries = 64
+	maxValueBodyBytes    = 1 << 20
+	valueMinDays         = 1
+	valueMaxDays         = 3650
+	valueDefaultAPIPath  = "/api/value"
+	valueConfiguredKey   = "configured"
+	valueInstallUsageKey = "install_usage"
+	valueDaysParam       = "days"
+	valueRouteURL        = "url"
+	valueRouteGateway    = "gateway"
 
 	valueSchemeHTTP  = "http"
 	valueSchemeHTTPS = "https"
@@ -73,7 +82,141 @@ var (
 			return http.ErrUseLastResponse
 		},
 	}
+
+	valueNowFn = time.Now
+
+	valueRespCache = &valueTTLCache{
+		entries: map[valueCacheKey]valueCacheEntry{},
+	}
 )
+
+type valueCacheKey struct {
+	serverAddr string
+	route      string
+	days       string
+	targetURL  string
+	authHash   [sha256.Size]byte
+}
+
+type valueCacheEntry struct {
+	payload map[string]any
+	readAt  time.Time
+}
+
+type valueTTLCache struct {
+	mu      sync.Mutex
+	entries map[valueCacheKey]valueCacheEntry
+}
+
+func makeValueCacheKey(s *server, route, daysRaw, targetURL, bearerToken string) valueCacheKey {
+	daysKey := daysRaw
+	if daysKey == "" {
+		daysKey = "default"
+	}
+	return valueCacheKey{
+		serverAddr: fmt.Sprintf("%p", s),
+		route:      route,
+		days:       daysKey,
+		targetURL:  targetURL,
+		authHash:   sha256.Sum256([]byte(bearerToken)),
+	}
+}
+
+func (c *valueTTLCache) get(key valueCacheKey) (map[string]any, bool) {
+	now := valueNowFn()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	if now.Sub(entry.readAt) >= valueCacheTTL {
+		delete(c.entries, key)
+		return nil, false
+	}
+	return maps.Clone(entry.payload), true
+}
+
+func (c *valueTTLCache) set(key valueCacheKey, payload map[string]any) {
+	now := valueNowFn()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= maxValueCacheEntries {
+		for k, v := range c.entries {
+			if now.Sub(v.readAt) >= valueCacheTTL {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= maxValueCacheEntries {
+			var oldestKey valueCacheKey
+			var oldestTime time.Time
+			first := true
+			for k, v := range c.entries {
+				if first || v.readAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.readAt
+					first = false
+				}
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = valueCacheEntry{
+		payload: maps.Clone(payload),
+		readAt:  now,
+	}
+}
+
+func resetValueCache() {
+	valueRespCache.mu.Lock()
+	clear(valueRespCache.entries)
+	valueRespCache.mu.Unlock()
+}
+
+func (s *server) fetchCachedValueLedger(ctx context.Context, route, daysRaw, targetURL, bearerToken string) (map[string]any, int, error) {
+	key := makeValueCacheKey(s, route, daysRaw, targetURL, bearerToken)
+	if cached, ok := valueRespCache.get(key); ok {
+		return cached, http.StatusOK, nil
+	}
+	payload, status, err := fetchValueLedgerURL(ctx, targetURL, bearerToken)
+	if err != nil {
+		return nil, status, err
+	}
+	valueRespCache.set(key, payload)
+	return maps.Clone(payload), status, nil
+}
+
+func (s *server) readInstallUsage(ctx context.Context) map[string]any {
+	usageCtx, cancel := context.WithTimeout(ctx, valueFetchTimeout)
+	defer cancel()
+
+	var source string
+	var spendUSD float64
+	if s.cfg.LiteLLMPeersHost != "" {
+		u := s.currentUsage(usageCtx)
+		source = u.Source
+		spendUSD = u.SpendUSD
+	} else {
+		s.usage.mu.Lock()
+		fresh := !s.usage.readAt.IsZero() && time.Since(s.usage.readAt) < usageCacheTTL
+		cached := s.usage.value
+		s.usage.mu.Unlock()
+		if fresh {
+			source = cached.Source
+			spendUSD = cached.SpendUSD
+		} else if totals, ok := s.readUsageTotals(usageCtx); ok {
+			source = usageSourcePlatformAgent
+			spendUSD = float64(totals.SpendMicrosUSD) / usageMicrosPerUSD
+		}
+	}
+	if source == "" || math.IsNaN(spendUSD) || math.IsInf(spendUSD, 0) || spendUSD <= 0 {
+		return nil
+	}
+	return map[string]any{
+		"source":    source,
+		"spend_usd": spendUSD,
+	}
+}
 
 func (s *server) handleValue(w http.ResponseWriter, r *http.Request) {
 	daysRaw := strings.TrimSpace(r.URL.Query().Get(valueDaysParam))
@@ -94,7 +237,7 @@ func (s *server) handleValue(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, valueErrInvalidCfg, "VALUE_LEDGER_URL is invalid.")
 			return
 		}
-		payload, _, err := fetchValueLedgerURL(r.Context(), targetURL, strings.TrimSpace(os.Getenv(envValueLedgerAuthToken)))
+		payload, _, err := s.fetchCachedValueLedger(r.Context(), valueRouteURL, daysRaw, targetURL, strings.TrimSpace(os.Getenv(envValueLedgerAuthToken)))
 		if err != nil {
 			log.Printf(logPrefix+"value ledger fetch failed: %v", err)
 			writeError(w, http.StatusBadGateway, valueErrUnavailable, "Value ledger is unavailable.")
@@ -121,8 +264,11 @@ func (s *server) handleValue(w http.ResponseWriter, r *http.Request) {
 	if hermesURL, apiKey := strings.TrimSpace(s.cfg.HermesURL), strings.TrimSpace(s.cfg.APIServerKey); hermesURL != "" && apiKey != "" {
 		targetURL, err := parseValueLedgerURL(hermesURL, daysRaw)
 		if err == nil {
-			payload, status, fetchErr := fetchValueLedgerURL(r.Context(), targetURL, apiKey)
+			payload, status, fetchErr := s.fetchCachedValueLedger(r.Context(), valueRouteGateway, daysRaw, targetURL, apiKey)
 			if fetchErr == nil {
+				if installUsage := s.readInstallUsage(r.Context()); installUsage != nil {
+					payload[valueInstallUsageKey] = installUsage
+				}
 				writeJSON(w, http.StatusOK, payload)
 				return
 			}

@@ -13,7 +13,7 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: 15 8 * * *
+    cron: 17 22 * * *
     enabled: true
   events:
     - kind: k8s-event
@@ -24,7 +24,21 @@ triggers:
         - FailedSync
     - kind: alert
       severity_min: warning
-  pr: true
+      reason_regex: (?i)(ingress|gateway|httproute|loadbalancer|endpoint|cilium|dns|network|neg|backendservice)
+  pr:
+    enabled: true
+    paths:
+      - "**/*ingress*"
+      - "**/*gateway*"
+      - "**/*httproute*"
+      - "**/*route*"
+      - "**/*service*"
+      - "**/*networkpolicy*"
+      - "**/*netpol*"
+      - "**/*cilium*"
+      - "**/*dns*"
+      - "**/*firewall*"
+      - "**/networking/**"
 scope:
   default: fleet
   allow_override: true
@@ -76,3 +90,19 @@ tools_required:
   - capabilities
   - verify
   - ledger
+delivery:
+  mode: wave-pr
+  group_by: repo
+  target_repo: owning-repo
+  max_open_prs: 5
+  max_open_issues: 3
+  max_prs_per_run: 3
+  max_issues_per_run: 1
+  max_clusters_per_pr: 10
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

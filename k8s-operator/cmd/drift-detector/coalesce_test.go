@@ -268,6 +268,37 @@ func TestBurstCoalescerNacksAllOnFailureAndOnAbort(t *testing.T) {
 	}
 }
 
+func TestBurstCoalescerOrderDoesNotDuplicateOnReopen(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	var delivered int
+	coalescer := newBurstCoalescer(5*time.Second, 2, func(context.Context, DriftEvent) error {
+		delivered++
+		return nil
+	}, nil)
+
+	for i := 0; i < 5; i++ {
+		id := string(rune('a' + i))
+		_ = coalescer.Handle(context.Background(), makeBurstEvent("ins-"+id, "ack-"+id, "ada@example.com", "prod", "pods", "p-"+id, "", "delete", "", t0))
+	}
+	if len(coalescer.order) != 1 {
+		t.Fatalf("len(order) = %d after reopening same key on maxSize, want 1", len(coalescer.order))
+	}
+	if delivered != 2 {
+		t.Fatalf("delivered = %d before Flush, want 2", delivered)
+	}
+
+	acked, nacked := coalescer.Flush(context.Background(), false)
+	if len(nacked) != 0 || len(acked) != 5 {
+		t.Fatalf("acked=%v nacked=%v, want 5 acked", acked, nacked)
+	}
+	if delivered != 3 {
+		t.Fatalf("delivered = %d after Flush, want 3", delivered)
+	}
+	if len(coalescer.order) != 0 || len(coalescer.inOrder) != 0 {
+		t.Fatalf("order=%d inOrder=%d after Flush, want both 0", len(coalescer.order), len(coalescer.inOrder))
+	}
+}
+
 func TestParseFlagsReadsEnvAndAllowsFlagOverride(t *testing.T) {
 	t.Setenv(automationPrincipalsEnv, "bot@example.com")
 	t.Setenv(humanDomainsEnv, "corp.example,eng.example")
