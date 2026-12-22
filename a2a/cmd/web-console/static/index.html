@@ -934,6 +934,30 @@
         font-size: 12px;
       }
 
+      .msg-clamp[data-clamped="1"] {
+        max-height: 240px;
+        overflow: hidden;
+        position: relative;
+      }
+
+      .msg-clamp[data-clamped="1"]::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 44px;
+        background: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, var(--bg-canvas, #ffffff) 92%);
+        pointer-events: none;
+      }
+
+      .msg-clamp-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 6px;
+      }
+
       .prompt-details > summary {
         cursor: pointer;
         color: var(--gcp-blue);
@@ -5657,13 +5681,6 @@
           text &&
           text.length > 2500
         ) {
-          const preview =
-            escapeHtml(
-              text
-                .replace(/<!-- kube-agents-[^>]*-->/g, "")
-                .slice(0, 500)
-                .trim(),
-            ) + "\u2026";
           const charLabel =
             typeof formatCount === "function"
               ? formatCount(text.length)
@@ -5672,12 +5689,16 @@
             typeof registerArtifact === "function"
               ? registerArtifact("Assistant message", text, false, "markdown")
               : "";
+          const showLabel = `Show full message (${charLabel} chars)`;
           const expandBtn = artId
-            ? `<div style="display:flex;align-items:center;gap:8px;margin-top:4px;"><button type="button" class="btn-msg-act" data-open-art="${artId}" title="Expand full message in modal">&#10530; Expand</button></div>`
+            ? `<button type="button" class="btn-msg-act" data-open-art="${artId}" title="Expand full message in modal">&#10530; Expand</button>`
             : "";
           return (
             renderStepsSummaryHtml(meta) +
-            `<p>${preview}</p>${expandBtn}<details class="prompt-details"><summary>Show full message (${escapeHtml(charLabel)} chars)</summary><div class="prompt-raw">${renderMarkdown(text)}</div></details>`
+            `<div class="msg-clamp" data-clamped="1">${renderMarkdown(text)}</div>` +
+            `<div class="msg-clamp-actions">` +
+            `<button type="button" class="btn-msg-act" data-toggle-clamp data-show-label="${escapeHtml(showLabel)}">${escapeHtml(showLabel)}</button>` +
+            `${expandBtn}</div>`
           );
         }
         return renderStepsSummaryHtml(meta) + renderMarkdown(text);
@@ -12899,6 +12920,19 @@
         const skillBtn = e.target.closest("[data-skill]");
         if (skillBtn) {
           openSkillModal(skillBtn.dataset.skill);
+          return;
+        }
+        const toggleClamp = e.target.closest("[data-toggle-clamp]");
+        if (toggleClamp) {
+          const actions = toggleClamp.closest(".msg-clamp-actions");
+          const clamp = actions && actions.previousElementSibling;
+          if (clamp && clamp.classList.contains("msg-clamp")) {
+            const isClamped = clamp.dataset.clamped !== "0";
+            clamp.dataset.clamped = isClamped ? "0" : "1";
+            toggleClamp.textContent = isClamped
+              ? "Show less"
+              : toggleClamp.dataset.showLabel || "Show full message";
+          }
           return;
         }
         const openArt = e.target.closest("[data-open-art]");

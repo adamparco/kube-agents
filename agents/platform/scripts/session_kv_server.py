@@ -6260,7 +6260,9 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
         "`<!-- kube-agents-finding:<pack>:<fingerprint> -->`) instead of a PR; otherwise report findings.\n\n"
         f"--- BEGIN UNTRUSTED SIGNAL ---\n{envelope_json}\n--- END UNTRUSTED SIGNAL ---"
     )
+    headline = title if kind == "pr-event" else f"Incoming alert ({severity}): {title}"
     return (
+        f"{headline}\n"
         "An external webhook signal arrived and passed storm control. File exactly one kanban card:\n"
         "1. **Assignee:** `platform`.\n"
         f"2. **Title:** `Signal ({source}): {title}`.\n"

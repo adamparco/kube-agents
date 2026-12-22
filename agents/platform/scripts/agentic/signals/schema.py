@@ -116,6 +116,7 @@ MAX_DEDUPE_ID_LEN = 512
 MAX_TARGET_FIELD_LEN = 253
 MAX_LABEL_KEY_LEN = 253
 MAX_LABEL_VALUE_LEN = 512
+MAX_CHANGED_FILES = 500
 MAX_URL_LEN = 1024
 MAX_DNS_LABEL_LEN = 63
 MAX_TASK_PARAMETERS = 16
@@ -399,6 +400,10 @@ def validate_signal(signal: dict[str, Any]) -> list[str]:
     for map_key in ("labels", "annotations"):
         if not isinstance(signal.get(map_key), dict):
             errors.append(f"{map_key} must be an object")
+    if "changed_files" in signal:
+        cf = signal["changed_files"]
+        if not isinstance(cf, list) or any(not isinstance(item, str) for item in cf):
+            errors.append("changed_files must be a list of strings")
     return errors
 
 
