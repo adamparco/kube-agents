@@ -24,7 +24,8 @@ triggers:
       - "**/*node-pool*"
       - "**/*node-pool*/**"
       - "**/*cluster*"
-      - "**/*cluster*/**"
+      - "**/clusters/*/*.yaml"
+      - "**/clusters/*/*.yml"
       - "**/*.tf"
       - "**/*.tofu"
   schedule:

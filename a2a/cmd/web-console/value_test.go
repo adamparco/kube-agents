@@ -432,7 +432,9 @@ console.log(JSON.stringify({ spendWithInstall, spendNoInstall, md, longAssistant
 			t.Errorf("rendered md unexpectedly contained %q\ngot: %s", forbid, got["md"])
 		}
 	}
-	if !strings.Contains(got["longAssistant"], "data-open-art=") || !strings.Contains(got["longAssistant"], "<details class=\"prompt-details\">") {
-		t.Errorf("longAssistant missing Expand button or details collapse: %s", got["longAssistant"])
+	for _, want := range []string{`class="msg-clamp"`, `data-clamped="1"`, `data-toggle-clamp`, `data-open-art=`, `Show full message`} {
+		if !strings.Contains(got["longAssistant"], want) {
+			t.Errorf("longAssistant missing %q: %s", want, got["longAssistant"])
+		}
 	}
 }

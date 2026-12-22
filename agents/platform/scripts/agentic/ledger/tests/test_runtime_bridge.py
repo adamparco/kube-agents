@@ -889,6 +889,35 @@ class RuntimeBridgeScalePhase2Tests(unittest.TestCase):
             capped = runtime_bridge.match_packs_for_signal({"kind": "pr-event"}, max_packs=1)
             self.assertEqual(len(capped), 1)
 
+    def test_github_pr_adapter_preserves_changed_files_and_narrows_builtin_packs(self) -> None:
+        from agentic.signals.adapters import load_adapter, normalize_payload
+
+        adapter = load_adapter("github-pr")
+        base_payload = {
+            "action": "opened",
+            "number": 42,
+            "repository": {"full_name": "org/infra"},
+            "pull_request": {
+                "number": 42,
+                "title": "Update checkout",
+                "body": "Routine tweak",
+                "head": {"sha": "abcdef123456", "ref": "feat/checkout", "repo": {"full_name": "org/infra"}},
+                "base": {"ref": "main"},
+                "user": {"login": "alice", "type": "User"},
+                "draft": False,
+                "html_url": "https://github.com/org/infra/pull/42",
+                "changed_files": 1,
+            },
+        }
+        caps_dir = Path(__file__).resolve().parents[4] / "capabilities"
+        sigs = normalize_payload(adapter, {**base_payload, "changed_files": ["clusters/prod/workloads/checkout.yaml"]}, source="github-pr")
+        self.assertEqual(sigs[0].get("changed_files"), ["clusters/prod/workloads/checkout.yaml"])
+        matched = [m["name"] for m in runtime_bridge.match_packs_for_signal(sigs[0], builtin_dir=caps_dir)]
+        self.assertEqual(matched, ["iac-pr-risk-gate"])
+
+        sigs_absent = normalize_payload(adapter, base_payload, source="github-pr")
+        self.assertNotIn("changed_files", sigs_absent[0])
+
     def test_last_run_at_with_and_without_shard_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "session_kv.db"
