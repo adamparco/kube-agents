@@ -34,7 +34,7 @@ Translate source manifests from A to B (migrations) or compile minimal inputs in
 
 ### 1. Inspect Target Repository and Overlays
 
-1. List workspace files and inspect existing directories before writing anything.
+1. Inspect targeted paths first: on large repositories, scope with `git diff --name-only` or a specific subpath rather than an unbounded whole-repo `list_workspace_files` dump (use `list_workspace_files` only on small or scoped workspaces).
 2. Detect packaging, IaC, and reconciler conventions:
    - Plain YAML
    - Kustomize (`kustomization.yaml`, `base/`, `overlays/<env>/`)
@@ -116,22 +116,29 @@ Exact CLI rules (do not call `--help` or invent scratch contract files):
 - **Receipt schema:** When a contract sets `require_receipts: true`, each item in `--receipts <file>` or `--context-json '{"receipts":[...]}'` requires exact keys `command` (non-empty string) and `exit_code` (integer, never `returncode` or `output`), plus optional `stdout_sha256` from a real executed command. Never fabricate receipts. If no CLI command receipt exists yet, run `check` once without receipts (or with a single prior `render` receipt), note `command_receipts_present` honestly, and inspect every manifest invariant (`no_secret_values`, `no_privileged`, `pdb_allows_disruption`, `autopilot_ratio`, `system_namespaces_excluded`).
 - **Render errors:** If a Helm or Kustomize render fails, fix the template or `kustomization.yaml` syntax and re-run once. Never skip a failed render or invent a passing verdict.
 
+## Fleet Scale (>20 clusters)
+
+- Scope workspace discovery to targeted subpaths or `git diff --name-only` instead of walking an entire monorepo with `list_workspace_files`.
+- When reading live clusters, use `agentic.fleet_query k8s` with `--clusters-file <path>`, `--summary` (or `--out <file>`), `--shard K/N`, and `--cache-dir <dir>`.
+- On `>10` migration targets, lead with cohort totals and show at most the top 10 rows above the fold (tuck up to 50 grouped rows into `<details>` on GitHub/GitLab). Keep weekly discovery to **one** deduplicated rollup issue in the primary `gitops` repo, and honor `delivery` wave caps if PRs are explicitly opted in.
+
 ### 6. Output Deliverable and Checklist
 
-Present a concise, plain-prose and table summary (under ~600 words; do **not** re-paste full source or generated YAML files already written to the workspace) containing:
+Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D). Start PR/issue bodies at `##` (no `#` H1), use plain-English titles, never put `# TODO(human)` in headings or table headers (write `Decisions needed`), never narrate internal harness mechanics, and never use em dashes or decorative emojis. Keep replies concise (under ~600 words; do **not** re-paste full source or generated YAML files already written to the workspace):
 
-1. **Detected repo conventions and overlays** (packaging tool, reconciler, and any `.kube-agents/*` file read).
-2. **Feature classification table** (`source object/feature`, `bucket`, `target or alternative`, `notes`).
-3. **Silent traps flagged and `# TODO(human)` items** (including any refused secret embeds or hard blockers).
-4. **Files created or modified** (explicitly confirming legacy resources remain intact in phase 1).
-5. **Verification results** (exact `agentic.verify` commands executed, verdict, per-assertion status, and any environment caveat).
-6. **Staged rollout checklist**:
-   - **Pre-cutover prerequisites:** out-of-band cloud resources, DNS TTL lowering, Secret Manager entries.
-   - **Pre-cutover verification:** exact read-only `kubectl` status checks, backend health checks, and synthetic traffic probes (such as `curl --resolve`) against the new endpoint.
-   - **Cutover:** weighted/canary traffic or workload shift with SLO guardrails (4xx/5xx, latency, pod readiness, error logs).
-   - **Rollback:** immediate revert to the untouched legacy resource (DNS weight shift, selector revert, or `git revert`) with no destructive re-provisioning.
-   - **Phase 2 cleanup (separate PR after soak):** exact legacy resources to remove only after verification and soak complete.
+- **Bottom line first:** 1-2 plain-English sentences stating what changed or was inventoried, why it matters, whether legacy traffic/workloads are untouched today, and what action is needed.
+- **Why this matters / if ignored:** Concrete benefit or deprecation risk.
+- **What to do next (`- [ ]` checklist):** Owner and exact next steps, including **Decisions needed** (replacing `# TODO(human)` headers; keep `# TODO(human):` inline only inside generated manifest files) plus any refused secret embeds or `hard blocker` / `unsupported` items (such as `configuration-snippet` -> `Envoy Gateway`).
+- **Affected items / classification table:** Compact table (`Target | Bucket | Target or alternative | Next action` using `auto-translatable`, `manual-review`, `unsupported`), confirming legacy resources remain intact in phase 1 and noting files created or modified.
+- **Staged rollout, risk, and rollback checklist:**
+  - **Pre-cutover prerequisites:** out-of-band cloud resources, DNS TTL lowering, Secret Manager entries.
+  - **Pre-cutover verification:** copy-pasteable read-only `kubectl` status checks, backend health checks, and synthetic traffic probes (such as `curl --resolve`).
+  - **Cutover:** weighted/canary traffic or workload shift with SLO guardrails.
+  - **Rollback:** immediate revert to the untouched legacy resource (DNS weight shift, selector revert, or `git revert`) with no destructive re-provisioning.
+  - **Phase 2 cleanup (separate PR after soak):** exact legacy resources to remove only after soak.
+- **Progressive disclosure:** On **GitHub/GitLab only**, collapse detected repo conventions, overlays read, silent-trap details, `CODEOWNERS` notes, and `agentic.verify` commands/per-assertion status inside `<details><summary>...</summary>` (blank line after `</summary>` and before `</details>`).
+- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner, and link to the opened PR or issue.
 
 ### 7. Proactive Discovery Issues (Scheduled Runs)
 
-On weekly scheduled discovery runs for `ingress-to-gateway-migration` or `standard-to-autopilot-migration` (when autonomy is not paused or set to `explain`), open or update one deduplicated forge issue via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:migration`) carrying `<!-- kube-agents-finding:<pack>:<fingerprint> -->` with the inventory/readiness table. Do not open unsolicited bulk migration PRs unless explicitly requested or opted in via `.kube-agents/criteria/<pack>.yaml`. When the `record_outcome` MCP tool is available in-cluster, record the run via `record_outcome` (keeping `verified_monthly_usd` at `0.0`); skip ledger calls on standalone offline runs.
+On weekly scheduled discovery runs for `ingress-to-gateway-migration` or `standard-to-autopilot-migration` (when autonomy is not paused or set to `explain`), open or update **one deduplicated fleet-level rollup forge issue in the primary `gitops` repository** via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:migration`) carrying `<!-- kube-agents-finding:<pack>:<fingerprint> -->` with the grouped inventory/readiness table. Do not open unsolicited bulk migration PRs unless explicitly requested or opted in via `.kube-agents/criteria/<pack>.yaml` (and always honor `delivery` caps). When the `record_outcome` MCP tool is available in-cluster, record the run via `record_outcome` (keeping `verified_monthly_usd` at `0.0`); skip ledger calls on standalone offline runs.

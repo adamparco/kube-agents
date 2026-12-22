@@ -139,6 +139,7 @@ KEY_VERIFICATION = "verification"
 KEY_RISK_TIER = "risk_tier"
 KEY_TOOLS_REQUIRED = "tools_required"
 KEY_METADATA = "metadata"
+KEY_DELIVERY = "delivery"
 
 KEY_ID = "id"
 KEY_DEFAULT = "default"
@@ -147,16 +148,60 @@ KEY_MODE = "mode"
 KEY_REQUIRE_RECEIPTS = "require_receipts"
 KEY_INVARIANTS = "invariants"
 KEY_ENABLED = "enabled"
+KEY_PATHS = "paths"
 KEY_CRON = "cron"
 KEY_TIMEZONE = "timezone"
 KEY_EVENTS = "events"
 KEY_REASON = "reason"
 KEY_REASONS = "reasons"
+KEY_REASON_REGEX = "reason_regex"
 KEY_SEVERITY_MIN = "severity_min"
 KEY_SOURCE = "source"
 KEY_STATE = "state"
 KEY_ADAPTER = "adapter"
 KEY_LABELS = "labels"
+KEY_LABEL_ANY = "label_any"
+
+KEY_GROUP_BY = "group_by"
+KEY_TARGET_REPO = "target_repo"
+KEY_MAX_OPEN_PRS = "max_open_prs"
+KEY_MAX_OPEN_ISSUES = "max_open_issues"
+KEY_MAX_PRS_PER_RUN = "max_prs_per_run"
+KEY_MAX_ISSUES_PER_RUN = "max_issues_per_run"
+KEY_MAX_CLUSTERS_PER_PR = "max_clusters_per_pr"
+KEY_MAX_FINDINGS_PER_RUN = "max_findings_per_run"
+KEY_COOLDOWN_HOURS = "cooldown_hours"
+KEY_WAVES = "waves"
+KEY_SHARD_BY = "shard_by"
+
+DELIVERY_MODE_ROLLUP_ISSUE = "rollup-issue"
+DELIVERY_MODE_WAVE_PR = "wave-pr"
+DELIVERY_MODE_SINGLE_PR = "single-pr"
+VALID_DELIVERY_MODES = frozenset({
+    DELIVERY_MODE_ROLLUP_ISSUE,
+    DELIVERY_MODE_WAVE_PR,
+    DELIVERY_MODE_SINGLE_PR,
+})
+VALID_DELIVERY_GROUP_BY = frozenset({"fleet", "repo", "cohort", "region", "rule"})
+VALID_DELIVERY_TARGET_REPO = frozenset({"primary-gitops", "owning-repo"})
+VALID_DELIVERY_SHARD_BY = frozenset({"none", "cluster", "project", "region"})
+DELIVERY_CAP_KEYS: tuple[str, ...] = (
+    KEY_MAX_OPEN_PRS,
+    KEY_MAX_OPEN_ISSUES,
+    KEY_MAX_PRS_PER_RUN,
+    KEY_MAX_ISSUES_PER_RUN,
+    KEY_MAX_CLUSTERS_PER_PR,
+    KEY_MAX_FINDINGS_PER_RUN,
+)
+ALLOWED_DELIVERY_KEYS = frozenset({
+    KEY_MODE,
+    KEY_GROUP_BY,
+    KEY_TARGET_REPO,
+    KEY_COOLDOWN_HOURS,
+    KEY_WAVES,
+    KEY_SHARD_BY,
+    *DELIVERY_CAP_KEYS,
+})
 
 KEY_BOUND_TYPE = "type"
 KEY_BOUND_MIN = "min"
@@ -191,6 +236,7 @@ ALLOWED_CAPABILITY_KEYS = REQUIRED_CAPABILITY_KEYS | frozenset({
     KEY_VERIFICATION,
     KEY_TOOLS_REQUIRED,
     KEY_METADATA,
+    KEY_DELIVERY,
 })
 REQUIRED_EXTENSION_KEYS = frozenset({KEY_SCHEMA, KEY_NAME})
 
@@ -200,16 +246,19 @@ ALLOWED_TRIGGER_KEYS = frozenset({
     KEY_EVENTS,
     TRIGGER_PR,
 })
+ALLOWED_PR_TRIGGER_KEYS = frozenset({KEY_ENABLED, KEY_PATHS})
 ALLOWED_SCHEDULE_KEYS = frozenset({KEY_CRON, KEY_ENABLED, KEY_TIMEZONE})
 ALLOWED_EVENT_RULE_KEYS = frozenset({
     KEY_KIND,
     KEY_REASON,
     KEY_REASONS,
+    KEY_REASON_REGEX,
     KEY_SEVERITY_MIN,
     KEY_SOURCE,
     KEY_STATE,
     KEY_ADAPTER,
     KEY_LABELS,
+    KEY_LABEL_ANY,
 })
 ALLOWED_SCOPE_KEYS = frozenset({KEY_DEFAULT, KEY_ALLOW_OVERRIDE})
 ALLOWED_VERIFICATION_KEYS = frozenset({KEY_MODE, KEY_REQUIRE_RECEIPTS, KEY_INVARIANTS})
@@ -628,8 +677,28 @@ def _validate_triggers(triggers: Any, errors: list[str]) -> dict[str, Any]:
         pr_val = triggers[TRIGGER_PR]
         if isinstance(pr_val, bool):
             out[TRIGGER_PR] = pr_val
-        elif isinstance(pr_val, dict) and isinstance(pr_val.get(KEY_ENABLED), bool):
-            out[TRIGGER_PR] = dict(pr_val)
+        elif isinstance(pr_val, dict):
+            pr_unknown = sorted(set(pr_val.keys()) - ALLOWED_PR_TRIGGER_KEYS)
+            if pr_unknown:
+                errors.append(f"{KEY_TRIGGERS}.{TRIGGER_PR}: unknown keys {pr_unknown}")
+            if not isinstance(pr_val.get(KEY_ENABLED), bool):
+                errors.append(
+                    f"{KEY_TRIGGERS}.{TRIGGER_PR}.{KEY_ENABLED}: must be a boolean"
+                )
+            else:
+                pr_out: dict[str, Any] = {KEY_ENABLED: pr_val[KEY_ENABLED]}
+                if KEY_PATHS in pr_val and pr_val[KEY_PATHS] is not None:
+                    raw_paths = pr_val[KEY_PATHS]
+                    if not isinstance(raw_paths, list) or not all(
+                        _is_non_empty_str(item) for item in raw_paths
+                    ):
+                        errors.append(
+                            f"{KEY_TRIGGERS}.{TRIGGER_PR}.{KEY_PATHS}: "
+                            "must be a list of non-empty strings"
+                        )
+                    else:
+                        pr_out[KEY_PATHS] = [item.strip() for item in raw_paths]
+                out[TRIGGER_PR] = pr_out
         else:
             errors.append(
                 f"{KEY_TRIGGERS}.{TRIGGER_PR}: must be a boolean or mapping with boolean '{KEY_ENABLED}'"
@@ -697,6 +766,15 @@ def _validate_triggers(triggers: Any, errors: list[str]) -> dict[str, Any]:
                         )
                 if KEY_REASON in rule and KEY_REASONS in rule:
                     errors.append(f"{loc}: specify either '{KEY_REASON}' or '{KEY_REASONS}', not both")
+                if KEY_REASON_REGEX in rule:
+                    pat = rule[KEY_REASON_REGEX]
+                    if not _is_non_empty_str(pat):
+                        errors.append(f"{loc}.{KEY_REASON_REGEX}: must be a non-empty string regex")
+                    else:
+                        try:
+                            re.compile(pat)
+                        except re.error as exc:
+                            errors.append(f"{loc}.{KEY_REASON_REGEX}: invalid regex ({exc})")
                 if KEY_SEVERITY_MIN in rule and rule[KEY_SEVERITY_MIN] not in VALID_SEVERITIES:
                     errors.append(
                         f"{loc}.{KEY_SEVERITY_MIN}: must be one of {sorted(VALID_SEVERITIES)}"
@@ -721,6 +799,28 @@ def _validate_triggers(triggers: Any, errors: list[str]) -> dict[str, Any]:
                     ):
                         errors.append(
                             f"{loc}.{KEY_LABELS}: must be a mapping of string keys to scalar values"
+                        )
+                if KEY_LABEL_ANY in rule:
+                    label_any = rule[KEY_LABEL_ANY]
+                    valid_label_any = isinstance(label_any, dict) and bool(label_any)
+                    if valid_label_any:
+                        for k, v in label_any.items():
+                            if not _is_non_empty_str(k):
+                                valid_label_any = False
+                                break
+                            if isinstance(v, list):
+                                if not v or not all(
+                                    isinstance(item, (str, int, float, bool)) for item in v
+                                ):
+                                    valid_label_any = False
+                                    break
+                            elif not isinstance(v, (str, int, float, bool)):
+                                valid_label_any = False
+                                break
+                    if not valid_label_any:
+                        errors.append(
+                            f"{loc}.{KEY_LABEL_ANY}: must be a non-empty mapping of string keys "
+                            "to scalar values or non-empty lists of scalars"
                         )
                 norm_events.append(copy.deepcopy(rule))
             out[KEY_EVENTS] = norm_events
@@ -848,6 +948,48 @@ def _validate_verification(verification: Any, errors: list[str]) -> dict[str, An
     return out
 
 
+def validate_delivery(delivery: Any, errors: list[str]) -> dict[str, Any]:
+    """Validate optional `delivery` fan-out, batching, and wave configuration."""
+    if not isinstance(delivery, dict):
+        errors.append(f"{KEY_DELIVERY}: must be a mapping")
+        return {}
+    unknown = sorted(set(delivery.keys()) - ALLOWED_DELIVERY_KEYS)
+    if unknown:
+        errors.append(f"{KEY_DELIVERY}: unknown keys {unknown}")
+    out: dict[str, Any] = {}
+    enum_checks: tuple[tuple[str, frozenset[str]], ...] = (
+        (KEY_MODE, VALID_DELIVERY_MODES),
+        (KEY_GROUP_BY, VALID_DELIVERY_GROUP_BY),
+        (KEY_TARGET_REPO, VALID_DELIVERY_TARGET_REPO),
+        (KEY_SHARD_BY, VALID_DELIVERY_SHARD_BY),
+    )
+    for key, allowed in enum_checks:
+        if key in delivery:
+            val = delivery[key]
+            if val not in allowed:
+                errors.append(f"{KEY_DELIVERY}.{key}: must be one of {sorted(allowed)}")
+            else:
+                out[key] = val
+    for cap_key in (*DELIVERY_CAP_KEYS, KEY_COOLDOWN_HOURS):
+        if cap_key in delivery:
+            val = delivery[cap_key]
+            if not is_strict_int(val) or val < 0:
+                errors.append(f"{KEY_DELIVERY}.{cap_key}: must be a non-negative integer")
+            else:
+                out[cap_key] = val
+    if KEY_WAVES in delivery:
+        raw_waves = delivery[KEY_WAVES]
+        if (
+            not isinstance(raw_waves, list)
+            or not raw_waves
+            or not all(is_strict_int(item) and item >= 1 for item in raw_waves)
+        ):
+            errors.append(f"{KEY_DELIVERY}.{KEY_WAVES}: must be a non-empty list of integers >= 1")
+        else:
+            out[KEY_WAVES] = list(raw_waves)
+    return out
+
+
 def validate_skill_exists(skill_name: str, skills_dir: Path) -> str | None:
     """Return an error string if `<skills_dir>/<skill_name>/SKILL.md` is missing or unsafe."""
     if not NAME_RE.match(skill_name):
@@ -923,6 +1065,9 @@ def validate_capability_manifest(
     triggers = _validate_triggers(raw.get(KEY_TRIGGERS), errors)
     scope = _validate_scope(raw.get(KEY_SCOPE), errors)
     verification = _validate_verification(raw.get(KEY_VERIFICATION), errors)
+    delivery: dict[str, Any] | None = None
+    if KEY_DELIVERY in raw and raw[KEY_DELIVERY] is not None:
+        delivery = validate_delivery(raw[KEY_DELIVERY], errors)
 
     references: list[str] = []
     if KEY_REFERENCES in raw and raw[KEY_REFERENCES] is not None:
@@ -1024,4 +1169,6 @@ def validate_capability_manifest(
         KEY_TOOLS_REQUIRED: tools_required,
         KEY_METADATA: normalize_for_json(metadata),
     }
+    if delivery is not None:
+        normalized[KEY_DELIVERY] = delivery
     return normalized

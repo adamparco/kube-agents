@@ -13,11 +13,12 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: 0 10 * * 1
+    cron: 42 12 * * 5
     enabled: true
   events:
     - kind: alert
       severity_min: warning
+      reason_regex: (?i)(extended|eoss|releasechannel|channel|cud|commitment)
   pr: false
 scope:
   default: fleet
@@ -85,3 +86,19 @@ tools_required:
   - ledger
 metadata:
   proactive_issue: true
+delivery:
+  mode: rollup-issue
+  group_by: fleet
+  target_repo: primary-gitops
+  max_open_prs: 0
+  max_open_issues: 3
+  max_prs_per_run: 0
+  max_issues_per_run: 1
+  max_clusters_per_pr: 50
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

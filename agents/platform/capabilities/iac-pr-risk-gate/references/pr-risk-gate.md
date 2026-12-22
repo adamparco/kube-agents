@@ -14,7 +14,7 @@ python3 -m agentic.verify preflight --repo <dir> --base <base> --head <head> --f
 python3 -m agentic.verify render --repo <dir> --base <base> --head <head>
 ```
 
-When running `agentic.verify check` against a contract that sets `require_receipts: true` (including this pack's `capability.yaml`), pass a JSON receipts array via `--receipts <receipts-path>` (or pass `{"receipts": [...]}` via `--context-json` on `preflight`, which has no `--receipts` flag):
+When running `agentic.verify check` or `agentic.verify preflight` against a contract that sets `require_receipts: true` (including this pack's `capability.yaml`), pass a JSON receipts array via `--receipts <receipts-path>` (both `check` and `preflight` accept `--receipts`, or `{"receipts": [...]}` via `--context-json`):
 
 ```bash
 python3 -m agentic.verify check --contract <contract-path> \
@@ -46,36 +46,51 @@ Note: `agentic.verify` upgrades `low` risk to `medium` when changed paths contai
 
 ## 4. PR Review Comment Template
 
-Keep the comment concise, deterministic, and ready to paste onto the PR:
+Follow `capabilities/_shared/human-friendly-output.md` (Template C). Keep the two machine-parsed HTML comments on **lines 1 and 2** (outside code fences). Always lead with a plain-English headline, separate **Merge decision** from **Runtime disruption** (explain that `in-place` means "no pod restarts expected", not "safe to merge"), put **What to fix before merging** _above_ the collapsed check table, and show fixes as fenced `diff` blocks (not `suggestion` blocks, which GitHub ignores on conversation comments). Put raw `SCREAMING_SNAKE_CASE` risk codes, `automerge_eligible`, matched pack slugs, passed/N/A checks, and command receipts inside `<details>`. On a `PASS` PR, keep the visible body ultra-short (~6-8 lines) and never write stray `BLOCK MERGE` or `Status: FAIL` lines outside code fences.
 
 ```markdown
 <!-- kube-agents-pr-gate:<head_sha_12> -->
 <!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->
-### PR Risk Gate: <PASS | FAIL (BLOCK) | UNKNOWN>
 
-- **Risk grade:** `<low|medium|high|critical|unknown>` (disruption: `<in-place|drain|node-recreate|forces-new|unknown>`)
-- **Rendered formats:** `<comma-separated formats>`
-- **Auto-merge eligible:** `<true|false>`
+## PR Check: <Passed | Blocked - N issue(s) to fix before merging | Could not verify - info needed>
 
-#### Checks
+<1 plain-English sentence summarizing what this PR changes and why it passed, is blocked, or could not be verified.>
+
+- **Merge decision (Verdict):** `<PASS|FAIL|UNKNOWN>` - <plain-English action>
+- **Runtime disruption:** <plain-English restart/rebuild impact> (`<in-place|drain|node-recreate|forces-new|unknown>`)
+- **Risk level:** `<low|medium|high|critical|unknown>`
+
+## What to fix before merging
+
+1. **<Plain-English defect title>**
+   - **Where:** `<file>` (`<Kind/name>`, `<field>`)
+   - **Why it matters:** <1 plain-English sentence explaining the real-world risk>
+   - **How to fix:** <exact minimal fenced `diff` block or command>
+
+## Blast Radius
+
+- **If merged as-is:** <plain-English impact on running workloads, nodes, or security>
+- **How to undo:** <revert/rollback steps, including secret rotation if a credential was committed>
+
+<details>
+<summary>All checks and technical details (<passed> passed, <failed> failed, <na> N/A)</summary>
 
 | Check                                             | Status | Finding |
 | ------------------------------------------------- | ------ | ------- |
-| Inline credentials (`no_secret_values`)           | `PASS` | ...     |
-| Privileged containers (`no_privileged`)           | `PASS` | ...     |
+| No hardcoded secrets (`no_secret_values`)         | `PASS` | ...     |
+| No privileged containers (`no_privileged`)        | `PASS` | ...     |
 | Webhook exclusions (`system_namespaces_excluded`) | `PASS` | ...     |
 | PDB disruption (`pdb_allows_disruption`)          | `PASS` | ...     |
 | Resource requests                                 | `PASS` | ...     |
 | Autopilot ratio (`1:1..1:6.5`)                    | `N/A`  | ...     |
 | Memory headroom (`1.25x p95`)                     | `N/A`  | ...     |
 
-#### Blockers and Required Fixes
+- **Commit:** `<head_sha_12>` | **Rendered formats:** `<comma-separated formats>` | **Auto-merge eligible:** `<true|false>`
+- **Internal signals:** `<risk codes or none>`
+- **Checks run (packs):** `<matched pack slugs>`
+- **Receipts:** `<command>` (exit `<code>`)
 
-1. `<file>` (`<Kind/name>`): <concise defect description>. Fix: <exact minimal change>.
-
-#### Receipts
-
-- `<command>` (exit `<code>`)
+</details>
 ```
 
-Omit the `Blockers and Required Fixes` items on a `PASS` PR (state `None.`).
+Omit `## What to fix before merging` on a `PASS` PR (and keep `## Blast Radius` to one line such as `None. No clusters, nodes, or workloads are affected.`).

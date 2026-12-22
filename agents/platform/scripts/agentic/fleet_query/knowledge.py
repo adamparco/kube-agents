@@ -58,6 +58,7 @@ REDIRECT_STATUSES = frozenset(
 HTTP_OK_MIN = int(HTTPStatus.OK)
 HTTP_OK_MAX = int(HTTPStatus.MULTIPLE_CHOICES)
 MAX_KNOWLEDGE_BYTES = 20 * 1024 * 1024
+MAX_LOCAL_SCHEMA_BYTES = 100 * 1024 * 1024
 HTTP_CHUNK_BYTES = 65_536
 HTTP_CONNECT_TIMEOUT_SECONDS = 3.0
 SANDBOX_FETCH_BUDGET_SECONDS = 10.0
@@ -453,7 +454,7 @@ def _walk_tf_block(
                 _walk_tf_block(child_block, child_prefix, depth + 1, attributes_out, force_new_out)
 
 
-def parse_tf_schema(raw_bytes: bytes) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def parse_tf_schema(raw_bytes: bytes, *, query: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Parse `terraform`/`tofu providers schema -json` and extract `force_new` attributes."""
     try:
         doc = json.loads(raw_bytes.decode(UTF8_ENCODING))
@@ -462,6 +463,7 @@ def parse_tf_schema(raw_bytes: bytes) -> tuple[list[dict[str, Any]], dict[str, A
     if not isinstance(doc, dict) or not isinstance(doc.get("provider_schemas"), dict):
         raise InvalidQueryError("Expected JSON object with 'provider_schemas'")
 
+    needle = (query or "").strip().lower()
     resources: list[dict[str, Any]] = []
     providers = sorted(doc["provider_schemas"])
     for provider_name in providers:
@@ -471,7 +473,10 @@ def parse_tf_schema(raw_bytes: bytes) -> tuple[list[dict[str, Any]], dict[str, A
         res_schemas = provider_doc.get("resource_schemas")
         if not isinstance(res_schemas, dict):
             continue
+        provider_matches = bool(needle and needle in provider_name.lower())
         for res_name in sorted(res_schemas):
+            if needle and not provider_matches and needle not in res_name.lower():
+                continue
             res_doc = res_schemas[res_name]
             if not isinstance(res_doc, dict):
                 continue
@@ -577,13 +582,19 @@ def _matches_query(item: Any, needle: str) -> bool:
     return needle in json.dumps(item, default=str).lower()
 
 
-def _read_local_file(input_path: str) -> bytes:
+def _read_local_file(input_path: str, *, max_bytes: int = MAX_KNOWLEDGE_BYTES) -> bytes:
     path = Path(input_path)
     if not path.is_file():
         raise InvalidQueryError(f"Input file not found: {input_path}")
-    raw = path.read_bytes()
-    if len(raw) > MAX_KNOWLEDGE_BYTES:
-        raise InvalidQueryError(f"Input file exceeds {MAX_KNOWLEDGE_BYTES} bytes")
+    try:
+        if path.stat().st_size > max_bytes:
+            raise InvalidQueryError(f"Input file exceeds {max_bytes} bytes")
+    except OSError as exc:
+        raise InvalidQueryError(f"Unable to read input file {input_path}: {exc}") from exc
+    with path.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise InvalidQueryError(f"Input file exceeds {max_bytes} bytes")
     return raw
 
 
@@ -616,7 +627,8 @@ def query_knowledge(
     raw_bytes: bytes
 
     if input_file:
-        raw_bytes = _read_local_file(input_file)
+        max_local = MAX_LOCAL_SCHEMA_BYTES if norm_kind == KIND_TF_SCHEMA else MAX_KNOWLEDGE_BYTES
+        raw_bytes = _read_local_file(input_file, max_bytes=max_local)
         source_label = str(input_file)
         receipts.append(
             CommandReceipt(
@@ -715,19 +727,7 @@ def query_knowledge(
         statements, metadata = parse_openvex(raw_bytes)
         items = [stmt for stmt in statements if _matches_query(stmt, filter_needle)]
     elif norm_kind == KIND_TF_SCHEMA:
-        resources, metadata = parse_tf_schema(raw_bytes)
-        if filter_needle:
-            filtered: list[dict[str, Any]] = []
-            for res in resources:
-                if filter_needle in res["resource"].lower() or filter_needle in res["provider"].lower():
-                    filtered.append(res)
-                else:
-                    matching_attrs = [a for a in res["attributes"] if filter_needle in a["path"].lower()]
-                    if matching_attrs:
-                        filtered.append({**res, "attributes": matching_attrs})
-            items = filtered
-        else:
-            items = resources
+        items, metadata = parse_tf_schema(raw_bytes, query=filter_needle)
     else:
         versions, metadata = parse_crd_schema(raw_bytes)
         if filter_needle:

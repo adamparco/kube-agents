@@ -1,0 +1,426 @@
+"""Unit tests for ``agentic.formatting`` (stdlib-only UX helpers & linter)."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[2]
+PLATFORM_DIR = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from agentic import formatting  # noqa: E402
+from agentic.verify import invariants  # noqa: E402
+
+
+class TestFormattingMetadataAndStdlib(unittest.TestCase):
+    def test_module_uses_stdlib_only(self):
+        source_path = Path(formatting.__file__).resolve()
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        stdlib = set(sys.stdlib_module_names)
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "unexpected relative import")
+                if node.module:
+                    imported.add(node.module.split(".", 1)[0])
+        self.assertEqual(imported - stdlib, set())
+
+    def test_no_literal_em_dash_in_source(self):
+        source = Path(formatting.__file__).resolve().read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", source)
+
+    def test_invariant_labels_cover_all_evaluators(self):
+        self.assertEqual(len(invariants.EVALUATORS), 15)
+        self.assertEqual(
+            set(formatting.INVARIANT_LABELS), set(invariants.EVALUATORS)
+        )
+
+    def test_capability_titles_cover_all_24_packs(self):
+        cap_dir = PLATFORM_DIR / "capabilities"
+        pack_slugs = {
+            p.parent.name
+            for p in cap_dir.glob("*/capability.yaml")
+            if not p.parent.name.startswith("_")
+        }
+        self.assertEqual(len(pack_slugs), 24)
+        self.assertEqual(set(formatting.CAPABILITY_TITLES), pack_slugs)
+
+    def test_required_risk_codes_present(self):
+        expected = {
+            "HOST_NAMESPACE_ACCESS",
+            "PRIVILEGED_CONTAINER",
+            "NODE_ROOTKIT_POSTURE",
+            "HOST_PATH_MOUNT",
+            "SECRET_CHANGE",
+            "SYSTEM_NAMESPACE_TARGET",
+            "NEW_WORKLOAD",
+            "UNPINNED_IMAGE_TAG",
+            "CONFIGMAP_KEY_MODIFIED",
+            "UNSUPPORTED_TERRAFORM_FILE",
+            "CLOUD_ARMOR_POLICY_REMOVED",
+            "CLOUD_INFRA_DELETED",
+            "AGGRESSIVE_ROLLOUT_STRATEGY",
+            "RBAC_ESCALATION",
+            "MISSING_RESOURCE_REQUESTS",
+        }
+        self.assertTrue(expected.issubset(formatting.RISK_CODE_LABELS))
+        for code, entry in formatting.RISK_CODE_LABELS.items():
+            self.assertIsInstance(entry, tuple, code)
+            self.assertEqual(len(entry), 2, code)
+            self.assertTrue(entry[0].strip(), code)
+            self.assertTrue(entry[1].strip(), code)
+
+    def test_disruption_recipe_pricing_and_refinement_maps(self):
+        self.assertEqual(
+            set(formatting.DISRUPTION_LABELS),
+            {"in-place", "drain", "node-recreate", "forces-new", "unknown"},
+        )
+        expected_recipes = {
+            "blocking-pdb",
+            "fsgroup-on-root-mismatch",
+            "hpa-floors-at-one",
+            "unbound-sa-automount",
+            "workload-rightsizing",
+            "no-pdb",
+        }
+        self.assertEqual(set(formatting.RECIPE_SUMMARIES), expected_recipes)
+        for name, info in formatting.RECIPE_SUMMARIES.items():
+            self.assertEqual(set(info), {"why", "if_ignored", "rollback"}, name)
+            self.assertTrue(all(v.strip() for v in info.values()), name)
+        self.assertEqual(
+            formatting.PRICING_SOURCE_LABELS["CLOUD_BILLING_CATALOG_PUBLIC_LIST_PRICE"],
+            "public Google Cloud list price (excludes CUDs and discounts)",
+        )
+        self.assertEqual(
+            set(formatting.REFINEMENT_TRIGGER_LABELS),
+            {
+                "high_pr_close_rate",
+                "high_human_edit_rate",
+                "high_error_rate",
+                "repeated_unresolved_findings",
+            },
+        )
+
+
+class TestFormattingHelpers(unittest.TestCase):
+    def test_render_details_spacing_and_escaping(self):
+        rendered = formatting.render_details(
+            "Checks <1/2>\nextra", "  - line one\n  - line two  \n"
+        )
+        self.assertEqual(
+            rendered,
+            "<details>\n<summary>Checks &lt;1/2&gt; extra</summary>\n\n"
+            "- line one\n  - line two\n\n</details>",
+        )
+        self.assertEqual(
+            formatting.render_details("Empty", "   \n"),
+            "<details>\n<summary>Empty</summary>\n\n</details>",
+        )
+
+    def test_format_pr_gate_markers(self):
+        markers = formatting.format_pr_gate_markers(
+            "DEADBEEF1234567890ABCDEF", "fail"
+        )
+        self.assertEqual(
+            markers,
+            "<!-- kube-agents-pr-gate:deadbeef1234 -->\n"
+            "<!-- kube-agents-pr-verdict:FAIL -->",
+        )
+        with self.assertRaises(ValueError):
+            formatting.format_pr_gate_markers("short", "PASS")
+        with self.assertRaises(ValueError):
+            formatting.format_pr_gate_markers("deadbeef123z", "PASS")
+        with self.assertRaises(ValueError):
+            formatting.format_pr_gate_markers("deadbeef1234", "BLOCK")
+
+    def test_format_finding_marker(self):
+        self.assertEqual(
+            formatting.format_finding_marker("storage-csi-guard", "fp-123"),
+            "<!-- kube-agents-finding:storage-csi-guard:fp-123 -->",
+        )
+        for bad in (("", "fp"), ("pack", ""), ("a b", "fp"), ("pack", "x-->y")):
+            with self.assertRaises(ValueError):
+                formatting.format_finding_marker(*bad)
+
+    def test_translators_and_fallbacks(self):
+        with_detail = formatting.format_risk_reason(
+            "HOST_NAMESPACE_ACCESS: Pod sets hostNetwork=true"
+        )
+        self.assertIn("Shares host VM namespace", with_detail)
+        self.assertIn("Pod sets hostNetwork=true", with_detail)
+        self.assertNotIn("HOST_NAMESPACE_ACCESS", with_detail)
+
+        code_only = formatting.format_risk_reason("PRIVILEGED_CONTAINER")
+        self.assertIn("Privileged container", code_only)
+        self.assertIn("root access", code_only)
+
+        self.assertEqual(formatting.format_risk_reason("SOME_CODE"), "some code")
+        self.assertEqual(
+            formatting.format_risk_reason("SOME_CODE: extra"), "some code: extra"
+        )
+        self.assertEqual(formatting.format_risk_reason("plain text"), "plain text")
+        self.assertEqual(formatting.format_risk_reason(""), "")
+
+        self.assertEqual(
+            formatting.format_invariant_label("no_secret_values"),
+            "No hardcoded secrets",
+        )
+        self.assertEqual(
+            formatting.format_invariant_label("custom_check_name"),
+            "Custom check name",
+        )
+        self.assertIn("No pod restarts", formatting.format_disruption("IN-PLACE"))
+        self.assertIn("unknown", formatting.format_disruption("").lower())
+        self.assertIn(
+            "closed without merging",
+            formatting.format_refinement_trigger("high_pr_close_rate"),
+        )
+        self.assertEqual(
+            formatting.format_refinement_trigger("brand_new_trigger"),
+            "brand new trigger",
+        )
+        self.assertEqual(
+            formatting.friendly_capability_name("storage-csi-guard"),
+            "Storage and volume hygiene",
+        )
+        self.assertEqual(
+            formatting.friendly_capability_name("custom-new-pack"),
+            "Custom New Pack",
+        )
+
+    def test_strippers(self):
+        fenced = (
+            "before\n"
+            "````text\n"
+            "```\n"
+            "inside\n"
+            "```\n"
+            "````\n"
+            "inline ```keep``` here\n"
+            "~~~sh\n"
+            "hidden\n"
+            "~~~\n"
+            "after"
+        )
+        stripped = formatting.strip_code_fences(fenced)
+        self.assertNotIn("inside", stripped)
+        self.assertNotIn("hidden", stripped)
+        self.assertIn("before", stripped)
+        self.assertIn("inline ```keep``` here", stripped)
+        self.assertIn("after", stripped)
+
+        nested = "top<details><summary>A</summary>mid<details><summary>B</summary>in</details></details>end"
+        self.assertEqual(formatting.strip_details_blocks(nested), "topend")
+
+        commented = "a<!-- one -->b<!-- multi\nline -->c"
+        self.assertEqual(formatting.strip_html_comments(commented), "abc")
+
+
+class TestLintMarkdown(unittest.TestCase):
+    def test_clean_outputs_pass_without_warnings(self):
+        pr_body = (
+            "<!-- kube-agents-finding:storage-csi-guard:fp1 -->\n\n"
+            "Updates media/thumbs to skip recursive volume ownership scans on restart.\n\n"
+            "## Why this matters\n\n"
+            "- Faster pod restarts on large disks.\n\n"
+            "## Risk and rollback\n\n"
+            "- Revert this PR to undo the change.\n\n"
+            + formatting.render_details(
+                "Technical details",
+                "HOST_NAMESPACE_ACCESS\n" + "a" * 64,
+            )
+        )
+        res_pr = formatting.lint_markdown(
+            pr_body,
+            surface="pr",
+            title="Set fsGroupChangePolicy to OnRootMismatch for media/thumbs",
+        )
+        self.assertEqual(res_pr, {"ok": True, "errors": [], "warnings": []})
+
+        comment = (
+            formatting.format_pr_gate_markers("deadbeef1234", "PASS")
+            + "\n\n## PR Check: Passed\n\n"
+            "Only touches documentation for GKE PR review.\n\n"
+            "- **Merge decision (Verdict):** `PASS` - ready for review\n\n"
+            "## Blast Radius\n\nNone.\n"
+        )
+        res_comment = formatting.lint_markdown(
+            comment, surface="pr_comment", head_sha="deadbeef12349999"
+        )
+        self.assertEqual(res_comment, {"ok": True, "errors": [], "warnings": []})
+
+        issue = (
+            "<!-- kube-agents-finding:extended-channel-and-cuds:prod-eu -->\n\n"
+            "Cluster prod-eu incurs an Extended channel surcharge of $365/mo.\n\n"
+            "## What to do next\n\n- [ ] Plan upgrade to Standard support.\n"
+        )
+        self.assertEqual(
+            formatting.lint_markdown(issue, surface="issue"),
+            {"ok": True, "errors": [], "warnings": []},
+        )
+
+        chat = (
+            "**Opened draft PR for payments-api.**\n\n"
+            "| Item | Status | Owner |\n| --- | --- | --- |\n| PDB | Ready | Platform |\n"
+        )
+        self.assertEqual(
+            formatting.lint_markdown(chat, surface="chat"),
+            {"ok": True, "errors": [], "warnings": []},
+        )
+
+    def test_pr_comment_rules(self):
+        bad = "No markers here\n```suggestion\nfoo: bar\n```\n"
+        res = formatting.lint_markdown(bad, surface="pr_comment")
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(res["errors"]), 2)
+        joined_warn = " ".join(res["warnings"])
+        self.assertIn("suggestion", joined_warn)
+        self.assertIn("Verdict", joined_warn)
+        self.assertIn("Blast Radius", joined_warn)
+
+        mismatch = (
+            formatting.format_pr_gate_markers("deadbeef1234", "PASS")
+            + "\n\n## PR Check: Passed\n\nVerdict: PASS\nBlast Radius: none\nStatus: FAIL\n"
+        )
+        res_pass = formatting.lint_markdown(
+            mismatch, surface="pr_comment", head_sha="111122223333"
+        )
+        self.assertFalse(res_pass["ok"])
+        self.assertTrue(any("head_sha" in e for e in res_pass["errors"]))
+        self.assertTrue(any("Status: FAIL" in e for e in res_pass["errors"]))
+
+        negated = (
+            formatting.format_pr_gate_markers("deadbeef1234", "PASS")
+            + "\n\n## PR Check: Passed\n\nVerdict: PASS (not BLOCK MERGE)\n\n"
+            "## Blast Radius\n\nNone.\n"
+        )
+        self.assertTrue(
+            formatting.lint_markdown(negated, surface="pr_comment")["ok"]
+        )
+
+    def test_chat_rules(self):
+        bad_chat = (
+            "<!-- kube-agents-finding:x:y -->\n"
+            "<details><summary>s</summary>b</details>\n"
+            "| A | B | C | D |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |\n"
+            + "b" * 64
+            + "\n"
+            + "x" * 4001
+        )
+        res = formatting.lint_markdown(bad_chat, surface="chat")
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("<details>" in e for e in res["errors"]))
+        self.assertTrue(any("kube-agents-" in e for e in res["errors"]))
+        self.assertTrue(any("4000" in e for e in res["errors"]))
+        self.assertTrue(any("3 columns" in w for w in res["warnings"]))
+        self.assertTrue(any("SHA-256" in w for w in res["warnings"]))
+
+        mid_chat = "a" * 2500
+        res_mid = formatting.lint_markdown(mid_chat, surface="chat")
+        self.assertTrue(res_mid["ok"])
+        self.assertTrue(any("2000" in w for w in res_mid["warnings"]))
+
+    def test_pr_issue_and_shared_visible_rules(self):
+        bad_pr = (
+            "# Duplicate title\n\n"
+            "### Inverted heading\n\n"
+            "## Metadata\n\n"
+            "## HOST_NAMESPACE_ACCESS and # TODO(human)\n\n"
+            "| Col | # TODO(human) |\n| --- | --- |\n| x | y |\n\n"
+            "Simulated unattended run "
+            + "\u2014"
+            + " "
+            + "\U0001f680"
+            + " "
+            + "c" * 64
+            + "\n\n## Evidence\n\n## Evidence\n"
+        )
+        res = formatting.lint_markdown(
+            bad_pr,
+            surface="pr",
+            title="Add PDB (conformance-auditor pre-pr) " + "z" * 80,
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("H1" in e for e in res["errors"]))
+        joined = "\n".join(res["warnings"])
+        self.assertIn("before any H2", joined)
+        self.assertIn("SHA-256", joined)
+        self.assertIn("rollback", joined)
+        self.assertIn("duplicate '## Evidence'", joined)
+        self.assertIn("simulated unattended", joined)
+        self.assertIn("HOST_NAMESPACE_ACCESS", joined)
+        self.assertIn("em dash", joined)
+        self.assertIn("emoji", joined)
+        self.assertIn("TODO(human)", joined)
+        self.assertIn("under 100", joined)
+        self.assertIn("internal pack/mode", joined)
+
+        table_first = "| Key | Val |\n| --- | --- |\n| a | b |\n"
+        res_tbl = formatting.lint_markdown(table_first, surface="issue")
+        self.assertTrue(any("table or Metadata" in w for w in res_tbl["warnings"]))
+
+        meta_first = "## Metadata\n\n- run: 1\n"
+        res_meta = formatting.lint_markdown(meta_first, surface="issue")
+        self.assertTrue(any("table or Metadata" in w for w in res_meta["warnings"]))
+
+        single_evidence = "Short change. Revert PR to undo.\n\n## Evidence\n\nDetails.\n"
+        res_ev = formatting.lint_markdown(single_evidence, surface="pr")
+        self.assertTrue(any("already contains '## Evidence'" in w for w in res_ev["warnings"]))
+
+        with self.assertRaises(ValueError):
+            formatting.lint_markdown("hi", surface="email")
+
+    def test_cli_lint_invocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good_path = Path(tmp) / "good.md"
+            good_path.write_text("Short reply about GKE PDBs.\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "agentic.formatting",
+                    "lint",
+                    "--surface",
+                    "chat",
+                    str(good_path),
+                ],
+                cwd=str(SCRIPTS_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+
+            bad_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "agentic.formatting",
+                    "lint",
+                    "--surface",
+                    "chat",
+                    "-",
+                ],
+                cwd=str(SCRIPTS_DIR),
+                input="<details><summary>x</summary>y</details>",
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+            self.assertFalse(json.loads(bad_proc.stdout)["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

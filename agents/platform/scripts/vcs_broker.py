@@ -74,7 +74,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import yaml
 
@@ -364,6 +364,7 @@ PROPOSAL_LISTING_VERB = "proposal-listing"
 PROPOSAL_LISTING_MAX_AGE_FIELD = "maxAge"
 # The field that names the one repository a `proposal-listing` request asks for.
 PROPOSAL_LISTING_REPOSITORY_FIELD = "repository"
+PROPOSAL_LISTING_INCLUDE_EXTERNAL_FIELD = "includeExternal"
 PROPOSAL_LISTING_MAX_AGE_SECONDS = 7 * 24 * 3600
 PROPOSAL_LISTING_UNAVAILABLE_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
 PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
@@ -768,6 +769,13 @@ GITLAB_PROVIDER_NAME = "gitlab"
 GITLAB_NONBLOCKING_REVOKE_STATE = "canceled"
 CLEAR_AUTOMERGE_MARKS_VERB = "clear-automerge-marks"
 CLEAR_AUTOMERGE_MARKS_LIMIT = 100
+CLEAR_AUTOMERGE_MARKS_MAX_PROPOSALS = 2000
+CLEAR_AUTOMERGE_MARKS_MAX_PAGES = 20
+CLEAR_AUTOMERGE_MARKS_SELF_BRANCH_PREFIXES = (AGENT_BRANCH_PREFIX, "kube-agents/")
+CLEAR_AUTOMERGE_MARKS_MAX_RETRIES = 4
+CLEAR_AUTOMERGE_MARKS_BASE_BACKOFF_S = 1.0
+CLEAR_AUTOMERGE_MARKS_MAX_BACKOFF_S = 60.0
+CLEAR_AUTOMERGE_MARKS_LISTING_MAX_AGE_S = 600.0
 CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON = "automerge cleared"
 _BASE_CACHE_KEY = "base"
 
@@ -4221,6 +4229,11 @@ class VcsBroker:
                 raise WorkspaceError(f"{exc} {DRAFT_MODE_REFUSED_NOTE}", status=exc.status, **exc.fields) from exc
             not_a_draft = self._not_a_draft(send_payload, created)
         else:
+            raw_draft = send_payload.get("draft")
+            if raw_draft is not None and not isinstance(raw_draft, bool):
+                raise WorkspaceError("draft must be a boolean")
+            if raw_draft is True:
+                send_payload = {**send_payload, "draft": True}
             created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
             not_a_draft = None
         if isinstance(created, dict):
@@ -4379,10 +4392,15 @@ class VcsBroker:
             raise WorkspaceError(
                 f"{PROPOSAL_LISTING_MAX_AGE_FIELD} must be a number of seconds from 0 to {PROPOSAL_LISTING_MAX_AGE_SECONDS}"
             )
+        include_external = payload.get(PROPOSAL_LISTING_INCLUDE_EXTERNAL_FIELD)
+        if include_external is not None and not isinstance(include_external, bool):
+            raise WorkspaceError(f"{PROPOSAL_LISTING_INCLUDE_EXTERNAL_FIELD} must be a boolean")
         scope = None
         if payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD):
             forge, repo = self.registry.resolve(payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD))
             scope = self.proposal_listings.scope(forge, repo)
+        if include_external is True:
+            return self.proposal_listings.read(max_age=max_age, scope=scope, include_external=True)
         return self.proposal_listings.read(max_age=max_age, scope=scope)
 
     @staticmethod
@@ -6512,6 +6530,8 @@ class VcsBroker:
                 numbers=numbers,
                 reason=reason,
                 execute=execute,
+                proposal_listing=self.proposal_listings,
+                viewer_login=self._viewer(bound),
             )
         )
 
@@ -7091,6 +7111,9 @@ WRITE_VERBS = frozenset(
         "branch-delete",
         "proposal-practice-label",
         "proposal-risk-label",
+        # Intentionally outside PROPOSE_VERBS so the emergency killswitch can
+        # still clear auto-merge marks after switching write mode to `none`.
+        CLEAR_AUTOMERGE_MARKS_VERB,
     }
 )
 
@@ -7580,8 +7603,72 @@ VCS_VERBS = frozenset(
         "proposal-classify-risk",
         "proposal-risk-label",
         BATCH_VERB,
+        CLEAR_AUTOMERGE_MARKS_VERB,
     }
 )
+
+
+def _rate_limit_wait(exc: BaseException, attempt: int) -> float | None:
+    """Return backoff seconds if `exc` looks like a 429 or secondary rate limit, else None."""
+    fields = getattr(exc, "fields", None)
+    code = fields.get("code") if isinstance(fields, Mapping) else getattr(exc, "code", None)
+    status = getattr(exc, "status", None)
+    msg_low = str(exc).lower()
+    retry_after_attr = getattr(exc, "retry_after", None)
+    is_limited = (
+        status == 429
+        or code == forge_budget.RATE_LIMITED_CODE
+        or "http 429" in msg_low
+        or "secondary rate limit" in msg_low
+        or "rate limit exceeded" in msg_low
+        or (status == 403 and ("rate limit" in msg_low or retry_after_attr is not None))
+    )
+    if not is_limited:
+        return None
+    if isinstance(retry_after_attr, (int, float)) and not isinstance(retry_after_attr, bool) and retry_after_attr > 0:
+        return min(float(retry_after_attr), CLEAR_AUTOMERGE_MARKS_MAX_BACKOFF_S)
+    if isinstance(fields, Mapping):
+        retry_at = fields.get(forge_budget.RETRY_AT_FIELD)
+        if isinstance(retry_at, (int, float)) and not isinstance(retry_at, bool):
+            delta = float(retry_at) - time.time()
+            if delta > 0:
+                return min(delta, CLEAR_AUTOMERGE_MARKS_MAX_BACKOFF_S)
+    return min(CLEAR_AUTOMERGE_MARKS_BASE_BACKOFF_S * (2**attempt), CLEAR_AUTOMERGE_MARKS_MAX_BACKOFF_S)
+
+
+def _call_with_backoff(
+    fn: Callable[[], Any],
+    *,
+    max_retries: int = CLEAR_AUTOMERGE_MARKS_MAX_RETRIES,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    for attempt in range(max(0, int(max_retries)) + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            wait = _rate_limit_wait(exc, attempt)
+            if wait is None or attempt >= max_retries:
+                raise
+            sleep(wait)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _is_candidate_agent_proposal(
+    proposal: Mapping[str, Any],
+    *,
+    viewer_key: str,
+    carried_reserved: Sequence[str],
+    explicit_numbers: set[int] | None,
+) -> bool:
+    """Return True when a proposal should have its auto-merge status checked."""
+    if explicit_numbers is not None or carried_reserved:
+        return True
+    source = str(proposal.get("source") or "")
+    if source.startswith(CLEAR_AUTOMERGE_MARKS_SELF_BRANCH_PREFIXES):
+        return True
+    if viewer_key and _login_key(str(proposal.get("author") or "")) == viewer_key:
+        return True
+    return False
 
 
 def clear_automerge_marks_for_forge(
@@ -7592,6 +7679,13 @@ def clear_automerge_marks_for_forge(
     numbers: Iterable[int] | None = None,
     reason: str = CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON,
     execute: bool = False,
+    max_proposals: int = CLEAR_AUTOMERGE_MARKS_MAX_PROPOSALS,
+    proposal_listing: Any = None,
+    viewer_login: str = "",
+    listing_max_age: float | None = CLEAR_AUTOMERGE_MARKS_LISTING_MAX_AGE_S,
+    sleep: Callable[[float], None] = time.sleep,
+    max_retries: int = CLEAR_AUTOMERGE_MARKS_MAX_RETRIES,
+    before_mutation: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Strip reserved auto-merge labels and revoke green commit statuses on open proposals.
 
@@ -7602,10 +7696,82 @@ def clear_automerge_marks_for_forge(
     has_statuses = bool(getattr(forge, "commit_statuses", False))
     revoke_state = automerge_revoke_state(forge)
     desc = f"{DM_STATUS_HELD_PREFIX}{reason or CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON}"[:_MAX_STATUS_DESC_LEN]
-    listed = forge.proposal_list(api, repo, {"state": OPEN_PROPOSAL_STATE, "limit": CLEAR_AUTOMERGE_MARKS_LIMIT}) or {}
-    proposals = [p for p in (listed.get("proposals") or []) if isinstance(p, dict)]
-    if numbers is not None:
-        wanted = set(numbers)
+    wanted = set(numbers) if numbers is not None else None
+    resolved_viewer = str(viewer_login or "")
+
+    # Skip repos that the kept ProposalListing freshly reports have 0 open agent PRs.
+    if proposal_listing is not None and wanted is None:
+        try:
+            scope = proposal_listing.scope(forge, repo)
+            listing_ans = proposal_listing.read(max_age=listing_max_age, scope=scope)
+            entries = listing_ans.get("repositories") if isinstance(listing_ans, Mapping) else None
+            if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], Mapping):
+                entry = entries[0]
+                if (
+                    entry.get("state") == "listed"
+                    and not entry.get("failures")
+                    and entry.get("reason") != "too_many_open"
+                ):
+                    if not resolved_viewer and entry.get("login"):
+                        resolved_viewer = str(entry["login"])
+                    if not (entry.get("proposals") or []):
+                        return {
+                            "proposals_scanned": 0,
+                            "revoke_state": revoke_state,
+                            "labels_removed": [],
+                            "statuses_reset": [],
+                            "errors": [],
+                            "truncated": False,
+                            "skipped_via_listing": True,
+                        }
+        except Exception:  # noqa: BLE001 -- fall back to direct listing on any cache error
+            pass
+
+    viewer_key = _login_key(resolved_viewer) if resolved_viewer else ""
+    cap = max(1, int(max_proposals)) if max_proposals and max_proposals > 0 else CLEAR_AUTOMERGE_MARKS_MAX_PROPOSALS
+    max_pages = max(CLEAR_AUTOMERGE_MARKS_MAX_PAGES, (cap + CLEAR_AUTOMERGE_MARKS_LIMIT - 1) // CLEAR_AUTOMERGE_MARKS_LIMIT)
+    proposals: list[dict[str, Any]] = []
+    seen_numbers: set[int] = set()
+    truncated = False
+    for page in range(1, max_pages + 1):
+        req: dict[str, Any] = {"state": OPEN_PROPOSAL_STATE, "limit": CLEAR_AUTOMERGE_MARKS_LIMIT}
+        if page > 1:
+            req["page"] = page
+        listed = (
+            _call_with_backoff(
+                lambda r=req: forge.proposal_list(api, repo, r),
+                max_retries=max_retries,
+                sleep=sleep,
+            )
+            or {}
+        )
+        batch = [p for p in (listed.get("proposals") or []) if isinstance(p, dict)]
+        added_this_page = 0
+        for item in batch:
+            num = item.get("number")
+            if type(num) is int and num > 0:
+                if num in seen_numbers:
+                    continue
+                seen_numbers.add(num)
+            if len(proposals) >= cap:
+                truncated = True
+                break
+            proposals.append(item)
+            added_this_page += 1
+        if truncated:
+            break
+        if not listed.get("truncated"):
+            break
+        if len(proposals) >= cap:
+            truncated = True
+            break
+        if not batch or (added_this_page == 0 and page > 1):
+            truncated = True
+            break
+    else:
+        truncated = True
+
+    if wanted is not None:
         proposals = [p for p in proposals if p.get("number") in wanted]
     labels_removed: list[dict[str, Any]] = []
     statuses_reset: list[dict[str, Any]] = []
@@ -7614,24 +7780,40 @@ def clear_automerge_marks_for_forge(
         number = proposal.get("number")
         if type(number) is not int or number <= 0:
             continue
-        if can_strip_labels:
-            carried = _reserved_labels_on(proposal)
-            if carried:
-                if execute:
-                    try:
-                        forge.proposal_update(api, repo, {"number": number, "labelsRemove": carried})
-                        labels_removed.append({"number": number, "labels": carried})
-                    except Exception as exc:  # noqa: BLE001 -- keep clearing sibling proposals
-                        errors.append(f"#{number} label remove failed: {exc}")
-                else:
-                    labels_removed.append({"number": number, "labels": carried, "dry_run": True})
+        carried = _reserved_labels_on(proposal)
+        if not _is_candidate_agent_proposal(
+            proposal,
+            viewer_key=viewer_key,
+            carried_reserved=carried,
+            explicit_numbers=wanted,
+        ):
+            continue
+        if can_strip_labels and carried:
+            if execute:
+                try:
+                    if before_mutation is not None:
+                        before_mutation()
+                    _call_with_backoff(
+                        lambda n=number, c=carried: forge.proposal_update(api, repo, {"number": n, "labelsRemove": c}),
+                        max_retries=max_retries,
+                        sleep=sleep,
+                    )
+                    labels_removed.append({"number": number, "labels": carried})
+                except Exception as exc:  # noqa: BLE001 -- keep clearing sibling proposals
+                    errors.append(f"#{number} label remove failed: {exc}")
+            else:
+                labels_removed.append({"number": number, "labels": carried, "dry_run": True})
         if has_statuses:
             head_rev = str(proposal.get("sourceRevision") or "")
             if not _OBJECT_ID.fullmatch(head_rev):
                 continue
             try:
-                cur = forge.commit_status_get(
-                    api, repo, {"revision": head_rev, "context": RISK_AUTOMERGE_STATUS_CONTEXT}
+                cur = _call_with_backoff(
+                    lambda rev=head_rev: forge.commit_status_get(
+                        api, repo, {"revision": rev, "context": RISK_AUTOMERGE_STATUS_CONTEXT}
+                    ),
+                    max_retries=max_retries,
+                    sleep=sleep,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"#{number} status read failed: {exc}")
@@ -7640,15 +7822,21 @@ def clear_automerge_marks_for_forge(
                 continue
             if execute:
                 try:
-                    forge.commit_status_set(
-                        api,
-                        repo,
-                        {
-                            "revision": head_rev,
-                            "state": revoke_state,
-                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
-                            "description": desc,
-                        },
+                    if before_mutation is not None:
+                        before_mutation()
+                    _call_with_backoff(
+                        lambda rev=head_rev: forge.commit_status_set(
+                            api,
+                            repo,
+                            {
+                                "revision": rev,
+                                "state": revoke_state,
+                                "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                                "description": desc,
+                            },
+                        ),
+                        max_retries=max_retries,
+                        sleep=sleep,
                     )
                     statuses_reset.append({"number": number, "revision": head_rev, "state": revoke_state})
                 except Exception as exc:  # noqa: BLE001
@@ -7661,6 +7849,8 @@ def clear_automerge_marks_for_forge(
         "labels_removed": labels_removed,
         "statuses_reset": statuses_reset,
         "errors": errors,
+        "truncated": truncated,
+        "skipped_via_listing": False,
     }
 
 
@@ -7704,6 +7894,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-classify-risk": broker.proposal_classify_risk,
         "proposal-risk-label": broker.proposal_risk_label,
         BATCH_VERB: broker.batch_list,
+        CLEAR_AUTOMERGE_MARKS_VERB: broker.clear_automerge_marks,
     }
 
 

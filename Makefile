@@ -256,6 +256,7 @@ PYTHON_TEST_GLOBS := \
 	admin_console/tests/test_*.py \
 	agents/*/skills/*/scripts/test_*.py \
 	agents/*/scripts/test_*.py \
+	agents/platform/scripts/agentic/tests/test_*.py \
 	agents/platform/scripts/agentic/*/tests/test_*.py \
 	agents/platform/scripts/fix_recipes/*/test_*.py \
 	agents/*/defaults/plugins/*/test_*.py \

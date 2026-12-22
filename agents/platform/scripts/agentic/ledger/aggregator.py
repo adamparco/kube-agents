@@ -11,7 +11,6 @@ import csv
 import io
 import json
 import math
-import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -24,6 +23,11 @@ PERCENTILE_95 = 0.95
 PERCENT_MULTIPLIER = 100.0
 CSV_TOTAL_LABEL = "TOTAL"
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+LLM_COST_SOURCE_ATTRIBUTED = "attributed"
+LLM_COST_SOURCE_PARTIAL = "partial"
+LLM_COST_SOURCE_UNATTRIBUTED = "unattributed"
+LLM_COST_SOURCE_NONE = "none"
 
 # kube-agents.chat/v1 validator caps (docs/designs/spec-a2a-payloads.md).
 CARD_HEADLINE_MAX = 150
@@ -80,26 +84,29 @@ CSV_COLUMNS = (
 )
 
 
-def _nearest_rank_percentile(values: list[float], fraction: float) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    index = max(0, min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1))
-    return ordered[index]
+def _llm_cost_source(runs_total: int, runs_with_cost: int) -> str:
+    if runs_total <= 0:
+        return LLM_COST_SOURCE_NONE
+    if runs_with_cost <= 0:
+        return LLM_COST_SOURCE_UNATTRIBUTED
+    if runs_with_cost < runs_total:
+        return LLM_COST_SOURCE_PARTIAL
+    return LLM_COST_SOURCE_ATTRIBUTED
 
 
-def _aggregate_bucket(
-    rows: list[dict[str, Any]],
+def _aggregate_groups(
+    groups: list[dict[str, Any]],
     *,
     days: int,
     estimated_host_cost_usd: float,
+    triage_percentiles: dict[str, float | None] | None = None,
 ) -> dict[str, Any]:
     runs_by_status = {status: 0 for status in schema.SORTED_STATUSES}
+    runs_total = 0
     findings_total = 0
     findings_fixed = 0
     incidents_triaged = 0
     incidents_avoided = 0
-    triage_samples: list[float] = []
     prs_opened = 0
     prs_merged_unedited = 0
     prs_merged_edited = 0
@@ -107,42 +114,42 @@ def _aggregate_bucket(
     modeled_monthly_usd = 0.0
     verified_monthly_usd = 0.0
     llm_cost_usd = 0.0
+    runs_with_cost = 0
 
-    for row in rows:
-        status = str(row["status"])
+    for grp in groups:
+        count = int(grp["runs_count"])
+        if count <= 0:
+            continue
+        runs_total += count
+        status = str(grp["status"])
         if status in runs_by_status:
-            runs_by_status[status] += 1
-        findings_total += int(row["findings_count"])
-        findings_fixed += int(row["findings_fixed"])
-        incidents_avoided += int(row["incidents_avoided"])
-        triage = row["time_to_triage_s"]
-        if triage is not None:
-            triage_samples.append(float(triage))
-        if (
-            row["trigger_kind"] == schema.TRIGGER_EVENT
-            or row["capability_kind"] == schema.CAPABILITY_KIND_RESPONDER
-            or triage is not None
-        ):
-            incidents_triaged += 1
-        pr_state = str(row["pr_state"])
-        is_pr_review = row["trigger_kind"] == schema.TRIGGER_PR and not str(
-            row["run_id"]
-        ).startswith("legacy-postmerge-")
+            runs_by_status[status] += count
+        findings_total += int(grp["findings_total"])
+        findings_fixed += int(grp["findings_fixed"])
+        incidents_triaged += int(grp["incidents_triaged"])
+        incidents_avoided += int(grp["incidents_avoided"])
+        pr_state = str(grp["pr_state"])
+        is_pr_review = bool(grp["is_pr_review"])
         if pr_state != schema.PR_STATE_NONE and not is_pr_review:
-            prs_opened += 1
+            prs_opened += count
             if pr_state == schema.PR_STATE_MERGED:
-                if int(row["pr_edited_by_human"]):
-                    prs_merged_edited += 1
+                if int(grp["pr_edited_by_human"]):
+                    prs_merged_edited += count
                 else:
-                    prs_merged_unedited += 1
+                    prs_merged_unedited += count
             elif pr_state == schema.PR_STATE_CLOSED:
-                prs_closed += 1
-        modeled_monthly_usd += float(row["modeled_monthly_usd"])
+                prs_closed += count
+        modeled_monthly_usd += float(grp["modeled_monthly_usd"])
         if status != schema.STATUS_REVERTED:
-            verified_monthly_usd += float(row["verified_monthly_usd"])
-        llm_cost_usd += float(row["token_cost_usd"])
+            verified_monthly_usd += float(grp["verified_monthly_usd"])
+        llm_cost_usd += float(grp["token_cost_usd"])
+        runs_with_cost += int(grp.get("runs_with_cost", 0))
 
-    runs_total = len(rows)
+    modeled_monthly_usd = max(0.0, modeled_monthly_usd)
+    verified_monthly_usd = max(0.0, verified_monthly_usd)
+    llm_cost_usd = max(0.0, llm_cost_usd)
+    runs_with_cost = max(0, min(runs_with_cost, runs_total))
+
     prs_merged = prs_merged_unedited + prs_merged_edited
     pr_merge_rate = (
         round(prs_merged / prs_opened, schema.RATE_ROUND_DIGITS) if prs_opened > 0 else None
@@ -150,13 +157,11 @@ def _aggregate_bucket(
     pr_unedited_rate = (
         round(prs_merged_unedited / prs_merged, schema.RATE_ROUND_DIGITS) if prs_merged > 0 else None
     )
-    median_triage = (
-        round(float(statistics.median(triage_samples)), schema.LATENCY_ROUND_DIGITS)
-        if triage_samples
-        else None
-    )
-    p95_raw = _nearest_rank_percentile(triage_samples, PERCENTILE_95)
-    p95_triage = round(p95_raw, schema.LATENCY_ROUND_DIGITS) if p95_raw is not None else None
+    pct = triage_percentiles or {}
+    med_raw = pct.get("median")
+    p95_raw = pct.get("p95")
+    median_triage = round(float(med_raw), schema.LATENCY_ROUND_DIGITS) if med_raw is not None else None
+    p95_triage = round(float(p95_raw), schema.LATENCY_ROUND_DIGITS) if p95_raw is not None else None
 
     total_agent_cost = llm_cost_usd + estimated_host_cost_usd
     verified_window_usd = verified_monthly_usd * (days / schema.DAYS_PER_MONTH)
@@ -164,6 +169,10 @@ def _aggregate_bucket(
         verified_roi_ratio: float | None = None
     else:
         verified_roi_ratio = round(verified_window_usd / total_agent_cost, schema.RATE_ROUND_DIGITS)
+
+    cost_coverage = (
+        round(runs_with_cost / runs_total, schema.RATE_ROUND_DIGITS) if runs_total > 0 else None
+    )
 
     return {
         "runs_total": runs_total,
@@ -183,6 +192,9 @@ def _aggregate_bucket(
         "modeled_monthly_usd": round(modeled_monthly_usd, schema.USD_ROUND_DIGITS),
         "verified_monthly_usd": round(verified_monthly_usd, schema.USD_ROUND_DIGITS),
         "llm_cost_usd": round(llm_cost_usd, schema.COST_ROUND_DIGITS),
+        "runs_with_cost": runs_with_cost,
+        "cost_attribution_coverage": cost_coverage,
+        "llm_cost_source": _llm_cost_source(runs_total, runs_with_cost),
         "estimated_host_cost_usd": round(estimated_host_cost_usd, schema.COST_ROUND_DIGITS),
         "total_agent_cost_usd": round(total_agent_cost, schema.COST_ROUND_DIGITS),
         "verified_roi_ratio": verified_roi_ratio,
@@ -219,23 +231,36 @@ def summarize_outcomes(
     start_iso = start_dt.strftime(schema.UTC_ISO_FORMAT)
     end_iso = end_dt.strftime(schema.UTC_ISO_FORMAT)
 
-    rows = store.query_window(start_iso, end_iso)
+    agg = store.aggregate_window(start_iso, end_iso)
+    groups = agg["groups"]
     prorated_host_total = host_monthly_usd * (days / schema.DAYS_PER_MONTH)
-    totals = _aggregate_bucket(rows, days=days, estimated_host_cost_usd=prorated_host_total)
+    totals = _aggregate_groups(
+        groups,
+        days=days,
+        estimated_host_cost_usd=prorated_host_total,
+        triage_percentiles=agg.get("triage_percentiles"),
+    )
 
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        grouped.setdefault(str(row["capability"]), []).append(row)
+    cap_run_counts: dict[str, int] = {}
+    for grp in groups:
+        cap = str(grp["capability"])
+        cnt = int(grp["runs_count"])
+        if cnt <= 0:
+            continue
+        grouped.setdefault(cap, []).append(grp)
+        cap_run_counts[cap] = cap_run_counts.get(cap, 0) + cnt
 
-    total_runs = len(rows)
+    total_runs = totals["runs_total"]
+    triage_by_cap = agg.get("triage_percentiles_by_capability") or {}
     by_capability: dict[str, dict[str, Any]] = {}
     for capability in sorted(grouped):
-        cap_rows = grouped[capability]
-        share = (len(cap_rows) / total_runs) if total_runs > 0 else 0.0
-        by_capability[capability] = _aggregate_bucket(
-            cap_rows,
+        share = (cap_run_counts[capability] / total_runs) if total_runs > 0 else 0.0
+        by_capability[capability] = _aggregate_groups(
+            grouped[capability],
             days=days,
             estimated_host_cost_usd=prorated_host_total * share,
+            triage_percentiles=triage_by_cap.get(capability),
         )
 
     return {
@@ -304,13 +329,54 @@ def format_json(summary: dict[str, Any]) -> str:
     return json.dumps(summary, indent=2, sort_keys=False)
 
 
+def _is_unattributed_cost(totals: dict[str, Any]) -> bool:
+    source = totals.get("llm_cost_source")
+    if source is not None:
+        return source == LLM_COST_SOURCE_UNATTRIBUTED
+    return int(totals.get("runs_total", 0)) > 0 and float(totals.get("llm_cost_usd", 0.0)) == 0.0
+
+
+def _plain_english_takeaway(days: int, totals: dict[str, Any]) -> str:
+    runs_total = int(totals["runs_total"])
+    if runs_total == 0:
+        return (
+            f"No agent runs were recorded in the last {days} days, so there are no findings or "
+            f"verified savings to report yet. Run a capability check or widen the window to review "
+            f"earlier activity."
+        )
+    prs_opened = int(totals["prs_opened"])
+    prs_merged = int(totals["prs_merged_unedited"]) + int(totals["prs_merged_edited"])
+    pr_phrase = (
+        f"merged {prs_merged} of {prs_opened} pull requests"
+        if prs_opened > 0
+        else "opened 0 pull requests"
+    )
+    run_word = "run" if runs_total == 1 else "runs"
+    cost_note = (
+        " (token costs not recorded on runs)" if _is_unattributed_cost(totals) else ""
+    )
+    return (
+        f"Over the last {days} days, the agent completed {runs_total} {run_word}, fixed "
+        f"{totals['findings_fixed']} of {totals['findings_total']} findings, and {pr_phrase}. "
+        f"Verified savings reached {_fmt_usd(totals['verified_monthly_usd'])}/mo (separate from "
+        f"{_fmt_usd(totals['modeled_monthly_usd'])}/mo in modeled estimates), against "
+        f"{_fmt_usd(totals['total_agent_cost_usd'])} in tracked spend{cost_note} "
+        f"(verified ROI: {_fmt_roi(totals['verified_roi_ratio'])})."
+    )
+
+
 def format_markdown(summary: dict[str, Any]) -> str:
     """Render a QBR-ready Markdown report with modeled and verified savings separated."""
     window = summary["window"]
     totals = summary["totals"]
     days = window["days"]
+    llm_cost_cell = _fmt_usd(totals["llm_cost_usd"], schema.COST_ROUND_DIGITS)
+    if _is_unattributed_cost(totals):
+        llm_cost_cell += " (token costs not recorded on runs)"
     lines = [
         f"# Outcome and Value Summary (Last {days} Days)",
+        "",
+        _plain_english_takeaway(days, totals),
         "",
         f"Window: `{window['start']}` to `{window['end']}` (host baseline: {_fmt_usd(window['host_monthly_usd'])}/mo).",
         "Modeled monthly savings and verified monthly savings are reported separately and never summed.",
@@ -330,9 +396,9 @@ def format_markdown(summary: dict[str, Any]) -> str:
         f"| PR unedited rate | {_fmt_rate(totals['pr_unedited_rate'])} |",
         f"| Modeled monthly savings (estimate) | {_fmt_usd(totals['modeled_monthly_usd'])}/mo |",
         f"| Verified monthly savings (realized) | {_fmt_usd(totals['verified_monthly_usd'])}/mo |",
-        f"| LLM cost (window) | {_fmt_usd(totals['llm_cost_usd'], schema.COST_ROUND_DIGITS)} |",
-        f"| Estimated host cost (window) | {_fmt_usd(totals['estimated_host_cost_usd'], schema.COST_ROUND_DIGITS)} |",
-        f"| Total agent cost (window) | {_fmt_usd(totals['total_agent_cost_usd'], schema.COST_ROUND_DIGITS)} |",
+        f"| LLM cost (window) | {llm_cost_cell} |",
+        f"| Estimated host cost (window) | {_fmt_usd(totals['estimated_host_cost_usd'])} |",
+        f"| Total agent cost (window) | {_fmt_usd(totals['total_agent_cost_usd'])} |",
         f"| Verified ROI ratio (window-aligned) | {_fmt_roi(totals['verified_roi_ratio'])} |",
         "",
         "## By Capability",
@@ -356,8 +422,8 @@ def _md_capability_row(label: str, m: dict[str, Any]) -> str:
         f"{m['prs_merged_unedited']}/{m['prs_merged_edited']}/{m['prs_closed']} | "
         f"{_fmt_rate(m['pr_merge_rate'])} | {_fmt_usd(m['modeled_monthly_usd'])} | "
         f"{_fmt_usd(m['verified_monthly_usd'])} | {_fmt_usd(m['llm_cost_usd'], schema.COST_ROUND_DIGITS)} | "
-        f"{_fmt_usd(m['estimated_host_cost_usd'], schema.COST_ROUND_DIGITS)} | "
-        f"{_fmt_usd(m['total_agent_cost_usd'], schema.COST_ROUND_DIGITS)} | "
+        f"{_fmt_usd(m['estimated_host_cost_usd'])} | "
+        f"{_fmt_usd(m['total_agent_cost_usd'])} | "
         f"{_fmt_roi(m['verified_roi_ratio'])} |"
     )
 

@@ -56,5 +56,6 @@ commands:
       - kubectl
       - get
       - nodes
+      - --chunk-size=200
       - -o
       - wide

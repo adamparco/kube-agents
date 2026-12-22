@@ -19,12 +19,14 @@ from . import aggregator, schema
 from .store import OutcomeStore
 
 DEFAULT_REFINEMENT_DAYS = 30
+MAX_RAW_WINDOW_DAYS = schema.MAX_RAW_WINDOW_DAYS
 DEFAULT_MIN_RUNS = 5
 DEFAULT_MAX_CLOSE_RATE = 0.4
 DEFAULT_MAX_EDIT_RATE = 0.5
 DEFAULT_MAX_ERROR_RATE = 0.25
 DEFAULT_MIN_REPEATED_FINDINGS = 3
 MAX_REPEATED_FINDINGS_REPORTED = 10
+MAX_SAMPLE_RUN_IDS = 10
 HIGH_SEVERITY_TRIGGER_COUNT = 2
 HIGH_SEVERITY_ERROR_RATE = 0.5
 PERCENT_MULTIPLIER = 100.0
@@ -38,6 +40,50 @@ TRIGGER_HIGH_CLOSE_RATE = "high_pr_close_rate"
 TRIGGER_HIGH_EDIT_RATE = "high_human_edit_rate"
 TRIGGER_HIGH_ERROR_RATE = "high_error_rate"
 TRIGGER_REPEATED_FINDINGS = "repeated_unresolved_findings"
+
+_FALLBACK_TRIGGER_LABELS = {
+    TRIGGER_HIGH_CLOSE_RATE: "high PR close rate",
+    TRIGGER_HIGH_EDIT_RATE: "frequent manual edits on merged PRs",
+    TRIGGER_HIGH_ERROR_RATE: "elevated run error rate",
+    TRIGGER_REPEATED_FINDINGS: "repeated unresolved findings",
+}
+
+
+def _load_formatting() -> Any:
+    try:
+        from agentic import formatting  # type: ignore[import-not-found]
+
+        return formatting
+    except ImportError:
+        return None
+
+
+def _friendly_capability_name(capability: str) -> str:
+    fmt = _load_formatting()
+    fn = getattr(fmt, "friendly_capability_name", None) if fmt is not None else None
+    if callable(fn):
+        return str(fn(capability))
+    return capability.replace("-", " ").replace("_", " ").strip().title() or capability
+
+
+def _format_trigger_label(code: str) -> str:
+    fmt = _load_formatting()
+    fn = getattr(fmt, "format_refinement_trigger", None) if fmt is not None else None
+    if callable(fn):
+        return str(fn(code))
+    labels = getattr(fmt, "REFINEMENT_TRIGGER_LABELS", None) if fmt is not None else None
+    if isinstance(labels, dict) and code in labels:
+        return str(labels[code])
+    return _FALLBACK_TRIGGER_LABELS.get(code, code.replace("_", " "))
+
+
+def _render_details(summary: str, body: str) -> str:
+    fmt = _load_formatting()
+    fn = getattr(fmt, "render_details", None) if fmt is not None else None
+    if callable(fn):
+        return str(fn(summary, body))
+    safe_summary = summary.replace("<", "&lt;").replace(">", "&gt;")
+    return f"<details>\n<summary>{safe_summary}</summary>\n\n{body.strip()}\n\n</details>"
 
 
 def _validate_rate(value: float, name: str) -> float:
@@ -116,53 +162,67 @@ def _build_pr_body(
     target_path: str,
     yaml_text: str,
 ) -> str:
+    friendly = _friendly_capability_name(capability)
     lines = [
-        "## Summary",
+        (
+            f"This PR proposes tighter threshold rules (a criteria overlay at `{target_path}`) "
+            f"for **{friendly}** based on the last {window_days} days of runs so it opens fewer "
+            f"noisy pull requests and surfaces higher-signal work."
+        ),
         "",
-        f"Outcome ledger metrics over the last {window_days} days flagged `{capability}` for review.",
-        "This proposal is generated strictly read-only from recorded outcomes; "
-        "no files were modified in-pod and no `red_lines` are weakened.",
-        "",
-        "## Triggers",
+        "## Why this matters",
         "",
     ]
     for item in triggers:
-        lines.append(f"- `{item['code']}`: {item['detail']}")
-    lines.extend(
-        [
-            "",
-            "## Observed Metrics",
-            "",
-            "| Metric | Value |",
-            "| --- | ---: |",
-            f"| Runs evaluated | {metrics['runs_total']} |",
-            f"| Error runs | {metrics['error_runs']} ({_fmt_pct(metrics['error_rate'])}) |",
-            f"| PRs opened | {metrics['prs_opened']} |",
-            f"| PRs closed | {metrics['prs_closed']} ({_fmt_pct(metrics['pr_close_rate'])}) |",
-            f"| PRs merged (edited / total) | {metrics['prs_merged_edited']} / {metrics['prs_merged']} ({_fmt_pct(metrics['pr_edit_rate'])}) |",
-            f"| Repeated unresolved findings | {metrics['repeated_unresolved_count']} |",
-        ]
-    )
+        label = _format_trigger_label(str(item["code"]))
+        lines.append(f"- **{label[:1].upper() + label[1:]}:** {item['detail']}")
     if repeated:
-        lines.extend(["", "## Repeated Unresolved Findings", ""])
+        lines.extend(["", "## Repeated unresolved findings", ""])
         for entry in repeated:
             lines.append(f"- `{entry['finding_key']}` ({entry['occurrences']} runs)")
     lines.extend(
         [
             "",
-            f"## Suggested `{target_path}` Overlay",
+            "## Risk and rollback",
             "",
-            "```yaml",
-            yaml_text.rstrip("\n"),
-            "```",
+            (
+                f"- **Risk:** Low. This only adjusts threshold settings for `{capability}` "
+                "and does not weaken `red_lines` or modify running clusters directly."
+            ),
+            "- **Rollback:** Revert this PR to restore default thresholds.",
             "",
-            "## Review Checklist",
+            "## Review checklist",
             "",
-            "- [ ] Confirm proposed criteria tighten scope without weakening `red_lines`.",
+            "- [ ] Confirm the tighter thresholds reduce noise without hiding real issues.",
+            "- [ ] Confirm no `red_lines` or locked bounds are weakened.",
             "- [ ] Run `python3 -m agentic.capabilities validate` before merging.",
         ]
     )
-    return "\n".join(lines)
+
+    metrics_lines = [
+        f"Capability slug: `{capability}`",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Runs evaluated | {metrics['runs_total']} |",
+        f"| Error runs | {metrics['error_runs']} ({_fmt_pct(metrics['error_rate'])}) |",
+        f"| PRs opened | {metrics['prs_opened']} |",
+        f"| PRs closed | {metrics['prs_closed']} ({_fmt_pct(metrics['pr_close_rate'])}) |",
+        f"| PRs merged (edited / total) | {metrics['prs_merged_edited']} / {metrics['prs_merged']} ({_fmt_pct(metrics['pr_edit_rate'])}) |",
+        f"| Repeated unresolved findings | {metrics['repeated_unresolved_count']} |",
+        "",
+        "Trigger codes:",
+    ]
+    for item in triggers:
+        metrics_lines.append(f"- `{item['code']}`: {item['detail']}")
+
+    yaml_block = f"```yaml\n{yaml_text.rstrip()}\n```"
+    sections = [
+        "\n".join(lines),
+        _render_details(f"Observed metrics (last {window_days} days)", "\n".join(metrics_lines)),
+        _render_details(f"Suggested overlay YAML ({target_path})", yaml_block),
+    ]
+    return "\n\n".join(sections)
 
 
 def detect_refinements(
@@ -178,6 +238,7 @@ def detect_refinements(
 ) -> dict[str, Any]:
     """Detect capabilities needing criteria refinement over the rolling window."""
     days, _ = aggregator.validate_window_params(days, aggregator.DEFAULT_HOST_MONTHLY_USD)
+    days = min(days, MAX_RAW_WINDOW_DAYS)
     min_runs = _validate_positive_int(min_runs, "min_runs")
     min_repeated_findings = _validate_positive_int(min_repeated_findings, "min_repeated_findings")
     max_close_rate = _validate_rate(max_close_rate, "max_close_rate")
@@ -186,7 +247,13 @@ def detect_refinements(
 
     summary = aggregator.summarize_outcomes(store, days=days, now=now)
     window = summary["window"]
-    unresolved_map = store.query_unresolved_findings(window["start"], window["end"])
+    repeated_map = store.query_repeated_findings_sql(
+        window["start"],
+        window["end"],
+        min_occurrences=min_repeated_findings,
+        limit_per_capability=MAX_REPEATED_FINDINGS_REPORTED,
+        max_sample_run_ids=MAX_SAMPLE_RUN_IDS,
+    )
 
     proposals: list[dict[str, Any]] = []
     evaluated = 0
@@ -214,14 +281,14 @@ def detect_refinements(
             else None
         )
 
-        cap_findings = unresolved_map.get(capability, {})
         repeated = [
-            {"finding_key": key, "occurrences": len(run_ids), "run_ids": run_ids}
-            for key, run_ids in sorted(
-                cap_findings.items(), key=lambda pair: (-len(pair[1]), pair[0])
-            )
-            if len(run_ids) >= min_repeated_findings
-        ][:MAX_REPEATED_FINDINGS_REPORTED]
+            {
+                "finding_key": str(entry["finding_key"]),
+                "occurrences": int(entry["occurrences"]),
+                "run_ids": list(entry["run_ids"])[:MAX_SAMPLE_RUN_IDS],
+            }
+            for entry in repeated_map.get(capability, [])[:MAX_REPEATED_FINDINGS_REPORTED]
+        ]
 
         triggers: list[dict[str, Any]] = []
         if pr_close_rate is not None and pr_close_rate > max_close_rate:
@@ -299,6 +366,8 @@ def detect_refinements(
             if len(triggers) >= HIGH_SEVERITY_TRIGGER_COUNT or error_rate > HIGH_SEVERITY_ERROR_RATE
             else "medium"
         )
+        friendly_name = _friendly_capability_name(capability)
+        top_reason = _format_trigger_label(str(triggers[0]["code"]))
         proposals.append(
             {
                 "capability": capability,
@@ -309,7 +378,7 @@ def detect_refinements(
                 "target_criteria_path": target_path,
                 "suggested_criteria_yaml": yaml_text,
                 "suggested_criteria_patch": patch_text,
-                "pr_title": f"chore(criteria): refine {capability} overlay from ledger outcomes",
+                "pr_title": f"Tighten {friendly_name} rules ({top_reason})",
                 "pr_body_markdown": _build_pr_body(
                     capability,
                     days,
