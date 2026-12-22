@@ -100,6 +100,14 @@ OUT_REQUIRED = "required"
 REASON_MISSING_REQUIRED = "required fact is missing"
 INTERNAL_EXPIRES_DT = "_expires_at_dt"
 INTERNAL_HAS_VALUE = "_has_value"
+MAX_FACTS_FILE_BYTES = 64 * 1024 * 1024
+ALLOWED_SUMMARIZE_GROUP_BY = frozenset({"", "field", "cohort", "region", "cluster"})
+OUT_SUMMARIZED = "summarized"
+OUT_ONLY_DRIFTED = "only_drifted"
+OUT_TRUNCATED = "truncated"
+OUT_LIMIT = "limit"
+OUT_GROUP_BY = "group_by"
+OUT_GROUPS = "grouped"
 
 
 def parse_timestamp(raw: Any, label: str) -> datetime.datetime:
@@ -529,6 +537,39 @@ def _exception_applies_to_cluster(exc: Mapping[str, Any], cluster_name: str) -> 
     return any(fnmatch.fnmatchcase(cluster_name, pat) for pat in exc[KEY_CLUSTERS])
 
 
+def _compile_glob_patterns(patterns: list[str] | tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(fnmatch.translate(pat)) for pat in patterns)
+
+
+def _compile_cohort_match(match_spec: Mapping[str, Any]) -> tuple[
+    frozenset[str] | None,
+    bool | None,
+    frozenset[str] | None,
+    tuple[tuple[str, str], ...] | None,
+    tuple[re.Pattern[str], ...] | None,
+]:
+    env_set = frozenset(_as_str_list(match_spec[MATCH_ENV])) if MATCH_ENV in match_spec else None
+    autopilot_val = bool(match_spec[MATCH_AUTOPILOT]) if MATCH_AUTOPILOT in match_spec else None
+    region_set = frozenset(_as_str_list(match_spec[MATCH_REGION])) if MATCH_REGION in match_spec else None
+    label_items = (
+        tuple((str(k), str(v)) for k, v in match_spec[MATCH_LABELS].items())
+        if MATCH_LABELS in match_spec
+        else None
+    )
+    name_regexes = (
+        _compile_glob_patterns(_as_str_list(match_spec[MATCH_NAME_GLOB]))
+        if MATCH_NAME_GLOB in match_spec
+        else None
+    )
+    return env_set, autopilot_val, region_set, label_items, name_regexes
+
+
+def _normalize_scalar_or_json(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return schema.normalize_for_json(value)
+
+
 def diff_blueprint(
     blueprint: Mapping[str, Any],
     raw_facts: Any,
@@ -561,6 +602,41 @@ def diff_blueprint(
                 )
             exceptions.append(norm_intent[KEY_EXCEPTIONS][0])
 
+    # Pre-index exceptions by field and precompile fnmatch glob regexes once.
+    exceptions_by_field: dict[str, list[tuple[Mapping[str, Any], tuple[re.Pattern[str], ...]]]] = {}
+    for exc in exceptions:
+        compiled_pats = _compile_glob_patterns(exc[KEY_CLUSTERS])
+        exceptions_by_field.setdefault(exc[KEY_FIELD], []).append((exc, compiled_pats))
+
+    # Pre-compile cohort matchers and index cohort sets once.
+    compiled_cohorts = [
+        (cohort[schema.KEY_NAME], cohort[KEY_SET], *_compile_cohort_match(cohort[KEY_MATCH]))
+        for cohort in cohorts
+    ]
+    cohort_sets: dict[str, Mapping[str, Any]] = {name: c_set for name, c_set, *_ in compiled_cohorts}
+
+    # Cache resolved (expected, field_source, sorted_items) by tuple(matched_cohorts).
+    resolved_cache: dict[
+        tuple[str, ...],
+        tuple[dict[str, Any], dict[str, str], tuple[tuple[str, Any], ...]],
+    ] = {}
+
+    def _resolve_expected(
+        cohort_key: tuple[str, ...],
+    ) -> tuple[dict[str, Any], dict[str, str], tuple[tuple[str, Any], ...]]:
+        cached = resolved_cache.get(cohort_key)
+        if cached is not None:
+            return cached
+        expected: dict[str, Any] = copy.deepcopy(dict(defaults))
+        field_source: dict[str, str] = {k: SOURCE_DEFAULTS for k in defaults}
+        for cname in cohort_key:
+            for key, val in cohort_sets[cname].items():
+                expected[key] = copy.deepcopy(val)
+                field_source[key] = cname
+        entry = (expected, field_source, tuple(sorted(expected.items())))
+        resolved_cache[cohort_key] = entry
+        return entry
+
     clusters = _normalize_facts_input(raw_facts)
     cluster_meta: dict[str, dict[str, Any]] = {}
     compliant: list[dict[str, Any]] = []
@@ -571,21 +647,49 @@ def diff_blueprint(
     warnings: list[str] = []
 
     for cluster_name, facts in clusters:
-        expected: dict[str, Any] = copy.deepcopy(defaults)
-        field_source: dict[str, str] = {k: SOURCE_DEFAULTS for k in defaults}
-        matched_cohorts: list[str] = []
-        for cohort in cohorts:
-            if _cohort_matches(cluster_name, facts, cohort[KEY_MATCH]):
-                cohort_name = cohort[schema.KEY_NAME]
-                matched_cohorts.append(cohort_name)
-                for key, val in cohort[KEY_SET].items():
-                    expected[key] = copy.deepcopy(val)
-                    field_source[key] = cohort_name
+        labels = _extract_labels(facts) if compiled_cohorts else {}
+        env_cached: str | None = None
+        ap_cached: bool | None = None
+        ap_loaded = False
+        regions_cached: set[str] | None = None
 
-        cluster_meta[cluster_name] = {
+        matched_cohorts: list[str] = []
+        for c_name, _c_set, env_set, ap_val, region_set, label_items, name_regexes in compiled_cohorts:
+            if env_set is not None:
+                if env_cached is None:
+                    env_cached = _extract_env(facts, labels)
+                if env_cached not in env_set:
+                    continue
+            if ap_val is not None:
+                if not ap_loaded:
+                    actual_ap = _extract_autopilot(facts)
+                    ap_cached = False if actual_ap is None else actual_ap
+                    ap_loaded = True
+                if ap_cached != ap_val:
+                    continue
+            if region_set is not None:
+                if regions_cached is None:
+                    regions_cached = _extract_region_candidates(facts)
+                if not (regions_cached & region_set):
+                    continue
+            if label_items is not None:
+                if any(labels.get(k) != v for k, v in label_items):
+                    continue
+            if name_regexes is not None:
+                if not any(rx.match(cluster_name) is not None for rx in name_regexes):
+                    continue
+            matched_cohorts.append(c_name)
+
+        expected, field_source, sorted_expected = _resolve_expected(tuple(matched_cohorts))
+
+        meta_entry: dict[str, Any] = {
             OUT_MATCHED_COHORTS: matched_cohorts,
-            OUT_EXPECTED: copy.deepcopy(expected),
+            OUT_EXPECTED: dict(expected),
         }
+        raw_loc = facts.get(MATCH_REGION) or facts.get(FACT_LOCATION_KEY)
+        if isinstance(raw_loc, str) and raw_loc.strip():
+            meta_entry[FACT_LOCATION_KEY] = raw_loc.strip()
+        cluster_meta[cluster_name] = meta_entry
 
         missing_required: set[str] = set()
         for req_field in required_fields:
@@ -601,30 +705,29 @@ def diff_blueprint(
                     schema.KEY_REASON: REASON_MISSING_REQUIRED,
                 })
 
-        for field, exp_val in sorted(expected.items()):
+        for field, exp_val in sorted_expected:
             if field in missing_required:
                 continue
             cohort_name = field_source[field]
             found, raw_actual = get_fact_value(facts, field)
-            actual = schema.normalize_for_json(raw_actual) if found else None
+            actual = _normalize_scalar_or_json(raw_actual) if found else None
 
-            matching_excs = [
-                exc
-                for exc in exceptions
-                if exc[KEY_FIELD] == field and _exception_applies_to_cluster(exc, cluster_name)
-            ]
             active_exc: Mapping[str, Any] | None = None
             expired_exc: Mapping[str, Any] | None = None
-            for exc in matching_excs:
-                if exc.get(INTERNAL_HAS_VALUE) and not schema.values_equal(
-                    actual, exc.get(KEY_VALUE)
-                ):
-                    continue
-                exp_dt = exc.get(INTERNAL_EXPIRES_DT)
-                if exp_dt is not None and evaluated_now > exp_dt:
-                    expired_exc = exc
-                elif active_exc is None:
-                    active_exc = exc
+            field_excs = exceptions_by_field.get(field)
+            if field_excs:
+                for exc, compiled_pats in field_excs:
+                    if not any(rx.match(cluster_name) is not None for rx in compiled_pats):
+                        continue
+                    if exc.get(INTERNAL_HAS_VALUE) and not schema.values_equal(
+                        actual, exc.get(KEY_VALUE)
+                    ):
+                        continue
+                    exp_dt = exc.get(INTERNAL_EXPIRES_DT)
+                    if exp_dt is not None and evaluated_now > exp_dt:
+                        expired_exc = exc
+                    elif active_exc is None:
+                        active_exc = exc
 
             if found and schema.values_equal(actual, exp_val):
                 compliant.append({
@@ -719,3 +822,93 @@ def diff_blueprint(
         OUT_UNEVALUATED: unevaluated,
         OUT_WARNINGS: warnings,
     }
+
+
+def _strip_zone_to_region(location: str) -> str:
+    match = GCP_ZONE_RE.match(location.strip())
+    return match.group(1) if match is not None else location.strip()
+
+
+def _entry_region(entry: Mapping[str, Any], clusters_meta: Mapping[str, Any]) -> str:
+    direct = entry.get(MATCH_REGION) or entry.get(FACT_LOCATION_KEY)
+    if isinstance(direct, str) and direct.strip():
+        return _strip_zone_to_region(direct)
+    cluster = str(entry.get(OUT_CLUSTER) or "").strip()
+    meta = clusters_meta.get(cluster)
+    if isinstance(meta, Mapping):
+        meta_loc = meta.get(MATCH_REGION) or meta.get(FACT_LOCATION_KEY)
+        if isinstance(meta_loc, str) and meta_loc.strip():
+            return _strip_zone_to_region(meta_loc)
+    if cluster.startswith("gke_"):
+        parts = cluster.split("_")
+        if len(parts) == 4 and parts[2]:
+            return _strip_zone_to_region(parts[2])
+    if cluster.count("/") == 2:
+        parts = cluster.split("/")
+        if parts[1]:
+            return _strip_zone_to_region(parts[1])
+    return "unknown"
+
+
+def _entry_group_key(entry: Mapping[str, Any], group_by: str, clusters_meta: Mapping[str, Any]) -> str:
+    if group_by == "field":
+        return str(entry.get(KEY_FIELD) or "unknown")
+    if group_by == "cohort":
+        return str(entry.get(OUT_COHORT) or SOURCE_DEFAULTS)
+    if group_by == "region":
+        return _entry_region(entry, clusters_meta)
+    return str(entry.get(OUT_CLUSTER) or "unknown")
+
+
+def summarize_diff(
+    report: dict[str, Any],
+    *,
+    only_drifted: bool = False,
+    limit: int | None = None,
+    group_by: str = "",
+) -> dict[str, Any]:
+    """Produce a compact summary of a `diff_blueprint` report without `compliant` or `clusters` payloads."""
+    if limit is not None and limit < 0:
+        raise schema.SchemaValidationError("limit must be >= 0")
+    norm_group = (group_by or "").strip().lower()
+    if norm_group not in ALLOWED_SUMMARIZE_GROUP_BY:
+        allowed = ", ".join(sorted(k for k in ALLOWED_SUMMARIZE_GROUP_BY if k))
+        raise schema.SchemaValidationError(f"Unsupported group_by {group_by!r}; expected one of: {allowed}")
+
+    clusters_meta = report.get(KEY_CLUSTERS) if isinstance(report.get(KEY_CLUSTERS), Mapping) else {}
+    raw_drifted = list(report.get(OUT_DRIFTED) or [])
+    truncated = False
+
+    def _slice(items: list[Any]) -> list[Any]:
+        nonlocal truncated
+        if limit is not None and len(items) > limit:
+            truncated = True
+            return items[:limit]
+        return list(items)
+
+    out: dict[str, Any] = {
+        schema.KEY_SCHEMA: report.get(schema.KEY_SCHEMA, schema.BLUEPRINT_DIFF_SCHEMA),
+        OUT_EVALUATED_AT: report.get(OUT_EVALUATED_AT, ""),
+        OUT_CLUSTERS_EVALUATED: report.get(OUT_CLUSTERS_EVALUATED, 0),
+        OUT_SUMMARY: dict(report.get(OUT_SUMMARY) or {}),
+        OUT_SUMMARIZED: True,
+        OUT_ONLY_DRIFTED: bool(only_drifted),
+        OUT_DRIFTED: _slice(raw_drifted),
+    }
+    if not only_drifted:
+        out[OUT_EXCEPTED] = _slice(list(report.get(OUT_EXCEPTED) or []))
+        out[OUT_EXPIRED_EXCEPTIONS] = _slice(list(report.get(OUT_EXPIRED_EXCEPTIONS) or []))
+        out[OUT_UNEVALUATED] = _slice(list(report.get(OUT_UNEVALUATED) or []))
+        out[OUT_WARNINGS] = _slice(list(report.get(OUT_WARNINGS) or []))
+    if limit is not None:
+        out[OUT_LIMIT] = limit
+    out[OUT_TRUNCATED] = truncated
+    if norm_group:
+        counts: dict[str, int] = {}
+        for entry in raw_drifted:
+            if isinstance(entry, Mapping):
+                key = _entry_group_key(entry, norm_group, clusters_meta)
+                counts[key] = counts.get(key, 0) + 1
+        out[OUT_GROUP_BY] = norm_group
+        out[OUT_GROUPS] = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return out

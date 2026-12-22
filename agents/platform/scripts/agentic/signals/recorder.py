@@ -7,8 +7,10 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,13 +40,27 @@ SAFE_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,252}$")
 
 DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_TIMEOUT_SECONDS = 120.0
+DEFAULT_TOTAL_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_OUTPUT_BYTES = 65536
 MAX_OUTPUT_BYTES_CEILING = 1_048_576
 DEFAULT_MAX_COMMANDS = 16
+DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 4
+DEFAULT_SNAPSHOT_COMMAND_WORKERS = 3
+DEFAULT_SNAPSHOT_DIR_MAX_FILES = 1000
+DEFAULT_SNAPSHOT_DIR_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_SNAPSHOT_DIR_TTL_SECONDS = 604800
+DEFAULT_SNAPSHOT_PRUNE_INTERVAL_SECONDS = 60.0
+STREAM_READ_CHUNK_BYTES = 8192
 MS_PER_SECOND = 1000
 EXIT_CODE_UNRUN = -1
 JSON_FILE_SUFFIX = ".json"
 ATOMIC_TMP_SUFFIX = ".tmp"
+
+_SNAPSHOT_SEM_LOCK = threading.Lock()
+_SNAPSHOT_SEM_LIMIT = DEFAULT_MAX_CONCURRENT_SNAPSHOTS
+_SNAPSHOT_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_MAX_CONCURRENT_SNAPSHOTS)
+_SNAPSHOT_PRUNE_LOCK = threading.Lock()
+_SNAPSHOT_LAST_PRUNE: dict[str, float] = {}
 
 BINARY_KUBECTL = "kubectl"
 BINARY_GCLOUD = "gcloud"
@@ -214,34 +230,150 @@ class CommandResult:
     stdout: bytes
     stderr: bytes
     timed_out: bool = False
+    truncated_early: bool = False
 
 
 CommandRunner = Callable[[list[str], float], CommandResult]
 
 
-def _default_runner(argv: list[str], timeout_seconds: float) -> CommandResult:
+def _get_snapshot_semaphore(max_concurrent_snapshots: int | None = None) -> threading.BoundedSemaphore:
+    global _SNAPSHOT_SEM_LIMIT, _SNAPSHOT_SEMAPHORE
+    with _SNAPSHOT_SEM_LOCK:
+        if max_concurrent_snapshots is not None:
+            limit = max(1, int(max_concurrent_snapshots))
+            if limit != _SNAPSHOT_SEM_LIMIT:
+                _SNAPSHOT_SEM_LIMIT = limit
+                _SNAPSHOT_SEMAPHORE = threading.BoundedSemaphore(limit)
+        return _SNAPSHOT_SEMAPHORE
+
+
+def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
     try:
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            text=False,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        return CommandResult(
-            exit_code=proc.returncode,
-            stdout=proc.stdout or b"",
-            stderr=proc.stderr or b"",
-        )
-    except subprocess.TimeoutExpired as exc:
-        partial_out = exc.stdout if isinstance(exc.stdout, bytes) else b""
-        partial_err = exc.stderr if isinstance(exc.stderr, bytes) else b""
-        return CommandResult(
-            exit_code=EXIT_CODE_UNRUN,
-            stdout=partial_out,
-            stderr=partial_err,
-            timed_out=True,
-        )
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _streaming_runner(
+    argv: list[str], timeout_seconds: float, max_output_bytes: int
+) -> CommandResult:
+    """Run argv via Popen, reading stdout up to max_output_bytes + 1 then terminating."""
+    read_cap = max(1, int(max_output_bytes)) + 1
+    err_cap = read_cap
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    truncated_early = threading.Event()
+    terminate_lock = threading.Lock()
+
+    def _stop_proc() -> None:
+        with terminate_lock:
+            _terminate_process(proc)
+
+    def _drain_stdout() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            while len(out_buf) < read_cap:
+                want = min(STREAM_READ_CHUNK_BYTES, read_cap - len(out_buf))
+                chunk = stream.read(want)
+                if not chunk:
+                    break
+                out_buf.extend(chunk)
+            if len(out_buf) >= read_cap:
+                truncated_early.set()
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+                _stop_proc()
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _drain_stderr() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(STREAM_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if len(err_buf) < err_cap:
+                    err_buf.extend(chunk[: err_cap - len(err_buf)])
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain_stdout, daemon=True)
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    timed_out = False
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        t_out.join(timeout=remaining)
+        if t_out.is_alive():
+            timed_out = True
+            _stop_proc()
+            t_out.join(timeout=0.5)
+        if not timed_out and not truncated_early.is_set():
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _stop_proc()
+        elif truncated_early.is_set():
+            _stop_proc()
+    finally:
+        if proc.poll() is None:
+            _stop_proc()
+        t_err.join(timeout=0.5)
+        t_out.join(timeout=0.2)
+
+    exit_code = EXIT_CODE_UNRUN if timed_out else (proc.returncode if proc.returncode is not None else EXIT_CODE_UNRUN)
+    return CommandResult(
+        exit_code=exit_code,
+        stdout=bytes(out_buf),
+        stderr=bytes(err_buf),
+        timed_out=timed_out,
+        truncated_early=truncated_early.is_set() and not timed_out,
+    )
+
+
+def _default_runner(argv: list[str], timeout_seconds: float) -> CommandResult:
+    return _streaming_runner(argv, timeout_seconds, MAX_OUTPUT_BYTES_CEILING)
 
 
 def _search_dirs(extra_dirs: list[Path] | tuple[Path, ...] | None = None) -> list[Path]:
@@ -296,11 +428,11 @@ def list_snapshots(
     return [seen[key] for key in sorted(seen)]
 
 
-def load_snapshot_spec(
+def resolve_snapshot_spec_path(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
-) -> dict[str, Any]:
-    """Load a snapshot spec YAML by bare name or explicit file path."""
+) -> Path:
+    """Resolve a snapshot spec bare name or explicit file path to its YAML file."""
     candidate = (name_or_path or "").strip()
     if not candidate:
         raise SnapshotError("snapshot spec name is required")
@@ -308,18 +440,31 @@ def load_snapshot_spec(
         path = Path(candidate)
         if not path.is_file():
             raise SnapshotError(f"snapshot spec file not found: {candidate}")
-        spec = _read_spec_file(path)
-        spec.setdefault("name", path.stem)
-        return spec
+        return path
     if not SPEC_NAME_RE.match(candidate):
         raise SnapshotError(f"invalid snapshot spec name: {candidate!r}")
     for directory in _search_dirs(extra_dirs):
         path = directory / f"{candidate}{YAML_SUFFIX}"
         if path.is_file():
-            spec = _read_spec_file(path)
-            spec.setdefault("name", candidate)
-            return spec
+            return path
     raise SnapshotError(f"unknown snapshot spec: {candidate!r}")
+
+
+def load_snapshot_spec(
+    name_or_path: str,
+    extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+) -> dict[str, Any]:
+    """Load a snapshot spec YAML by bare name or explicit file path."""
+    path = resolve_snapshot_spec_path(name_or_path, extra_dirs=extra_dirs)
+    candidate = (name_or_path or "").strip()
+    spec = _read_spec_file(path)
+    default_name = (
+        path.stem
+        if ("/" in candidate or "\\" in candidate or candidate.endswith(YAML_SUFFIX))
+        else candidate
+    )
+    spec.setdefault("name", default_name)
+    return spec
 
 
 def _flag_name_and_value(token: str, following: str | None) -> tuple[str, str | None, bool]:
@@ -540,7 +685,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=False)
+            json.dump(payload, handle, separators=(",", ":"), sort_keys=False)
             handle.write("\n")
         os.replace(tmp_name, path)
     except Exception:
@@ -551,6 +696,168 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def prune_snapshot_dir(
+    snapshot_dir: str | Path,
+    *,
+    max_files: int = DEFAULT_SNAPSHOT_DIR_MAX_FILES,
+    max_bytes: int = DEFAULT_SNAPSHOT_DIR_MAX_BYTES,
+    ttl_seconds: float = DEFAULT_SNAPSHOT_DIR_TTL_SECONDS,
+    now: float | None = None,
+) -> int:
+    """Remove expired or excess snapshot JSON files from snapshot_dir, oldest first."""
+    directory = Path(snapshot_dir)
+    if not directory.is_dir():
+        return 0
+    current = time.time() if now is None else float(now)
+    entries: list[tuple[float, int, Path]] = []
+    try:
+        for child in directory.iterdir():
+            if not child.name.endswith(JSON_FILE_SUFFIX) or child.is_symlink():
+                continue
+            try:
+                st = child.stat()
+            except OSError:
+                continue
+            entries.append((float(st.st_mtime), int(st.st_size), child))
+    except OSError:
+        return 0
+
+    removed = 0
+    kept: list[tuple[float, int, Path]] = []
+    for mtime, size, path in entries:
+        if ttl_seconds > 0 and (current - mtime) > ttl_seconds:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        else:
+            kept.append((mtime, size, path))
+
+    kept.sort(key=lambda item: item[0])
+    total_bytes = sum(item[1] for item in kept)
+    idx = 0
+    while idx < len(kept) and (
+        (max_files > 0 and (len(kept) - idx) > max_files)
+        or (max_bytes > 0 and total_bytes > max_bytes)
+    ):
+        _, size, path = kept[idx]
+        idx += 1
+        try:
+            path.unlink()
+            removed += 1
+            total_bytes -= size
+        except OSError:
+            total_bytes -= size
+    return removed
+
+
+def _maybe_prune_snapshot_dir(directory: Path) -> None:
+    key = str(directory.resolve())
+    mono = time.monotonic()
+    with _SNAPSHOT_PRUNE_LOCK:
+        last = _SNAPSHOT_LAST_PRUNE.get(key)
+        if last is not None and (mono - last) < DEFAULT_SNAPSHOT_PRUNE_INTERVAL_SECONDS:
+            return
+        if len(_SNAPSHOT_LAST_PRUNE) >= 512:
+            _SNAPSHOT_LAST_PRUNE.clear()
+        _SNAPSHOT_LAST_PRUNE[key] = mono
+    try:
+        prune_snapshot_dir(directory)
+    except OSError:
+        pass
+
+
+def _execute_snapshot_item(
+    entry: dict[str, Any],
+    item_name: str,
+    rendered: list[str],
+    item_timeout: float,
+    item_max_bytes: int,
+    overall_deadline: float | None,
+    total_timeout_seconds: float,
+    runner: CommandRunner | None,
+) -> dict[str, Any]:
+    effective_timeout = item_timeout
+    if overall_deadline is not None:
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "name": item_name,
+                "command": rendered,
+                "status": SNAPSHOT_STATUS_TIMEOUT,
+                "exit_code": EXIT_CODE_UNRUN,
+                "duration_ms": 0,
+                "stdout_sha256": sha256_hex(b""),
+                "truncated": False,
+                "content": "",
+                "error": f"snapshot total timeout ({total_timeout_seconds}s) exceeded",
+            }
+        effective_timeout = max(0.05, min(item_timeout, remaining))
+
+    started = time.monotonic()
+    try:
+        if runner is not None:
+            result = runner(rendered, effective_timeout)
+        else:
+            result = _streaming_runner(rendered, effective_timeout, item_max_bytes)
+    except FileNotFoundError:
+        duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
+        return {
+            "name": item_name,
+            "command": rendered,
+            "status": SNAPSHOT_STATUS_ERROR,
+            "exit_code": EXIT_CODE_UNRUN,
+            "duration_ms": duration_ms,
+            "stdout_sha256": sha256_hex(b""),
+            "truncated": False,
+            "content": "",
+            "error": f"binary not found: {rendered[0]}",
+        }
+    duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
+    raw_stdout = result.stdout or b""
+    digest = sha256_hex(raw_stdout)
+    truncated = len(raw_stdout) > item_max_bytes or bool(result.truncated_early)
+    kept_bytes = raw_stdout[:item_max_bytes] if len(raw_stdout) > item_max_bytes else raw_stdout
+    text_out = kept_bytes.decode("utf-8", errors="replace")
+    stderr_text = (result.stderr or b"")[:item_max_bytes].decode(
+        "utf-8", errors="replace"
+    ).strip()
+    if result.timed_out:
+        status = SNAPSHOT_STATUS_TIMEOUT
+        error_msg = stderr_text or f"command timed out after {effective_timeout}s"
+        content: Any = text_out
+    elif result.truncated_early or (truncated and result.exit_code == 0):
+        status = SNAPSHOT_STATUS_TRUNCATED
+        error_msg = f"stdout truncated at {item_max_bytes} bytes"
+        content = text_out
+    elif result.exit_code != 0:
+        status = SNAPSHOT_STATUS_ERROR
+        error_msg = stderr_text or f"command exited with status {result.exit_code}"
+        content = text_out
+    else:
+        status = SNAPSHOT_STATUS_OK
+        error_msg = ""
+        if entry.get("parse_json") and text_out.strip():
+            try:
+                content = json.loads(text_out)
+            except json.JSONDecodeError:
+                content = text_out
+        else:
+            content = text_out
+    return {
+        "name": item_name,
+        "command": rendered,
+        "status": status,
+        "exit_code": int(result.exit_code),
+        "duration_ms": duration_ms,
+        "stdout_sha256": digest,
+        "truncated": truncated,
+        "content": content,
+        "error": error_msg,
+    }
+
+
 def capture_snapshot(
     spec_name_or_path: str,
     target: dict[str, Any],
@@ -558,7 +865,11 @@ def capture_snapshot(
     signal_id: str = "",
     context: str = "",
     timeout_seconds: float | None = None,
+    total_timeout_seconds: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     max_output_bytes: int | None = None,
+    max_concurrent_snapshots: int | None = None,
+    semaphore: threading.Semaphore | None = None,
+    spec: dict[str, Any] | None = None,
     output_path: str | Path | None = None,
     snapshot_dir: str | Path | None = None,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
@@ -568,64 +879,84 @@ def capture_snapshot(
     """Execute a declarative read-only snapshot spec and return kube-agents.snapshot/v1."""
     if not isinstance(target, dict):
         raise SnapshotError("target must be a JSON object")
-    spec = load_snapshot_spec(spec_name_or_path, extra_dirs=extra_dirs)
-    spec_name = str(spec.get("name", spec_name_or_path))
+    loaded_spec = (
+        spec if spec is not None else load_snapshot_spec(spec_name_or_path, extra_dirs=extra_dirs)
+    )
+    spec_name = str(loaded_spec.get("name", spec_name_or_path))
     clean_target = normalize_snapshot_target(target)
     stamp = captured_at or utc_now_iso()
     snapshot_id = compute_snapshot_id(spec_name, signal_id, stamp, clean_target)
 
-    base_timeout = float(
-        spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
-        if timeout_seconds is None
-        else timeout_seconds
-    )
-    base_timeout = max(1.0, min(base_timeout, MAX_TIMEOUT_SECONDS))
-    base_max_bytes = int(
-        spec.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
-        if max_output_bytes is None
-        else max_output_bytes
-    )
-    base_max_bytes = max(1, min(base_max_bytes, MAX_OUTPUT_BYTES_CEILING))
-    exec_fn = runner or _default_runner
+    sem = semaphore if semaphore is not None else _get_snapshot_semaphore(max_concurrent_snapshots)
+    if not sem.acquire(blocking=False):
+        return {
+            "schema": SNAPSHOT_SCHEMA,
+            "snapshot_id": snapshot_id,
+            "spec_name": spec_name,
+            "captured_at": stamp,
+            "signal_id": signal_id,
+            "target": clean_target,
+            "status": SNAPSHOT_STATUS_SKIPPED,
+            "reason": "snapshot concurrency limit reached",
+            "items": [_skipped_item("snapshot", "snapshot concurrency limit reached")],
+        }
 
-    items: list[dict[str, Any]] = []
-    commands = spec.get("commands", [])[:DEFAULT_MAX_COMMANDS]
-    for entry in commands:
-        if not isinstance(entry, dict):
-            continue
-        item_name = str(entry.get("name", "unnamed"))
-        required = entry.get("require") or []
-        missing = [field for field in required if not clean_target.get(str(field))]
-        if missing:
-            items.append(
-                _skipped_item(
+    try:
+        base_timeout = float(
+            loaded_spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        base_timeout = max(0.1, min(base_timeout, MAX_TIMEOUT_SECONDS))
+        base_max_bytes = int(
+            loaded_spec.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+            if max_output_bytes is None
+            else max_output_bytes
+        )
+        base_max_bytes = max(1, min(base_max_bytes, MAX_OUTPUT_BYTES_CEILING))
+        overall_deadline = (
+            time.monotonic() + float(total_timeout_seconds)
+            if total_timeout_seconds and float(total_timeout_seconds) > 0
+            else None
+        )
+
+        commands = [
+            entry for entry in loaded_spec.get("commands", [])[:DEFAULT_MAX_COMMANDS]
+            if isinstance(entry, dict)
+        ]
+        ordered_items: list[dict[str, Any] | None] = [None] * len(commands)
+        runnable: list[tuple[int, dict[str, Any], str, list[str], float, int]] = []
+        clean_context = context.strip()
+
+        for idx, entry in enumerate(commands):
+            item_name = str(entry.get("name", "unnamed"))
+            required = entry.get("require") or []
+            missing = [field for field in required if not clean_target.get(str(field))]
+            if missing:
+                ordered_items[idx] = _skipped_item(
                     item_name,
                     f"missing required target field(s): {', '.join(str(m) for m in missing)}",
                 )
-            )
-            continue
-        require_absent = entry.get("require_absent") or []
-        present = [field for field in require_absent if clean_target.get(str(field))]
-        if present:
-            items.append(
-                _skipped_item(
+                continue
+            require_absent = entry.get("require_absent") or []
+            present = [field for field in require_absent if clean_target.get(str(field))]
+            if present:
+                ordered_items[idx] = _skipped_item(
                     item_name,
                     f"skipped because target field(s) present: {', '.join(str(p) for p in present)}",
                 )
-            )
-            continue
-        template_argv = entry.get("argv")
-        if not isinstance(template_argv, list) or not template_argv:
-            items.append(_skipped_item(item_name, "command entry has empty argv"))
-            continue
-        rendered, render_err = _render_argv(template_argv, clean_target, context.strip())
-        if render_err or rendered is None:
-            items.append(_skipped_item(item_name, render_err))
-            continue
-        refusal = validate_command(rendered)
-        if refusal is not None:
-            items.append(
-                {
+                continue
+            template_argv = entry.get("argv")
+            if not isinstance(template_argv, list) or not template_argv:
+                ordered_items[idx] = _skipped_item(item_name, "command entry has empty argv")
+                continue
+            rendered, render_err = _render_argv(template_argv, clean_target, clean_context)
+            if render_err or rendered is None:
+                ordered_items[idx] = _skipped_item(item_name, render_err)
+                continue
+            refusal = validate_command(rendered)
+            if refusal is not None:
+                ordered_items[idx] = {
                     "name": item_name,
                     "command": rendered,
                     "status": SNAPSHOT_STATUS_ERROR,
@@ -636,90 +967,105 @@ def capture_snapshot(
                     "content": "",
                     "error": f"policy refused: {refusal}",
                 }
+                continue
+            item_timeout = min(
+                float(entry.get("timeout_seconds", base_timeout)), MAX_TIMEOUT_SECONDS
             )
-            continue
-        item_timeout = min(
-            float(entry.get("timeout_seconds", base_timeout)), MAX_TIMEOUT_SECONDS
-        )
-        item_max_bytes = min(
-            int(entry.get("max_output_bytes", base_max_bytes)), MAX_OUTPUT_BYTES_CEILING
-        )
-        started = time.monotonic()
-        try:
-            result = exec_fn(rendered, item_timeout)
-        except FileNotFoundError:
-            duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
-            items.append(
-                {
-                    "name": item_name,
-                    "command": rendered,
-                    "status": SNAPSHOT_STATUS_ERROR,
-                    "exit_code": EXIT_CODE_UNRUN,
-                    "duration_ms": duration_ms,
-                    "stdout_sha256": sha256_hex(b""),
-                    "truncated": False,
-                    "content": "",
-                    "error": f"binary not found: {rendered[0]}",
-                }
+            item_max_bytes = min(
+                int(entry.get("max_output_bytes", base_max_bytes)), MAX_OUTPUT_BYTES_CEILING
             )
-            continue
-        duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
-        raw_stdout = result.stdout or b""
-        digest = sha256_hex(raw_stdout)
-        truncated = len(raw_stdout) > item_max_bytes
-        kept_bytes = raw_stdout[:item_max_bytes] if truncated else raw_stdout
-        text_out = kept_bytes.decode("utf-8", errors="replace")
-        stderr_text = (result.stderr or b"")[:item_max_bytes].decode(
-            "utf-8", errors="replace"
-        ).strip()
-        if result.timed_out:
-            status = SNAPSHOT_STATUS_TIMEOUT
-            error_msg = stderr_text or f"command timed out after {item_timeout}s"
-            content: Any = text_out
-        elif result.exit_code != 0:
-            status = SNAPSHOT_STATUS_ERROR
-            error_msg = stderr_text or f"command exited with status {result.exit_code}"
-            content = text_out
-        elif truncated:
-            status = SNAPSHOT_STATUS_TRUNCATED
-            error_msg = f"stdout truncated at {item_max_bytes} bytes"
-            content = text_out
-        else:
-            status = SNAPSHOT_STATUS_OK
-            error_msg = ""
-            if entry.get("parse_json") and text_out.strip():
-                try:
-                    content = json.loads(text_out)
-                except json.JSONDecodeError:
-                    content = text_out
-            else:
-                content = text_out
-        items.append(
-            {
-                "name": item_name,
-                "command": rendered,
-                "status": status,
-                "exit_code": int(result.exit_code),
-                "duration_ms": duration_ms,
-                "stdout_sha256": digest,
-                "truncated": truncated,
-                "content": content,
-                "error": error_msg,
-            }
-        )
+            runnable.append((idx, entry, item_name, rendered, item_timeout, item_max_bytes))
 
-    snapshot = {
-        "schema": SNAPSHOT_SCHEMA,
-        "snapshot_id": snapshot_id,
-        "spec_name": spec_name,
-        "captured_at": stamp,
-        "signal_id": signal_id,
-        "target": clean_target,
-        "items": items,
-    }
-    if output_path is not None and str(output_path).strip():
-        _atomic_write_json(Path(output_path), snapshot)
-    elif snapshot_dir is not None and str(snapshot_dir).strip():
-        dest = Path(snapshot_dir) / f"{snapshot_id}{JSON_FILE_SUFFIX}"
-        _atomic_write_json(dest, snapshot)
-    return snapshot
+        if len(runnable) == 1:
+            idx, entry, item_name, rendered, item_timeout, item_max_bytes = runnable[0]
+            ordered_items[idx] = _execute_snapshot_item(
+                entry,
+                item_name,
+                rendered,
+                item_timeout,
+                item_max_bytes,
+                overall_deadline,
+                total_timeout_seconds,
+                runner,
+            )
+        elif len(runnable) > 1:
+            workers = min(DEFAULT_SNAPSHOT_COMMAND_WORKERS, len(runnable))
+            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="snap-cmd")
+            timed_out_any = False
+            try:
+                future_map = {}
+                for task in runnable:
+                    idx, entry, item_name, rendered, item_timeout, item_max_bytes = task
+                    fut = executor.submit(
+                        _execute_snapshot_item,
+                        entry,
+                        item_name,
+                        rendered,
+                        item_timeout,
+                        item_max_bytes,
+                        overall_deadline,
+                        total_timeout_seconds,
+                        runner,
+                    )
+                    future_map[fut] = (idx, item_name, rendered)
+                wait_timeout = (
+                    max(0.0, overall_deadline - time.monotonic())
+                    if overall_deadline is not None
+                    else None
+                )
+                done, not_done = futures_wait(future_map.keys(), timeout=wait_timeout)
+                for fut in done:
+                    idx, item_name, rendered = future_map[fut]
+                    try:
+                        ordered_items[idx] = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        ordered_items[idx] = {
+                            "name": item_name,
+                            "command": rendered,
+                            "status": SNAPSHOT_STATUS_ERROR,
+                            "exit_code": EXIT_CODE_UNRUN,
+                            "duration_ms": 0,
+                            "stdout_sha256": sha256_hex(b""),
+                            "truncated": False,
+                            "content": "",
+                            "error": str(exc),
+                        }
+                if not_done:
+                    timed_out_any = True
+                    for fut in not_done:
+                        fut.cancel()
+                        idx, item_name, rendered = future_map[fut]
+                        ordered_items[idx] = {
+                            "name": item_name,
+                            "command": rendered,
+                            "status": SNAPSHOT_STATUS_TIMEOUT,
+                            "exit_code": EXIT_CODE_UNRUN,
+                            "duration_ms": int(max(0.0, float(total_timeout_seconds)) * MS_PER_SECOND),
+                            "stdout_sha256": sha256_hex(b""),
+                            "truncated": False,
+                            "content": "",
+                            "error": f"snapshot total timeout ({total_timeout_seconds}s) exceeded",
+                        }
+            finally:
+                executor.shutdown(wait=not timed_out_any, cancel_futures=True)
+
+        items = [item for item in ordered_items if item is not None]
+        snapshot = {
+            "schema": SNAPSHOT_SCHEMA,
+            "snapshot_id": snapshot_id,
+            "spec_name": spec_name,
+            "captured_at": stamp,
+            "signal_id": signal_id,
+            "target": clean_target,
+            "items": items,
+        }
+        if output_path is not None and str(output_path).strip():
+            _atomic_write_json(Path(output_path), snapshot)
+        elif snapshot_dir is not None and str(snapshot_dir).strip():
+            snap_dir = Path(snapshot_dir)
+            dest = snap_dir / f"{snapshot_id}{JSON_FILE_SUFFIX}"
+            _atomic_write_json(dest, snapshot)
+            _maybe_prune_snapshot_dir(snap_dir)
+        return snapshot
+    finally:
+        sem.release()

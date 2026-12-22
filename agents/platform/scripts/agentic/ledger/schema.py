@@ -69,6 +69,7 @@ DIGEST_PREFIX_LEN = 16
 DAYS_PER_MONTH = 30.0
 MIN_WINDOW_DAYS = 1
 MAX_WINDOW_DAYS = 3650
+MAX_RAW_WINDOW_DAYS = 90
 USD_ROUND_DIGITS = 2
 COST_ROUND_DIGITS = 4
 RATE_ROUND_DIGITS = 4
@@ -197,11 +198,23 @@ def _normalize_scope(raw_scope: Any) -> dict[str, Any]:
         return {"clusters": [], "namespaces": [], "repo": ""}
     if not isinstance(raw_scope, dict):
         raise ValidationError("scope must be an object")
-    return {
+    scope: dict[str, Any] = {
         "clusters": _require_str_list(raw_scope.get("clusters"), "scope.clusters"),
         "namespaces": _require_str_list(raw_scope.get("namespaces"), "scope.namespaces"),
         "repo": _require_str(raw_scope.get("repo", ""), "scope.repo", max_len=MAX_ID_LEN),
     }
+    if "cluster_count" in raw_scope and raw_scope["cluster_count"] is not None:
+        scope["cluster_count"] = _require_non_negative_int(
+            raw_scope["cluster_count"], "scope.cluster_count"
+        )
+    if "cohort" in raw_scope and raw_scope["cohort"] is not None:
+        scope["cohort"] = _require_str(raw_scope["cohort"], "scope.cohort", max_len=MAX_ID_LEN)
+    if "clusters_truncated" in raw_scope and raw_scope["clusters_truncated"] is not None:
+        truncated = raw_scope["clusters_truncated"]
+        if not isinstance(truncated, bool):
+            raise ValidationError("scope.clusters_truncated must be a boolean")
+        scope["clusters_truncated"] = truncated
+    return scope
 
 
 def _normalize_receipts(raw_receipts: Any) -> list[dict[str, Any]]:
@@ -428,6 +441,10 @@ def validate_and_normalize_outcome(raw: Any) -> dict[str, Any]:
         normalized["finding_ids"] = _require_str_list(
             raw["finding_ids"], "finding_ids", max_len=MAX_ID_LEN
         )
+    if "session_id" in raw and raw["session_id"] is not None:
+        normalized["session_id"] = _require_str(
+            raw["session_id"], "session_id", max_len=MAX_ID_LEN
+        )
     return normalized
 
 
@@ -450,4 +467,6 @@ def merge_lifecycle_update(existing: dict[str, Any], raw_update: dict[str, Any])
     for field_name in ("command_receipts", "evidence_refs", "finding_ids"):
         if field_name not in raw_update and field_name in existing:
             merged[field_name] = list(existing[field_name])
+    if "session_id" not in raw_update and "session_id" in existing:
+        merged["session_id"] = existing["session_id"]
     return merged

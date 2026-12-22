@@ -35,13 +35,14 @@ CODE_FILE_PREFIX = "@"
 STDIN_SENTINEL = "-"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_TIMEOUT_SECONDS = 60.0
-DEFAULT_MAX_OUTPUT_BYTES = 1_048_576
+DEFAULT_MAX_OUTPUT_BYTES = 262_144
+MAX_OUTPUT_BYTES = 16_777_216
 MIN_MAX_OUTPUT_BYTES = 256
 MAX_CODE_BYTES = 131_072
 MAX_INPUT_BYTES = 16_777_216
 MAX_AST_NODES = 5000
 MAX_AST_DEPTH = 40
-CHILD_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
+CHILD_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 CHILD_NOFILE_LIMIT = 32
 CHILD_FSIZE_LIMIT = 0
 CHILD_CPU_PAD_SECONDS = 1
@@ -579,6 +580,11 @@ def load_code_arg(code_arg: str) -> str:
         file_path = Path(code_arg[len(CODE_FILE_PREFIX) :])
         if not file_path.is_file():
             raise InvalidQueryError(f"Analysis code file not found: {file_path}")
+        try:
+            if file_path.stat().st_size > MAX_CODE_BYTES:
+                raise InvalidQueryError(f"Analysis code file exceeds {MAX_CODE_BYTES} bytes")
+        except OSError as exc:
+            raise InvalidQueryError(f"Unable to read analysis code file: {exc}") from exc
         raw = file_path.read_bytes()
         if len(raw) > MAX_CODE_BYTES:
             raise InvalidQueryError(f"Analysis code file exceeds {MAX_CODE_BYTES} bytes")
@@ -596,7 +602,13 @@ def load_input_arg(input_arg: str) -> Any:
         file_path = Path(input_arg)
         if not file_path.is_file():
             raise InvalidQueryError(f"Input JSON file not found: {input_arg}")
-        raw_bytes = file_path.read_bytes()
+        try:
+            if file_path.stat().st_size > MAX_INPUT_BYTES:
+                raise InvalidQueryError(f"Input JSON exceeds {MAX_INPUT_BYTES} bytes")
+        except OSError as exc:
+            raise InvalidQueryError(f"Unable to read input JSON file: {exc}") from exc
+        with file_path.open("rb") as handle:
+            raw_bytes = handle.read(MAX_INPUT_BYTES + 1)
     if len(raw_bytes) > MAX_INPUT_BYTES:
         raise InvalidQueryError(f"Input JSON exceeds {MAX_INPUT_BYTES} bytes")
     try:

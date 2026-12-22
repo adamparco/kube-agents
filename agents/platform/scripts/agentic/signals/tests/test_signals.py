@@ -547,6 +547,7 @@ class StormControlTests(unittest.TestCase):
             # Re-firing after resolved dispatches again
             d5 = s2.evaluate(self._sig("ep-1", state="firing"), now=t0 + 200)
             self.assertEqual(d5.decision, DECISION_DISPATCH)
+            s2.close()
 
     def test_critical_only_folds_into_critical(self) -> None:
         storm = StormController(None, StormConfig(fold_window_seconds=600, budget_per_hour=100))
@@ -613,6 +614,7 @@ class StormControlTests(unittest.TestCase):
                 self.assertIn("USING", " ".join(str(r) for r in plan2).upper())
             finally:
                 conn.close()
+                storm.close()
 
 
 class RecorderTests(unittest.TestCase):
@@ -1011,6 +1013,502 @@ class EnvelopeAndServerTests(unittest.TestCase):
             self.assertIsNotNone(res["snapshot"])
             self.assertTrue(Path(res["signal"]["snapshot_ref"]).is_file())
             storm.close()
+
+
+class ScalePhase2Tests(unittest.TestCase):
+    """Scale Phase 2 tests: persistent SQLite, batching, correlation, budgets, pruning, caching, recorder."""
+
+    def _sig(
+        self,
+        dedupe_id: str,
+        *,
+        state: str = "firing",
+        severity: str = "warning",
+        source: str = "am",
+        cluster: str = "prod-a",
+        location: str = "us-central1-a",
+        namespace: str = "kube-system",
+        workload: str = "",
+        reason: str = "",
+        kind: str = "alert",
+        owner_team: str = "",
+        owner_source: str = "none",
+    ) -> dict[str, object]:
+        sig = normalize_payload(
+            load_adapter("generic"),
+            {
+                "id": dedupe_id,
+                "kind": kind,
+                "state": state,
+                "severity": severity,
+                "reason": reason,
+                "title": f"alert {dedupe_id}",
+                "cluster": cluster,
+                "location": location,
+                "namespace": namespace,
+                "workload": workload or dedupe_id,
+            },
+            source=source,
+        )[0]
+        sig["owner"] = {
+            "team": owner_team,
+            "channel": "",
+            "contacts": [owner_team] if owner_team else [],
+            "source": owner_source,
+        }
+        return sig
+
+    def test_persistent_connection_pragmas_and_reopen_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storm = StormController(tmp)
+            try:
+                conn1 = storm._conn
+                assert conn1 is not None
+                self.assertEqual(str(conn1.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+                self.assertEqual(int(conn1.execute("PRAGMA synchronous").fetchone()[0]), 1)
+                self.assertEqual(int(conn1.execute("PRAGMA temp_store").fetchone()[0]), 2)
+                self.assertEqual(int(conn1.execute("PRAGMA journal_size_limit").fetchone()[0]), 67_108_864)
+
+                with mock.patch.object(storm, "_open_connection", wraps=storm._open_connection) as open_spy:
+                    storm.evaluate(self._sig("p1"), now=1_700_000_000.0)
+                    storm.evaluate(self._sig("p2"), now=1_700_000_001.0)
+                    self.assertEqual(open_spy.call_count, 0)
+                self.assertIs(storm._conn, conn1)
+
+                # Simulate transient OperationalError requiring reopen.
+                calls = {"n": 0}
+                def flaky(conn: sqlite3.Connection) -> int:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise sqlite3.OperationalError("simulated disconnect")
+                    return int(conn.execute("SELECT 1").fetchone()[0])
+
+                with storm._lock:
+                    val = storm._run_with_conn_locked(flaky)
+                self.assertEqual(val, 1)
+                self.assertEqual(calls["n"], 2)
+                self.assertIsNot(storm._conn, conn1)
+            finally:
+                storm.close()
+
+    def test_buffered_stats_and_zero_writes_for_filtered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            storm = StormController(tmp, StormConfig(platform_only=True, budget_per_hour=500, per_cluster_budget_per_hour=500, fleet_budget_per_hour=0))
+            try:
+                assert storm.db_path is not None
+                ro = sqlite3.connect(str(storm.db_path))
+                try:
+                    ver_before = int(ro.execute("PRAGMA data_version").fetchone()[0])
+                    # Send 60 filtered signals; must perform zero SQLite writes even past 50.
+                    filtered_sigs = [
+                        self._sig(
+                            f"app-{i}",
+                            namespace="payments",
+                            severity="warning",
+                            owner_team="payments",
+                            owner_source="label",
+                        )
+                        for i in range(60)
+                    ]
+                    decs = storm.evaluate_batch(filtered_sigs, now=1_700_000_000.0)
+                    self.assertTrue(all(d.decision == DECISION_FILTERED for d in decs))
+                    ver_after = int(ro.execute("PRAGMA data_version").fetchone()[0])
+                    self.assertEqual(ver_before, ver_after)
+                    self.assertEqual(ro.execute("SELECT COUNT(*) FROM stats").fetchone()[0], 0)
+
+                    # stats() flushes buffered increments.
+                    st = storm.stats()
+                    self.assertEqual(st["total"], 60)
+                    self.assertEqual(st["decisions"][DECISION_FILTERED], 60)
+                finally:
+                    ro.close()
+
+                # Non-filtered batch of 50 auto-flushes stats into SQLite.
+                ok_sigs = [self._sig(f"sys-{i}", namespace="kube-system") for i in range(50)]
+                storm.evaluate_batch(ok_sigs, now=1_700_000_010.0)
+                check = sqlite3.connect(str(storm.db_path))
+                try:
+                    row = check.execute("SELECT metric_value FROM stats WHERE metric_key = 'total'").fetchone()
+                    self.assertEqual(int(row[0]), 110)
+                finally:
+                    check.close()
+            finally:
+                storm.close()
+
+    def test_legacy_schema_migration_and_batch_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "storm_state.db"
+            conn = sqlite3.connect(str(db))
+            conn.executescript(
+                """
+                CREATE TABLE episodes (
+                    episode_key TEXT PRIMARY KEY, signal_id TEXT NOT NULL, source TEXT NOT NULL,
+                    kind TEXT NOT NULL, adapter TEXT NOT NULL, state TEXT NOT NULL,
+                    severity TEXT NOT NULL, fold_key TEXT NOT NULL, parent_episode_key TEXT NOT NULL,
+                    title TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+                    resolved_at REAL, count INTEGER NOT NULL, folded_count INTEGER NOT NULL
+                );
+                CREATE TABLE source_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, ts REAL NOT NULL
+                );
+                CREATE TABLE stats (metric_key TEXT PRIMARY KEY, metric_value INTEGER NOT NULL);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            storm = StormController(tmp, StormConfig(platform_only=True))
+            try:
+                cols = {r[1] for r in storm._conn.execute("PRAGMA table_info(episodes)").fetchall()}  # type: ignore[union-attr]
+                self.assertTrue({"incident_key", "affected_clusters_json", "affected_cluster_count", "session_id", "cluster"}.issubset(cols))
+                se_cols = {r[1] for r in storm._conn.execute("PRAGMA table_info(source_events)").fetchall()}  # type: ignore[union-attr]
+                self.assertIn("cluster", se_cols)
+
+                batch = [
+                    self._sig("f1", namespace="payments", severity="warning", owner_team="app", owner_source="label"),
+                    self._sig("k1", namespace="kube-system"),
+                    self._sig("k1", namespace="kube-system"),
+                ]
+                res = storm.evaluate_batch(batch, now=1_700_000_000.0)
+                self.assertEqual([r.decision for r in res], [DECISION_FILTERED, DECISION_DISPATCH, DECISION_DEDUPED])
+            finally:
+                storm.close()
+
+    def test_cross_cluster_incident_correlation(self) -> None:
+        from agentic.signals.schema import compute_incident_key, location_to_region
+
+        self.assertEqual(location_to_region("us-central1-a"), "us-central1")
+        self.assertEqual(location_to_region("us-central1"), "us-central1")
+        self.assertEqual(location_to_region(""), "fleet")
+        self.assertEqual(
+            compute_incident_key("am", "alert", {"location": "europe-west4-b"}, "NodeNotReady"),
+            "am/alert/europe-west4/NodeNotReady",
+        )
+
+        storm = StormController(None, StormConfig(budget_per_hour=500, fleet_budget_per_hour=0))
+        try:
+            t0 = 1_700_000_000.0
+            # First 2 distinct clusters behave identically (both dispatch).
+            s1 = self._sig("n1", cluster="c1", location="us-central1-a", reason="NodeNotReady")
+            s2 = self._sig("n2", cluster="c2", location="us-central1-b", reason="NodeNotReady")
+            self.assertEqual(storm.evaluate(s1, now=t0).decision, DECISION_DISPATCH)
+            self.assertEqual(storm.evaluate(s2, now=t0 + 1).decision, DECISION_DISPATCH)
+
+            # 3rd..25th distinct clusters fold into parent s1; sample capped at 20.
+            for i in range(3, 26):
+                zone = ("a", "b", "c")[i % 3]
+                si = self._sig(f"n{i}", cluster=f"c{i}", location=f"us-central1-{zone}", reason="NodeNotReady")
+                dec = storm.evaluate(si, now=t0 + i)
+                self.assertEqual(dec.decision, DECISION_FOLDED)
+                self.assertEqual(dec.parent_episode_key, s1["episode_key"])
+                self.assertEqual(dec.affected_cluster_count, i)
+                self.assertLessEqual(len(dec.affected_clusters), 20)
+
+            parent = storm.get_episode(str(s1["episode_key"]))
+            assert parent is not None
+            self.assertEqual(parent["affected_cluster_count"], 25)
+            self.assertEqual(len(parent["affected_clusters"]), 20)
+
+            # Critical alert must NOT fold into warning parent.
+            crit = self._sig("crit-1", cluster="c99", location="us-central1-a", reason="NodeNotReady", severity="critical")
+            self.assertEqual(storm.evaluate(crit, now=t0 + 30).decision, DECISION_DISPATCH)
+        finally:
+            storm.close()
+
+    def test_folded_child_resolve_suppressed_and_resolved_budget(self) -> None:
+        storm = StormController(
+            None,
+            StormConfig(
+                fold_window_seconds=600,
+                budget_per_hour=100,
+                per_cluster_budget_per_hour=100,
+                fleet_budget_per_hour=0,
+                resolved_budget_per_hour=2,
+                fleet_resolved_budget_per_hour=3,
+            ),
+        )
+        try:
+            t0 = 1_700_000_000.0
+            p = self._sig("p", workload="same", source="s1")
+            ch = self._sig("ch", workload="same", source="s1")
+            self.assertEqual(storm.evaluate(p, now=t0).decision, DECISION_DISPATCH)
+            self.assertEqual(storm.evaluate(ch, now=t0 + 1).decision, DECISION_FOLDED)
+
+            # Resolving folded child is suppressed and decrements parent folded_count.
+            r_ch = storm.evaluate(self._sig("ch", workload="same", source="s1", state="resolved"), now=t0 + 2)
+            self.assertEqual(r_ch.decision, DECISION_DEDUPED)
+            parent_row = storm.get_episode(str(p["episode_key"]))
+            assert parent_row is not None
+            self.assertEqual(parent_row["folded_count"], 0)
+
+            # Resolving parent succeeds (1/2 for s1, 1/3 fleet).
+            r_p = storm.evaluate(self._sig("p", workload="same", source="s1", state="resolved"), now=t0 + 3)
+            self.assertEqual(r_p.decision, DECISION_RESOLVED_UPDATE)
+
+            # 2nd parent resolve for s1 succeeds (2/2 for s1, 2/3 fleet).
+            p2 = self._sig("p2", workload="w2", source="s1")
+            self.assertEqual(storm.evaluate(p2, now=t0 + 4).decision, DECISION_DISPATCH)
+            self.assertEqual(storm.evaluate(self._sig("p2", workload="w2", source="s1", state="resolved"), now=t0 + 5).decision, DECISION_RESOLVED_UPDATE)
+
+            # 3rd parent resolve for s1 is rate-limited by per-source resolved budget (2).
+            p3 = self._sig("p3", workload="w3", source="s1")
+            self.assertEqual(storm.evaluate(p3, now=t0 + 6).decision, DECISION_DISPATCH)
+            r_p3 = storm.evaluate(self._sig("p3", workload="w3", source="s1", state="resolved"), now=t0 + 7)
+            self.assertEqual(r_p3.decision, DECISION_RATE_LIMITED)
+            self.assertEqual(storm.get_episode(str(p3["episode_key"]))["state"], "resolved")  # type: ignore[index]
+
+            # Another source s2 gets 3rd fleet slot, then 4th hits fleet_resolved_budget_per_hour=3.
+            q1 = self._sig("q1", workload="q1", source="s2")
+            q2 = self._sig("q2", workload="q2", source="s2")
+            storm.evaluate_batch([q1, q2], now=t0 + 8)
+            self.assertEqual(storm.evaluate(self._sig("q1", workload="q1", source="s2", state="resolved"), now=t0 + 9).decision, DECISION_RESOLVED_UPDATE)
+            self.assertEqual(storm.evaluate(self._sig("q2", workload="q2", source="s2", state="resolved"), now=t0 + 10).decision, DECISION_RATE_LIMITED)
+        finally:
+            storm.close()
+
+    def test_fairness_budgets_per_cluster_and_fleet(self) -> None:
+        storm = StormController(
+            None,
+            StormConfig(budget_per_hour=10, per_cluster_budget_per_hour=2, fleet_budget_per_hour=3),
+        )
+        try:
+            t0 = 1_700_000_000.0
+            self.assertEqual(storm.evaluate(self._sig("a1", cluster="c1"), now=t0).decision, DECISION_DISPATCH)
+            self.assertEqual(storm.evaluate(self._sig("a2", cluster="c1"), now=t0 + 1).decision, DECISION_DISPATCH)
+            # 3rd on c1 blocked by per_cluster_budget_per_hour=2.
+            d_c1 = storm.evaluate(self._sig("a3", cluster="c1"), now=t0 + 2)
+            self.assertEqual(d_c1.decision, DECISION_RATE_LIMITED)
+            self.assertIn("cluster", d_c1.reason)
+            # c2 on same source still allowed (3/3 fleet).
+            self.assertEqual(storm.evaluate(self._sig("b1", cluster="c2"), now=t0 + 3).decision, DECISION_DISPATCH)
+            # Another source blocked by fleet_budget_per_hour=3.
+            d_fleet = storm.evaluate(self._sig("c1-x", source="other", cluster="c3"), now=t0 + 4)
+            self.assertEqual(d_fleet.decision, DECISION_RATE_LIMITED)
+            self.assertIn("fleet", d_fleet.reason)
+        finally:
+            storm.close()
+
+    def test_retention_chunked_pruning_index_and_session_helpers(self) -> None:
+        storm = StormController(
+            None,
+            StormConfig(
+                retention_seconds=100,
+                stale_firing_retention_seconds=200,
+                info_retention_seconds=100,
+                max_episodes=3,
+                prune_interval_seconds=60,
+                prune_batch_limit=10,
+                budget_per_hour=0,
+                per_cluster_budget_per_hour=0,
+                fleet_budget_per_hour=0,
+            ),
+        )
+        try:
+            t0 = 1_700_000_000.0
+            s_res = self._sig("res-1")
+            s_fire = self._sig("fire-1")
+            s_info = self._sig("info-1", state="info")
+            storm.evaluate_batch([s_res, s_fire, s_info], now=t0)
+            storm.evaluate(self._sig("res-1", state="resolved"), now=t0 + 1)
+
+            self.assertTrue(storm.set_episode_session(str(s_fire["episode_key"]), "sess-abc"))
+            self.assertEqual(storm.get_episode_session(str(s_fire["episode_key"])), "sess-abc")
+            self.assertEqual(storm.get_episode_session("missing"), "")
+
+            # Advance past all TTLs; trigger via a resolved-missing (non-dispatch) decision.
+            storm.evaluate(self._sig("nope", state="resolved"), now=t0 + 500)
+            assert storm._conn is not None
+            remaining = int(storm._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
+            self.assertEqual(remaining, 0)
+
+            # Verify max_episodes hard cap trims oldest rows.
+            storm.evaluate_batch([self._sig(f"m{i}") for i in range(5)], now=t0 + 600)
+            remaining2 = int(storm._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0])
+            self.assertEqual(remaining2, 3)
+
+            # Verify idx_episodes_kind_state_last_seen is used.
+            plan = storm._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT source FROM episodes "
+                "WHERE kind = 'pr-event' AND state = 'firing' AND last_seen >= 0"
+            ).fetchall()
+            self.assertIn("idx_episodes_kind_state_last_seen", " ".join(str(r["detail"]) for r in plan))
+        finally:
+            storm.close()
+
+    def test_processor_caches_and_skips_resolve_owner_for_filtered_and_dup(self) -> None:
+        from agentic.signals import adapters as sig_adapters
+        from agentic.signals import recorder as sig_recorder
+        from agentic.signals import routing as sig_routing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".github").mkdir(parents=True)
+            co = repo / ".github" / "CODEOWNERS"
+            co.write_text("namespaces/pay/ @acme/pay\n", encoding="utf-8")
+
+            with mock.patch.object(sig_routing, "parse_codeowners", wraps=sig_routing.parse_codeowners) as parse_spy:
+                sig_for_route = self._sig("r1", namespace="pay")
+                resolve_owner(sig_for_route, repo_dir=repo)
+                resolve_owner(sig_for_route, repo_dir=repo)
+                self.assertEqual(parse_spy.call_count, 1)
+                co.write_text("namespaces/pay/ @acme/payments-v2\n", encoding="utf-8")
+                updated_owner = resolve_owner(sig_for_route, repo_dir=repo)
+                self.assertEqual(updated_owner["team"], "acme/payments-v2")
+                self.assertEqual(parse_spy.call_count, 2)
+
+            storm = StormController(None, StormConfig(platform_only=True))
+            try:
+                proc = SignalProcessor(storm, repo_dir=repo)
+                with (
+                    mock.patch.object(sig_adapters, "_read_yaml_mapping", wraps=sig_adapters._read_yaml_mapping) as ad_spy,
+                    mock.patch.object(sig_recorder, "_read_spec_file", wraps=sig_recorder._read_spec_file) as sp_spy,
+                ):
+                    proc.get_adapter("generic")
+                    proc.get_adapter("generic")
+                    self.assertEqual(ad_spy.call_count, 1)
+                    proc.get_snapshot_spec("node-failure")
+                    proc.get_snapshot_spec("node-failure")
+                    self.assertEqual(sp_spy.call_count, 1)
+
+                from agentic.signals import server as sig_server
+
+                with mock.patch.object(sig_server, "resolve_owner", wraps=resolve_owner) as owner_spy:
+                    # Filtered pr-event (state=info via labeled) skips resolve_owner.
+                    proc.process_payload(
+                        adapter_name="github-pr",
+                        source="gh",
+                        payload={
+                            "action": "labeled",
+                            "number": 1,
+                            "repository": {"full_name": "acme/repo"},
+                            "pull_request": {"number": 1, "title": "t", "head": {"ref": "feat/x", "sha": "abc"}},
+                        },
+                        now=1_700_000_000.0,
+                    )
+                    self.assertEqual(owner_spy.call_count, 0)
+
+                    # First dispatch resolves owner; duplicate skips resolve_owner.
+                    proc.process_payload(
+                        adapter_name="generic",
+                        source="am",
+                        payload={"id": "d1", "title": "t", "namespace": "kube-system"},
+                        now=1_700_000_001.0,
+                    )
+                    self.assertEqual(owner_spy.call_count, 1)
+                    proc.process_payload(
+                        adapter_name="generic",
+                        source="am",
+                        payload={"id": "d1", "title": "t", "namespace": "kube-system"},
+                        now=1_700_000_002.0,
+                    )
+                    self.assertEqual(owner_spy.call_count, 1)
+            finally:
+                storm.close()
+
+    def test_adapter_dropped_count_and_max_items_override(self) -> None:
+        from agentic.signals.server import format_ingest_response
+
+        storm = StormController(None, StormConfig(budget_per_hour=0, per_cluster_budget_per_hour=0, fleet_budget_per_hour=0))
+        try:
+            proc = SignalProcessor(storm)
+            alerts = [{"status": "firing", "fingerprint": f"fp-{i}", "labels": {"alertname": f"A{i}"}} for i in range(120)]
+            results, dropped = proc.process_payload_with_meta(
+                adapter_name="alertmanager", source="am", payload={"alerts": alerts}
+            )
+            self.assertEqual(len(results), 100)
+            self.assertEqual(dropped, 20)
+            resp = format_ingest_response(results, dropped_count=dropped)
+            self.assertEqual(resp["dropped_count"], 20)
+
+            # Override max_items up to 1000.
+            results2, dropped2 = proc.process_payload_with_meta(
+                adapter_name="alertmanager", source="am", payload={"alerts": alerts}, max_items=200
+            )
+            self.assertEqual(len(results2), 120)
+            self.assertEqual(dropped2, 0)
+
+            # Ceiling clamped at 1000.
+            many = [{"id": f"x-{i}", "title": "t"} for i in range(1050)]
+            from agentic.signals.adapters import normalize_payload_with_meta
+
+            sigs, meta = normalize_payload_with_meta(load_adapter("generic"), many, source="am", max_items=5000)
+            self.assertEqual(len(sigs), 1000)
+            self.assertEqual(meta["dropped_count"], 50)
+        finally:
+            storm.close()
+
+    def test_recorder_semaphore_streaming_compact_prune_and_chunk_size(self) -> None:
+        import sys
+        from agentic.signals.recorder import (
+            _streaming_runner,
+            load_snapshot_spec,
+            prune_snapshot_dir,
+        )
+
+        # node-failure.yaml nodes-summary includes --chunk-size=200.
+        nf = load_snapshot_spec("node-failure")
+        ns_cmd = next(c for c in nf["commands"] if c["name"] == "nodes-summary")
+        self.assertIn("--chunk-size=200", ns_cmd["argv"])
+        self.assertIsNone(validate_command(ns_cmd["argv"]))
+
+        # Saturated semaphore skips non-blockingly with status="skipped".
+        sem = threading.BoundedSemaphore(1)
+        sem.acquire()
+        try:
+            skipped = capture_snapshot("node-failure", {"node": "n1"}, semaphore=sem)
+            self.assertEqual(validate_snapshot(skipped), [])
+            self.assertEqual(skipped["status"], "skipped")
+        finally:
+            sem.release()
+
+        # Streaming runner stops reading at max_output_bytes + 1 and terminates.
+        res = _streaming_runner(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'X' * (1024 * 1024 * 10)); sys.stdout.flush()"],
+            timeout_seconds=5.0,
+            max_output_bytes=128,
+        )
+        self.assertTrue(res.truncated_early)
+        self.assertEqual(len(res.stdout), 129)
+
+        # Total timeout bounds concurrent snapshot commands.
+        def slow_runner(_argv: list[str], timeout: float) -> CommandResult:
+            time.sleep(min(timeout, 2.0))
+            return CommandResult(0, b"ok", b"")
+
+        started = time.monotonic()
+        timed = capture_snapshot(
+            "node-failure",
+            {"node": "n1"},
+            total_timeout_seconds=0.15,
+            runner=slow_runner,
+        )
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(any(it["status"] == "timeout" for it in timed["items"]))
+
+        # Compact JSON output and prune_snapshot_dir (TTL, max_files, max_bytes).
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            out = sdir / "compact.json"
+            capture_snapshot(
+                "node-failure",
+                {"node": "n1"},
+                output_path=out,
+                runner=lambda _a, _t: CommandResult(0, b"{}", b""),
+            )
+            raw_text = out.read_text(encoding="utf-8")
+            self.assertEqual(len(raw_text.splitlines()), 1)
+            out.unlink()
+
+            now_ts = 1_700_000_000.0
+            for idx, (age, size) in enumerate([(1000, 10), (50, 100), (40, 100), (30, 100), (20, 100)]):
+                p = sdir / f"s{idx}.json"
+                p.write_bytes(b"a" * size)
+                os.utime(p, (now_ts - age, now_ts - age))
+            removed = prune_snapshot_dir(sdir, max_files=3, max_bytes=250, ttl_seconds=500, now=now_ts)
+            # s0 expired by TTL (4 left, 400B); s1 removed by max_files (3 left, 300B); s2 removed by max_bytes (2 left, 200B).
+            self.assertEqual(removed, 3)
+            self.assertEqual(sorted(p.name for p in sdir.glob("*.json")), ["s3.json", "s4.json"])
 
 
 if __name__ == "__main__":

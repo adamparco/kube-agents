@@ -55,6 +55,11 @@ DEFAULT_PREFLIGHT_INVARIANTS: tuple[dict[str, Any], ...] = (
     {"type": "pdb_allows_disruption"},
 )
 MAX_REASONS_IN_SUMMARY = 20
+MAX_PREFLIGHT_MARKDOWN_CHARS = 60_000
+_TRUNCATION_NOTICE = (
+    "\n\n... (output truncated at 60,000 characters; run "
+    "`python3 -m agentic.verify preflight --format json` for full details)\n"
+)
 STATUS_LABELS = {
     VERDICT_PASS: "PASS",
     VERDICT_FAIL: "FAIL",
@@ -274,35 +279,160 @@ def default_preflight_contract() -> dict[str, Any]:
     }
 
 
+def _load_formatting_helpers() -> tuple[Any, Any, Any, Any]:
+    """Lazy-import `agentic.formatting` helpers with clean stdlib fallbacks."""
+    try:
+        from agentic.formatting import (
+            format_disruption,
+            format_invariant_label,
+            format_risk_reason,
+            render_details,
+        )
+
+        return render_details, format_disruption, format_risk_reason, format_invariant_label
+    except Exception:  # noqa: BLE001 -- keep verify standalone if formatting is absent
+        def _render_details(summary: str, body: str) -> str:
+            safe = " ".join(str(summary).split()).replace("<", "&lt;").replace(">", "&gt;")
+            cleaned = str(body).strip()
+            if not cleaned:
+                return f"<details>\n<summary>{safe}</summary>\n\n</details>"
+            return f"<details>\n<summary>{safe}</summary>\n\n{cleaned}\n\n</details>"
+
+        def _format_disruption(disruption: str) -> str:
+            labels = {
+                DISRUPTION_IN_PLACE: "No pod restarts expected (in-place)",
+                DISRUPTION_DRAIN: "Pods moved or restarted on other nodes (drain)",
+                DISRUPTION_NODE_RECREATE: "Node VMs recreated; local temporary storage wiped (node-recreate)",
+                DISRUPTION_FORCES_NEW: "Resource destroyed and recreated (forces-new)",
+                DISRUPTION_UNKNOWN: "Runtime impact could not be confirmed (unknown)",
+            }
+            key = str(disruption or DISRUPTION_UNKNOWN).strip().lower()
+            return labels.get(key, f"{key.replace('-', ' ').capitalize()} ({key})")
+
+        def _format_risk_reason(reason: str) -> str:
+            text = str(reason or "").strip()
+            if ":" in text:
+                code, detail = text.split(":", 1)
+                if code.strip().isupper() and "_" in code:
+                    return f"{code.strip().lower().replace('_', ' ')}: {detail.strip()}"
+            return text
+
+        def _format_invariant_label(name: str) -> str:
+            key = str(name or "").strip()
+            return key.replace("_", " ").capitalize() if key else ""
+
+        return _render_details, _format_disruption, _format_risk_reason, _format_invariant_label
+
+
 def format_preflight_markdown(result: VerifyResult) -> str:
     """Render a `kube-agents.verify/v1` result as Markdown for PR comments."""
+    render_details, format_disruption, format_risk_reason, format_invariant_label = _load_formatting_helpers()
+    status = STATUS_LABELS[result.verdict]
     formats = ", ".join(result.rendered_formats) if result.rendered_formats else "none"
+
+    failing = [item for item in result.assertions if item.status == VERDICT_FAIL]
+    unknown = [item for item in result.assertions if item.status == VERDICT_UNKNOWN]
+    passing = [item for item in result.assertions if item.status == VERDICT_PASS]
+    attention = [*failing, *unknown]
+
+    if result.verdict == VERDICT_PASS:
+        if result.blockers:
+            lead = "All checks passed, though review the flagged blocker(s) below before merging."
+            decision_note = "checks passed; review flagged items before merging"
+        else:
+            lead = "No blocking issues were found; this change is ready for human review."
+            decision_note = "ready for human review"
+    elif result.verdict == VERDICT_FAIL:
+        issue_count = len(failing) or len(result.blockers) or 1
+        lead = (
+            f"This change failed {issue_count} check(s) and should not be merged "
+            "until the blocker(s) below are fixed."
+        )
+        decision_note = f"do not merge until {issue_count} issue(s) below are fixed"
+    else:
+        lead = "Verification could not be completed, so this change is held pending more details."
+        decision_note = "held pending verification (fail-closed)"
+
+    disruption_text = format_disruption(result.risk.disruption)
+    if result.risk.disruption and result.risk.disruption not in disruption_text:
+        disruption_text = f"{disruption_text} (`{result.risk.disruption}`)"
+    if result.verdict == VERDICT_FAIL and result.risk.disruption == DISRUPTION_IN_PLACE:
+        disruption_text = f"{disruption_text} - blocked for policy/check reasons, not pod restarts"
+
+    risk_note = "" if result.risk.supported else " (unverified / unsupported)"
     lines = [
-        f"## Verification Preflight: {STATUS_LABELS[result.verdict]}",
+        f"## Verification Preflight: {status}",
         "",
-        f"- **Risk level:** `{result.risk.level}` (supported: `{str(result.risk.supported).lower()}`)",
-        f"- **Disruption:** `{result.risk.disruption}`",
+        lead,
+        "",
+        f"- **Merge decision (Verdict):** `{status}` - {decision_note}",
+        f"- **Runtime disruption:** {disruption_text}",
+        f"- **Risk level:** `{result.risk.level}`{risk_note}",
         f"- **Rendered formats:** {formats}",
-        f"- **Auto-merge eligible:** `{str(result.automerge_eligible).lower()}`",
-        "",
-        "### Assertions",
-        "",
-        "| Name | Status | Detail |",
-        "| --- | --- | --- |",
     ]
-    for item in result.assertions:
-        safe_detail = item.detail.replace("|", "\\|")
-        lines.append(f"| `{item.name}` | `{STATUS_LABELS[item.status]}` | {safe_detail} |")
-    if result.risk.reasons:
-        lines.extend(["", "### Risk Reasons", ""])
-        for reason in result.risk.reasons:
-            lines.append(f"- {reason}")
+
     if result.blockers:
         lines.extend(["", "### Blockers", ""])
         for blocker in result.blockers:
-            lines.append(f"- {blocker}")
-    lines.append("")
-    return "\n".join(lines)
+            lines.append(f"- {format_risk_reason(blocker) or blocker}")
+
+    if attention:
+        lines.extend([
+            "",
+            "### Checks Needing Attention",
+            "",
+            "| Check | Status | Detail |",
+            "| --- | --- | --- |",
+        ])
+        for item in attention:
+            label = format_invariant_label(item.name) or item.name
+            safe_detail = item.detail.replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {label} (`{item.name}`) | `{STATUS_LABELS[item.status]}` | {safe_detail} |")
+
+    detail_parts: list[str] = []
+    if passing:
+        pass_lines = [
+            "| Check | Status | Detail |",
+            "| --- | --- | --- |",
+        ]
+        for item in passing:
+            label = format_invariant_label(item.name) or item.name
+            safe_detail = item.detail.replace("|", "\\|").replace("\n", " ")
+            pass_lines.append(f"| {label} (`{item.name}`) | `PASS` | {safe_detail} |")
+        detail_parts.append("\n".join(pass_lines))
+
+    meta_lines = [
+        f"- **automerge_eligible:** `{str(result.automerge_eligible).lower()}`",
+        f"- **Risk classifier supported:** `{str(result.risk.supported).lower()}`",
+    ]
+    if result.risk.reasons:
+        meta_lines.append("- **Risk reasons (translated):**")
+        for reason in result.risk.reasons:
+            meta_lines.append(f"  - {format_risk_reason(reason) or reason}")
+        meta_lines.append("- **Raw risk codes (`risk.reasons`):**")
+        for reason in result.risk.reasons:
+            meta_lines.append(f"  - `{reason}`")
+    detail_parts.append("\n".join(meta_lines))
+
+    summary_bits: list[str] = [f"{len(passing)} passed"]
+    if failing:
+        summary_bits.append(f"{len(failing)} failed")
+    if unknown:
+        summary_bits.append(f"{len(unknown)} unknown")
+    summary_label = f"Passing checks and technical details ({', '.join(summary_bits)})"
+    lines.extend(["", render_details(summary_label, "\n\n".join(detail_parts)), ""])
+
+    output = "\n".join(lines)
+    if len(output) > MAX_PREFLIGHT_MARKDOWN_CHARS:
+        closing = "\n\n</details>"
+        budget = MAX_PREFLIGHT_MARKDOWN_CHARS - len(_TRUNCATION_NOTICE) - len(closing)
+        head = output[: max(0, budget)].rstrip()
+        if head.count("<details>") > head.count("</details>"):
+            head = head + closing
+        output = head + _TRUNCATION_NOTICE
+        if len(output) > MAX_PREFLIGHT_MARKDOWN_CHARS:
+            output = output[:MAX_PREFLIGHT_MARKDOWN_CHARS]
+    return output
 
 
 def run_preflight(

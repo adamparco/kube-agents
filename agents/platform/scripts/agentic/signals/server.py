@@ -22,7 +22,8 @@ from agentic.signals.adapters import (
     AdapterError,
     list_adapters,
     load_adapter,
-    normalize_payload,
+    normalize_payload_with_meta,
+    resolve_adapter_path,
     select_snapshot_spec,
 )
 from agentic.signals.recorder import (
@@ -30,6 +31,8 @@ from agentic.signals.recorder import (
     SnapshotError,
     capture_snapshot,
     list_snapshots,
+    load_snapshot_spec,
+    resolve_snapshot_spec_path,
 )
 from agentic.signals.routing import load_routing_config, resolve_owner
 from agentic.signals.schema import (
@@ -38,17 +41,30 @@ from agentic.signals.schema import (
     DEFAULT_DELIVERY_MODE,
     DEFAULT_TRIGGER_PROFILE,
     EMIT_ENVELOPE_DECISIONS,
+    STATE_RESOLVED,
     build_trigger_envelope,
     is_dns_label,
 )
 from agentic.signals.storm import (
     DEFAULT_BUDGET_PER_HOUR,
+    DEFAULT_CLUSTER_CORRELATION_THRESHOLD,
+    DEFAULT_CORRELATION_WINDOW_SECONDS,
     DEFAULT_DEDUP_WINDOW_SECONDS,
+    DEFAULT_FLEET_BUDGET_PER_HOUR,
+    DEFAULT_FLEET_RESOLVED_BUDGET_PER_HOUR,
     DEFAULT_FOLD_WINDOW_SECONDS,
+    DEFAULT_INFO_RETENTION_SECONDS,
+    DEFAULT_MAX_EPISODES,
+    DEFAULT_PER_CLUSTER_BUDGET_PER_HOUR,
     DEFAULT_PLATFORM_NAMESPACES,
+    DEFAULT_RESOLVED_BUDGET_PER_HOUR,
     DEFAULT_RESOLVED_WINDOW_SECONDS,
+    DEFAULT_RETENTION_SECONDS,
+    DEFAULT_STALE_FIRING_RETENTION_SECONDS,
     StormConfig,
     StormController,
+    _pr_event_filter_reason,
+    is_platform_signal_needs_owner,
 )
 
 DEFAULT_HOST = "127.0.0.1"
@@ -104,6 +120,7 @@ class SourceConfig:
     adapter: str
     auth: dict[str, Any] = field(default_factory=dict)
     fan_out_mode: str | None = None
+    max_items: int | None = None
     budget_per_hour: int | None = None
     platform_only: bool | None = None
     capture_live: bool | None = None
@@ -123,6 +140,16 @@ class ServerConfig:
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     socket_timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT_SECONDS
     default_budget_per_hour: int = DEFAULT_BUDGET_PER_HOUR
+    per_cluster_budget_per_hour: int = DEFAULT_PER_CLUSTER_BUDGET_PER_HOUR
+    fleet_budget_per_hour: int = DEFAULT_FLEET_BUDGET_PER_HOUR
+    resolved_budget_per_hour: int = DEFAULT_RESOLVED_BUDGET_PER_HOUR
+    fleet_resolved_budget_per_hour: int = DEFAULT_FLEET_RESOLVED_BUDGET_PER_HOUR
+    correlation_window_seconds: int = DEFAULT_CORRELATION_WINDOW_SECONDS
+    cluster_correlation_threshold: int = DEFAULT_CLUSTER_CORRELATION_THRESHOLD
+    retention_seconds: int = DEFAULT_RETENTION_SECONDS
+    stale_firing_retention_seconds: int = DEFAULT_STALE_FIRING_RETENTION_SECONDS
+    info_retention_seconds: int = DEFAULT_INFO_RETENTION_SECONDS
+    max_episodes: int = DEFAULT_MAX_EPISODES
     dedup_window_seconds: int = DEFAULT_DEDUP_WINDOW_SECONDS
     fold_window_seconds: int = DEFAULT_FOLD_WINDOW_SECONDS
     resolved_window_seconds: int = DEFAULT_RESOLVED_WINDOW_SECONDS
@@ -194,11 +221,15 @@ def load_server_config(path: str | Path) -> ServerConfig:
         src_budget = entry.get("budget_per_hour")
         if src_budget is not None and int(src_budget) < 0:
             raise ServerConfigError(f"source {name!r} budget_per_hour must be non-negative")
+        src_max_items = entry.get("max_items")
+        if src_max_items is not None and int(src_max_items) < 1:
+            raise ServerConfigError(f"source {name!r} max_items must be at least 1")
         sources[name] = SourceConfig(
             name=name,
             adapter=adapter_name,
             auth=dict(auth_cfg),
             fan_out_mode=str(entry["fan_out_mode"]) if entry.get("fan_out_mode") else None,
+            max_items=int(src_max_items) if src_max_items is not None else None,
             budget_per_hour=int(src_budget) if src_budget is not None else None,
             platform_only=(
                 bool(entry["platform_only"]) if "platform_only" in entry else None
@@ -240,6 +271,34 @@ def load_server_config(path: str | Path) -> ServerConfig:
             raw.get("socket_timeout_seconds", DEFAULT_SOCKET_TIMEOUT_SECONDS)
         ),
         default_budget_per_hour=default_budget,
+        per_cluster_budget_per_hour=int(
+            raw.get("per_cluster_budget_per_hour", DEFAULT_PER_CLUSTER_BUDGET_PER_HOUR)
+        ),
+        fleet_budget_per_hour=int(
+            raw.get("fleet_budget_per_hour", DEFAULT_FLEET_BUDGET_PER_HOUR)
+        ),
+        resolved_budget_per_hour=int(
+            raw.get("resolved_budget_per_hour", DEFAULT_RESOLVED_BUDGET_PER_HOUR)
+        ),
+        fleet_resolved_budget_per_hour=int(
+            raw.get("fleet_resolved_budget_per_hour", DEFAULT_FLEET_RESOLVED_BUDGET_PER_HOUR)
+        ),
+        correlation_window_seconds=int(
+            raw.get("correlation_window_seconds", DEFAULT_CORRELATION_WINDOW_SECONDS)
+        ),
+        cluster_correlation_threshold=int(
+            raw.get("cluster_correlation_threshold", DEFAULT_CLUSTER_CORRELATION_THRESHOLD)
+        ),
+        retention_seconds=int(
+            raw.get("retention_seconds", DEFAULT_RETENTION_SECONDS)
+        ),
+        stale_firing_retention_seconds=int(
+            raw.get("stale_firing_retention_seconds", DEFAULT_STALE_FIRING_RETENTION_SECONDS)
+        ),
+        info_retention_seconds=int(
+            raw.get("info_retention_seconds", DEFAULT_INFO_RETENTION_SECONDS)
+        ),
+        max_episodes=int(raw.get("max_episodes", DEFAULT_MAX_EPISODES)),
         dedup_window_seconds=int(
             raw.get("dedup_window_seconds", DEFAULT_DEDUP_WINDOW_SECONDS)
         ),
@@ -404,8 +463,101 @@ class SignalProcessor:
         self.default_delivery_mode = default_delivery_mode
         self.default_context = default_context
         self.snapshot_runner = snapshot_runner
+        self._cache_lock = threading.Lock()
+        self._adapter_cache: dict[
+            tuple[str, tuple[str, ...]], tuple[tuple[int, int], dict[str, Any]]
+        ] = {}
+        self._snapshot_spec_cache: dict[
+            tuple[str, tuple[str, ...]], tuple[tuple[int, int], dict[str, Any]]
+        ] = {}
 
-    def process_payload(
+    def get_adapter(self, adapter_name: str) -> dict[str, Any]:
+        """Load an adapter cached by (name, extra_dirs, mtime_ns, size)."""
+        dirs_key = tuple(str(d) for d in self.adapters_dirs)
+        path = resolve_adapter_path(adapter_name, extra_dirs=self.adapters_dirs)
+        try:
+            st = path.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return load_adapter(adapter_name, extra_dirs=self.adapters_dirs)
+        cache_key = (adapter_name, dirs_key)
+        with self._cache_lock:
+            cached = self._adapter_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        loaded = load_adapter(adapter_name, extra_dirs=self.adapters_dirs)
+        with self._cache_lock:
+            if len(self._adapter_cache) >= 256:
+                self._adapter_cache.clear()
+            self._adapter_cache[cache_key] = (sig, loaded)
+        return loaded
+
+    def get_snapshot_spec(self, spec_name: str) -> dict[str, Any]:
+        """Load a snapshot spec cached by (name, extra_dirs, mtime_ns, size)."""
+        dirs_key = tuple(str(d) for d in self.snapshots_dirs)
+        path = resolve_snapshot_spec_path(spec_name, extra_dirs=self.snapshots_dirs)
+        try:
+            st = path.stat()
+            sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return load_snapshot_spec(spec_name, extra_dirs=self.snapshots_dirs)
+        cache_key = (spec_name, dirs_key)
+        with self._cache_lock:
+            cached = self._snapshot_spec_cache.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        loaded = load_snapshot_spec(spec_name, extra_dirs=self.snapshots_dirs)
+        with self._cache_lock:
+            if len(self._snapshot_spec_cache) >= 256:
+                self._snapshot_spec_cache.clear()
+            self._snapshot_spec_cache[cache_key] = (sig, loaded)
+        return loaded
+
+    def capture_snapshot_for_signal(
+        self,
+        signal: dict[str, Any],
+        *,
+        adapter: dict[str, Any] | None = None,
+        adapter_name: str = "",
+        context: str = "",
+    ) -> dict[str, Any] | None:
+        """Capture a snapshot for a signal using cached adapter and snapshot specs."""
+        spec_adapter = adapter
+        sig_adapter = str(signal.get("adapter") or adapter_name or "").strip()
+        if sig_adapter and (spec_adapter is None or sig_adapter != spec_adapter.get("name")):
+            try:
+                spec_adapter = self.get_adapter(sig_adapter)
+            except AdapterError:
+                pass
+        if spec_adapter is None:
+            return None
+        spec_name = select_snapshot_spec(spec_adapter, signal)
+        if not spec_name:
+            return None
+        resolved_ctx = _derive_context(signal, context or self.default_context)
+        try:
+            spec = self.get_snapshot_spec(spec_name)
+            snapshot = capture_snapshot(
+                spec_name,
+                signal["target"],
+                signal_id=signal["signal_id"],
+                context=resolved_ctx,
+                spec=spec,
+                snapshot_dir=self.snapshot_dir,
+                extra_dirs=self.snapshots_dirs,
+                runner=self.snapshot_runner,
+            )
+            if self.snapshot_dir is not None and snapshot.get("status") != "skipped":
+                signal["snapshot_ref"] = str(
+                    self.snapshot_dir / f"{snapshot['snapshot_id']}{JSON_FILE_SUFFIX}"
+                )
+            elif snapshot.get("status") != "skipped":
+                signal["snapshot_ref"] = snapshot["snapshot_id"]
+            return snapshot
+        except SnapshotError:
+            return None
+
+    def process_payload_with_meta(
         self,
         *,
         adapter_name: str,
@@ -415,63 +567,92 @@ class SignalProcessor:
         budget_per_hour: int | None = None,
         platform_only: bool | None = None,
         fan_out_mode: str | None = None,
+        max_items: int | None = None,
         context: str = "",
         profile: str | None = None,
         delivery_mode: str | None = None,
         now: float | None = None,
-    ) -> list[dict[str, Any]]:
-        """Normalize and process a raw payload, returning one result dict per signal."""
-        adapter = load_adapter(adapter_name, extra_dirs=self.adapters_dirs)
-        signals = normalize_payload(
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Normalize and process a raw payload, returning (results, dropped_count)."""
+        adapter = self.get_adapter(adapter_name)
+        signals, norm_meta = normalize_payload_with_meta(
             adapter,
             payload,
             source=source,
             fan_out_mode=fan_out_mode,
             extra_dirs=self.adapters_dirs,
+            max_items=max_items,
+            adapter_loader=self.get_adapter,
         )
+        dropped_count = int(norm_meta.get("dropped_count", 0))
+        if not signals:
+            return [], dropped_count
+
+        ts = time.time() if now is None else float(now)
+        effective_platform_only = (
+            self.storm.config.platform_only if platform_only is None else bool(platform_only)
+        )
+        dedup_window = self.storm.config.dedup_window_seconds
+        resolved_owner_indices: set[int] = set()
+
+        # Run pr-event filter and dedup check before resolve_owner so CODEOWNERS is
+        # skipped unless platform_only requires it or a signal is actually dispatched.
+        candidate_indices: list[int] = []
+        for idx, signal in enumerate(signals):
+            if _pr_event_filter_reason(signal) is not None:
+                continue
+            candidate_indices.append(idx)
+
+        if effective_platform_only and candidate_indices:
+            existing_map = self.storm.peek_episodes(
+                [str(signals[idx]["episode_key"]) for idx in candidate_indices]
+            )
+            seen_in_batch: set[str] = set()
+            for idx in candidate_indices:
+                signal = signals[idx]
+                ep_key = str(signal["episode_key"])
+                state = str(signal.get("state", ""))
+                existing = existing_map.get(ep_key)
+                if state == STATE_RESOLVED and (
+                    existing is None
+                    or existing[0] == STATE_RESOLVED
+                    or (ts - existing[1]) > self.storm.config.resolved_window_seconds
+                ):
+                    continue
+                if state != STATE_RESOLVED and (
+                    ep_key in seen_in_batch
+                    or (
+                        existing is not None
+                        and existing[0] != STATE_RESOLVED
+                        and (ts - existing[1]) <= dedup_window
+                    )
+                ):
+                    continue
+                seen_in_batch.add(ep_key)
+                if is_platform_signal_needs_owner(signal, self.storm.config):
+                    signal["owner"] = resolve_owner(
+                        signal, repo_dir=self.repo_dir, routing_config=self.routing_config
+                    )
+                    resolved_owner_indices.add(idx)
+
+        decisions = self.storm.evaluate_batch(
+            signals,
+            now=ts,
+            budget_per_hour=budget_per_hour,
+            platform_only=platform_only,
+        )
+
         results: list[dict[str, Any]] = []
-        for signal in signals:
-            signal["owner"] = resolve_owner(
-                signal, repo_dir=self.repo_dir, routing_config=self.routing_config
-            )
-            decision = self.storm.evaluate(
-                signal,
-                now=now,
-                budget_per_hour=budget_per_hour,
-                platform_only=platform_only,
-            )
+        for idx, (signal, decision) in enumerate(zip(signals, decisions)):
+            if decision.decision in EMIT_ENVELOPE_DECISIONS and idx not in resolved_owner_indices:
+                signal["owner"] = resolve_owner(
+                    signal, repo_dir=self.repo_dir, routing_config=self.routing_config
+                )
             snapshot: dict[str, Any] | None = None
             if capture_live and decision.decision == DECISION_DISPATCH:
-                spec_adapter = adapter
-                if signal["adapter"] != adapter.get("name"):
-                    try:
-                        spec_adapter = load_adapter(
-                            signal["adapter"], extra_dirs=self.adapters_dirs
-                        )
-                    except AdapterError:
-                        spec_adapter = adapter
-                spec_name = select_snapshot_spec(spec_adapter, signal)
-                resolved_ctx = _derive_context(signal, context or self.default_context)
-                try:
-                    snapshot = capture_snapshot(
-                        spec_name,
-                        signal["target"],
-                        signal_id=signal["signal_id"],
-                        context=resolved_ctx,
-                        snapshot_dir=self.snapshot_dir,
-                        extra_dirs=self.snapshots_dirs,
-                        runner=self.snapshot_runner,
-                    )
-                    if self.snapshot_dir is not None:
-                        signal["snapshot_ref"] = str(
-                            self.snapshot_dir
-                            / f"{snapshot['snapshot_id']}{JSON_FILE_SUFFIX}"
-                        )
-                    else:
-                        signal["snapshot_ref"] = snapshot["snapshot_id"]
-                except SnapshotError:
-                    snapshot = None
-
+                snapshot = self.capture_snapshot_for_signal(
+                    signal, adapter=adapter, context=context
+                )
             trigger_envelope: dict[str, Any] | None = None
             if decision.decision in EMIT_ENVELOPE_DECISIONS:
                 trigger_envelope = build_trigger_envelope(
@@ -492,12 +673,53 @@ class SignalProcessor:
                 entry["parent_episode_key"] = decision.parent_episode_key
             if decision.retry_after_seconds:
                 entry["retry_after_seconds"] = decision.retry_after_seconds
+            if decision.incident_key:
+                entry["incident_key"] = decision.incident_key
+            if decision.affected_cluster_count > 1:
+                entry["affected_cluster_count"] = decision.affected_cluster_count
+                entry["affected_clusters"] = list(decision.affected_clusters)
             results.append(entry)
+        return results, dropped_count
+
+    def process_payload(
+        self,
+        *,
+        adapter_name: str,
+        source: str,
+        payload: Any,
+        capture_live: bool = False,
+        budget_per_hour: int | None = None,
+        platform_only: bool | None = None,
+        fan_out_mode: str | None = None,
+        max_items: int | None = None,
+        context: str = "",
+        profile: str | None = None,
+        delivery_mode: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Normalize and process a raw payload, returning one result dict per signal."""
+        results, _ = self.process_payload_with_meta(
+            adapter_name=adapter_name,
+            source=source,
+            payload=payload,
+            capture_live=capture_live,
+            budget_per_hour=budget_per_hour,
+            platform_only=platform_only,
+            fan_out_mode=fan_out_mode,
+            max_items=max_items,
+            context=context,
+            profile=profile,
+            delivery_mode=delivery_mode,
+            now=now,
+        )
         return results
 
 
-def format_ingest_response(results: list[dict[str, Any]]) -> dict[str, Any]:
+def format_ingest_response(
+    results: list[dict[str, Any]], *, dropped_count: int = 0
+) -> dict[str, Any]:
     """Format one or many ingestion results into the contract JSON envelope."""
+    dropped = max(0, int(dropped_count))
     if not results:
         return {
             "decision": "filtered",
@@ -506,15 +728,19 @@ def format_ingest_response(results: list[dict[str, Any]]) -> dict[str, Any]:
             "snapshot": None,
             "trigger_envelope": None,
             "count": 0,
+            "dropped_count": dropped,
             "results": [],
         }
     if len(results) == 1:
-        return results[0]
+        single = dict(results[0])
+        single["dropped_count"] = dropped
+        return single
     first = results[0]
     return {
         "decision": first["decision"],
         "reason": first.get("reason", ""),
         "count": len(results),
+        "dropped_count": dropped,
         "signal": first["signal"],
         "snapshot": first["snapshot"],
         "trigger_envelope": first["trigger_envelope"],
@@ -626,7 +852,7 @@ class SignalRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            results = server.processor.process_payload(
+            results, dropped_count = server.processor.process_payload_with_meta(
                 adapter_name=source_cfg.adapter,
                 source=source_cfg.name,
                 payload=payload,
@@ -638,6 +864,7 @@ class SignalRequestHandler(BaseHTTPRequestHandler):
                 budget_per_hour=source_cfg.budget_per_hour,
                 platform_only=source_cfg.platform_only,
                 fan_out_mode=source_cfg.fan_out_mode,
+                max_items=source_cfg.max_items,
                 context=source_cfg.kube_context,
                 profile=source_cfg.profile,
                 delivery_mode=source_cfg.delivery_mode,
@@ -646,7 +873,7 @@ class SignalRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
-        body = format_ingest_response(results)
+        body = format_ingest_response(results, dropped_count=dropped_count)
         if results and all(entry["decision"] == DECISION_RATE_LIMITED for entry in results):
             retry_after = max(
                 int(entry.get("retry_after_seconds", 1)) for entry in results
@@ -741,6 +968,16 @@ def create_server(
         fold_window_seconds=config.fold_window_seconds,
         resolved_window_seconds=config.resolved_window_seconds,
         budget_per_hour=config.default_budget_per_hour,
+        per_cluster_budget_per_hour=config.per_cluster_budget_per_hour,
+        fleet_budget_per_hour=config.fleet_budget_per_hour,
+        resolved_budget_per_hour=config.resolved_budget_per_hour,
+        fleet_resolved_budget_per_hour=config.fleet_resolved_budget_per_hour,
+        correlation_window_seconds=config.correlation_window_seconds,
+        cluster_correlation_threshold=config.cluster_correlation_threshold,
+        retention_seconds=config.retention_seconds,
+        stale_firing_retention_seconds=config.stale_firing_retention_seconds,
+        info_retention_seconds=config.info_retention_seconds,
+        max_episodes=config.max_episodes,
         platform_only=config.platform_only,
         escalate_owned_critical=config.escalate_owned_critical,
         platform_namespaces=config.platform_namespaces,

@@ -13,7 +13,7 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: 10 8 * * *
+    cron: 12 17 * * *
     enabled: true
   events:
     - kind: k8s-event
@@ -25,6 +25,7 @@ triggers:
         - FailedCreate
     - kind: alert
       severity_min: warning
+      reason_regex: (?i)(coredns|kube-dns|kubedns|nodelocaldns|konnectivity|metrics-server|fluentbit|addon|kube-system|gke-system)
     - kind: drift
   pr: false
 scope:
@@ -92,3 +93,19 @@ tools_required:
   - capabilities
   - verify
   - ledger
+delivery:
+  mode: wave-pr
+  group_by: repo
+  target_repo: owning-repo
+  max_open_prs: 5
+  max_open_issues: 3
+  max_prs_per_run: 3
+  max_issues_per_run: 1
+  max_clusters_per_pr: 10
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

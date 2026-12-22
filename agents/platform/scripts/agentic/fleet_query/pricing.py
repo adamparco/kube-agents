@@ -33,6 +33,7 @@ SUPPORTED_RELEASE_CHANNELS = ("rapid", "regular", "stable", RELEASE_CHANNEL_EXTE
 DEFAULT_HOURS_PER_MONTH = 730.0
 DEFAULT_PRICING_CACHE_TTL_SECONDS = 86_400.0
 CACHE_NAMESPACE_PRICING = "pricing-skus"
+CACHE_NAMESPACE_PRICING_REGION = "pricing-region-rates"
 AUTOPILOT_MIN_GIB_PER_CPU = 1.0
 AUTOPILOT_MAX_GIB_PER_CPU = 6.5
 ROUND_HOURLY_DIGITS = 4
@@ -131,6 +132,98 @@ def calculate_extended_channel_surcharge(
     }
 
 
+def _sku_rate_to_dict(sku: Any) -> dict[str, Any]:
+    return {
+        "sku_id": sku.sku_id,
+        "description": sku.description,
+        "hourly_usd": sku.hourly_usd,
+        "usage_unit": sku.usage_unit,
+        "usage_type": sku.usage_type,
+    }
+
+
+def _sku_rate_from_dict(raw: Any) -> Any | None:
+    if not isinstance(raw, dict):
+        return None
+    assert _cbp is not None
+    try:
+        return _cbp.SkuRate(
+            sku_id=str(raw["sku_id"]),
+            description=str(raw["description"]),
+            hourly_usd=float(raw["hourly_usd"]),
+            usage_unit=str(raw["usage_unit"]),
+            usage_type=str(raw["usage_type"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _serialize_regional_catalog(catalog: Any) -> dict[str, Any]:
+    return {
+        "region": catalog.region,
+        "pricing_source": catalog.pricing_source,
+        "vm_rates": [[list(k), _sku_rate_to_dict(v)] for k, v in sorted(catalog.vm_rates.items())],
+        "gke_tier_rates": {k: _sku_rate_to_dict(v) for k, v in sorted(catalog.gke_tier_rates.items())},
+        "autopilot_rates": [[list(k), _sku_rate_to_dict(v)] for k, v in sorted(catalog.autopilot_rates.items())],
+    }
+
+
+def _deserialize_regional_catalog(raw: Any, expected_region: str) -> Any | None:
+    if not isinstance(raw, dict) or raw.get("region") != expected_region:
+        return None
+    assert _cbp is not None
+    source = raw.get("pricing_source")
+    if not isinstance(source, str) or not source:
+        return None
+    vm_rates: dict[tuple[str, str, str], Any] = {}
+    for entry in raw.get("vm_rates") or []:
+        if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], list) and len(entry[0]) == 3):
+            return None
+        rate = _sku_rate_from_dict(entry[1])
+        if rate is None:
+            return None
+        vm_rates[(str(entry[0][0]), str(entry[0][1]), str(entry[0][2]))] = rate
+    gke_tier_rates: dict[str, Any] = {}
+    raw_tiers = raw.get("gke_tier_rates")
+    if not isinstance(raw_tiers, dict):
+        return None
+    for k, v in raw_tiers.items():
+        rate = _sku_rate_from_dict(v)
+        if rate is None:
+            return None
+        gke_tier_rates[str(k)] = rate
+    autopilot_rates: dict[tuple[str, str], Any] = {}
+    for entry in raw.get("autopilot_rates") or []:
+        if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], list) and len(entry[0]) == 2):
+            return None
+        rate = _sku_rate_from_dict(entry[1])
+        if rate is None:
+            return None
+        autopilot_rates[(str(entry[0][0]), str(entry[0][1]))] = rate
+    return _cbp.RegionalCatalog(
+        region=expected_region,
+        pricing_source=source,
+        vm_rates=vm_rates,
+        gke_tier_rates=gke_tier_rates,
+        autopilot_rates=autopilot_rates,
+    )
+
+
+def _shared_skus_cache_key(cache: FileTTLCache) -> str:
+    assert _cbp is not None
+    return cache.make_key(
+        CACHE_NAMESPACE_PRICING,
+        {
+            "service_ids": [_cbp.COMPUTE_ENGINE_SERVICE_ID, _cbp.KUBERNETES_ENGINE_SERVICE_ID],
+            "offline": False,
+        },
+    )
+
+
+def _region_rates_cache_key(cache: FileTTLCache, region: str, offline: bool) -> str:
+    return cache.make_key(CACHE_NAMESPACE_PRICING_REGION, {"region": region, "offline": offline})
+
+
 def _resolve_rates_via_cbp(
     *,
     region: str,
@@ -144,16 +237,32 @@ def _resolve_rates_via_cbp(
     session: Any,
 ) -> tuple[str, float, float, str, str, float]:
     assert _cbp is not None
-    cache_key = ""
+    catalog = None
+    region_key = ""
+    shared_skus_key = ""
+    if cache.enabled and not skus_json:
+        region_key = _region_rates_cache_key(cache, region, offline)
+        if not offline:
+            shared_skus_key = _shared_skus_cache_key(cache)
+
     if cache.enabled and not skus_json and session is None:
-        cache_key = cache.make_key(CACHE_NAMESPACE_PRICING, {"region": region, "offline": offline})
-        hit, cached = cache.get(cache_key)
-        if hit and isinstance(cached, dict) and isinstance(cached.get("skus"), list):
-            catalog = _cbp.extract_catalog_rates(cached["skus"], region, str(cached.get("source", "")))
-        else:
-            catalog = None
-    else:
-        catalog = None
+        hit_reg, cached_reg = cache.get(region_key)
+        if hit_reg:
+            restored = _deserialize_regional_catalog(cached_reg, region)
+            if restored is not None and (not require_live or restored.pricing_source == _cbp.PRICING_SOURCE_CATALOG_LIVE):
+                catalog = restored
+        if catalog is None and shared_skus_key:
+            hit_skus, cached_skus = cache.get(shared_skus_key)
+            if hit_skus and isinstance(cached_skus, dict) and isinstance(cached_skus.get("skus"), list):
+                try:
+                    catalog = _cbp.extract_catalog_rates(
+                        cached_skus["skus"],
+                        region,
+                        str(cached_skus.get("source") or _cbp.PRICING_SOURCE_CATALOG_LIVE),
+                    )
+                    cache.set(region_key, _serialize_regional_catalog(catalog))
+                except _cbp.PricingError as exc:
+                    raise InvalidQueryError(str(exc)) from exc
 
     if catalog is None:
         try:
@@ -181,8 +290,16 @@ def _resolve_rates_via_cbp(
                     *_cbp.fetch_service_skus(active_session, gke_id),
                 ]
                 catalog = _cbp.extract_catalog_rates(skus, region, _cbp.PRICING_SOURCE_CATALOG_LIVE)
-                key = cache_key or cache.make_key(CACHE_NAMESPACE_PRICING, {"region": region, "offline": False})
-                cache.set(key, {"source": _cbp.PRICING_SOURCE_CATALOG_LIVE, "skus": skus})
+                live_shared_key = shared_skus_key or _shared_skus_cache_key(cache)
+                cache.set(
+                    live_shared_key,
+                    {
+                        "source": _cbp.PRICING_SOURCE_CATALOG_LIVE,
+                        "service_ids": [compute_id, gke_id],
+                        "skus": skus,
+                    },
+                )
+                cache.set(_region_rates_cache_key(cache, region, False), _serialize_regional_catalog(catalog))
             else:
                 catalog = _cbp.resolve_regional_catalog(
                     region,
@@ -191,6 +308,8 @@ def _resolve_rates_via_cbp(
                     offline=offline,
                     session=active_session,
                 )
+                if cache.enabled and not skus_json and region_key:
+                    cache.set(region_key, _serialize_regional_catalog(catalog))
         except _cbp.PricingError as exc:
             raise InvalidQueryError(str(exc)) from exc
 

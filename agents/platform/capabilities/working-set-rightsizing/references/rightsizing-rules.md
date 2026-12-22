@@ -103,7 +103,7 @@ container `requests` vs `limits` before proposing any cut:
   Keep `verified_monthly_usd = 0.0`.
 - **Flat `apps/v1` `Deployment` YAML (primary container `containers.0`):** Pair
   the edit with the `workload-rightsizing` `edit-manifest` recipe
-  (`agents/platform/scripts/fix_recipes/workload-rightsizing/recipe.yaml`,
+  (`/opt/defaults/scripts/fix_recipes/workload-rightsizing/recipe.yaml`,
   `verify: edit-manifest`, `health: restart_flat`).
 - **Helm / Kustomize / multi-container / StatefulSet:** Emit minimal repo-native
   `values*.yaml` edits or Kustomize patches rather than raw rendered YAML.
@@ -112,7 +112,7 @@ container `requests` vs `limits` before proposing any cut:
   working-set p95, and cluster mode:
   ```bash
   python3 -m agentic.verify check \
-    --contract agents/platform/capabilities/working-set-rightsizing/capability.yaml \
+    --contract /opt/data/profiles/platform/capabilities/working-set-rightsizing/capability.yaml \
     --repo <dir> \
     --base <base-ref> --head <head-ref> \
     --receipts receipts.json \

@@ -657,7 +657,9 @@ def handle_submit(args) -> int:
     if not args.keep_description:
         # Before anything is published: a refusal after the publish leaves the
         # revisions on the forge and the proposal without a body.
-        body = body.rstrip("\n") + "\n\n" + render_evidence(load_evidence(args.evidence_file))
+        evidence = load_evidence(args.evidence_file)
+        _log_body_lint(body, args.title or "")
+        body = body.rstrip("\n") + "\n\n" + render_evidence(evidence)
     branch = check_branch(args.branch)
 
     # Keyed on the branch: one repository can be cloned twice here, once per
@@ -889,12 +891,34 @@ def handle_submit(args) -> int:
                 if not args.keep_description and DECISION_MEMORY_HEADING not in body:
                     body = body.rstrip() + "\n\n" + md_section + "\n"
 
-    url = _land_proposal(repo, branch, base, args.title, body, proposal, args.keep_description)
+    url = _land_proposal(
+        repo,
+        branch,
+        base,
+        args.title,
+        body,
+        proposal,
+        args.keep_description,
+        draft=bool(getattr(args, "draft", False)),
+    )
     log(f"PR SUBMITTED SUCCESSFULLY! 🏆 URL: {url}")
 
     # Print raw URL to stdout for the MCP tool to parse
     print(url)
     return 0
+
+
+def _log_body_lint(body: str, title: str) -> None:
+    """Log non-blocking UX lint advisories for a proposal description."""
+    try:
+        from agentic import formatting
+    except ImportError:
+        return
+    report = formatting.lint_markdown(body, surface="pr", title=title)
+    for message in report.get("errors", ()):
+        log(f"UX lint advisory (error): {message}")
+    for message in report.get("warnings", ()):
+        log(f"UX lint advisory (warning): {message}")
 
 
 def _land_proposal(
@@ -905,6 +929,8 @@ def _land_proposal(
     body: str,
     proposal: dict | None,
     keep_description: bool,
+    *,
+    draft: bool = False,
 ) -> str:
     """Open the proposal — or refresh the one that is already open.
 
@@ -938,10 +964,13 @@ def _land_proposal(
         return answer["proposal"]["url"]
 
     log(f"Opening a proposal for '{branch}' onto '{base}'...")
+    create_payload: dict = {"title": title, "body": body, "source": branch, "target": base}
+    if draft:
+        create_payload["draft"] = True
     try:
         answer = vcs_client.forge(
             "proposal-create",
-            {"title": title, "body": body, "source": branch, "target": base},
+            create_payload,
             repository=repo,
         )
     except vcs_client.VcsError as refused:
@@ -957,7 +986,9 @@ def _land_proposal(
         if not raced:
             raise
         log(f"A proposal for '{branch}' was opened while this run worked; updating it.")
-        return _land_proposal(repo, branch, base, title, body, raced, keep_description)
+        return _land_proposal(
+            repo, branch, base, title, body, raced, keep_description, draft=draft
+        )
     return answer["proposal"]["url"]
 
 
@@ -1176,10 +1207,33 @@ def render_evidence(evidence: dict) -> str:
 
     out = [EVIDENCE_HEADING, "", f"**Finding:** {clean(evidence['finding'], MAX_EVIDENCE_TEXT_CHARS)}", ""]
     out.append("**Reproduce with** (read-only):")
-    for check in evidence["checks"]:
-        out.append("")
-        out += _code_block(clean(check["command"], MAX_EVIDENCE_COMMAND_CHARS), "bash")
-        out += _code_block(_clip_output(credential_shapes.redact(check["output"])), "text")
+    rendered_checks = [
+        (
+            clean(check["command"], MAX_EVIDENCE_COMMAND_CHARS),
+            _clip_output(credential_shapes.redact(check["output"])),
+        )
+        for check in evidence["checks"]
+    ]
+    collapse_checks = len(rendered_checks) > 1 or any(
+        len(output.splitlines()) > 6 for _, output in rendered_checks
+    )
+    check_lines: list[str] = []
+    for cmd, output in rendered_checks:
+        if check_lines:
+            check_lines.append("")
+        check_lines += _code_block(cmd, "bash")
+        check_lines += _code_block(output, "text")
+    if collapse_checks:
+        out += [
+            "",
+            f"<details><summary>Read-only checks run ({len(rendered_checks)})</summary>",
+            "",
+            *check_lines,
+            "",
+            "</details>",
+        ]
+    else:
+        out += ["", *check_lines]
     out += ["", f"**What this change does:** {clean(evidence['change'], MAX_EVIDENCE_TEXT_CHARS)}", ""]
     out.append("**Verify after merge:**")
     for step in evidence["verify"]:
@@ -1292,6 +1346,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--base", default=None,
         help="The branch this merges into (default: the open proposal's, else "
              "the base the broker pins, else the branch the copy was taken of)",
+    )
+    submit.add_argument(
+        "--draft",
+        action="store_true",
+        default=False,
+        help="Open a new proposal as a draft",
     )
     for command in (prepare, submit):
         for flag in RETIRED:

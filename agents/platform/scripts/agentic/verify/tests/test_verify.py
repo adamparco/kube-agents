@@ -618,5 +618,453 @@ class KillswitchImportIsolationTests(unittest.TestCase):
             self.assertEqual(out["disruption"], "node-recreate")
 
 
+class ScalePhase5AndUxTests(unittest.TestCase):
+    def test_plain_yaml_and_tf_skip_archive_and_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(
+                repo,
+                {
+                    "clusters/dev/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: dev\ndata:\n  a: '1'\n",
+                    "infra/a.tf": 'resource "google_container_cluster" "c" {\n  description = "old"\n}\n',
+                    "infra/b.tf": 'resource "google_container_cluster" "d" {\n  description = "old"\n}\n',
+                },
+            )
+            head = _commit_files(
+                repo,
+                {
+                    "clusters/dev/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: dev\ndata:\n  a: '2'\n",
+                    "infra/a.tf": 'resource "google_container_cluster" "c" {\n  description = "new"\n}\n',
+                    "infra/b.tf": 'resource "google_container_cluster" "d" {\n  description = "new"\n}\n',
+                },
+            )
+            schema = {
+                "provider_schemas": {
+                    "google": {
+                        "resource_schemas": {
+                            "google_container_cluster": {"block": {"attributes": {"description": {"force_new": True}}}}
+                        }
+                    }
+                }
+            }
+            with (
+                mock.patch.object(render, "_extract_git_ref", side_effect=AssertionError("must not archive")),
+                mock.patch.object(render, "_copy_working_paths", side_effect=AssertionError("must not copy")),
+                mock.patch.object(render, "parse_provider_schema_force_new", wraps=render.parse_provider_schema_force_new) as parse_spy,
+            ):
+                out = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head, provider_schema=schema)
+            self.assertFalse(out["has_unknown"], out["errors"])
+            self.assertEqual(parse_spy.call_count, 1)
+            self.assertEqual(out["disruption"], "forces-new")
+            self.assertEqual(out["objects_after"][0]["_source_root"], "clusters/dev")
+
+    def test_streaming_archive_rejects_traversal_absolute_and_escaping_symlink(self) -> None:
+        import tarfile
+
+        for label, builder in (
+            ("traversal", lambda: tarfile.TarInfo("../evil.txt")),
+            ("absolute", lambda: tarfile.TarInfo("/etc/passwd")),
+            (
+                "symlink",
+                lambda: self._make_link_info("sub/link", "../../../etc/passwd", tarfile.SYMTYPE),
+            ),
+        ):
+            with self.subTest(case=label):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w|") as tf:
+                    info = builder()
+                    if info.isfile():
+                        data = b"x"
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+                    else:
+                        tf.addfile(info)
+                buf.seek(0)
+                fake_proc = mock.MagicMock()
+                fake_proc.stdout = buf
+                fake_proc.stderr = io.BytesIO(b"")
+                fake_proc.returncode = 0
+                fake_proc.wait.return_value = 0
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = Path(tmp) / "out"
+                    dest.mkdir()
+                    with mock.patch.object(render.subprocess, "Popen", return_value=fake_proc):
+                        err = render._extract_git_ref(Path(tmp), "HEAD", dest)
+                self.assertIn("unsafe archive member", err)
+
+    @staticmethod
+    def _make_link_info(name: str, target: str, link_type: bytes) -> Any:
+        import tarfile
+
+        info = tarfile.TarInfo(name)
+        info.type = link_type
+        info.linkname = target
+        return info
+
+    def test_render_bounds_and_oversized_patch_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base_files = {f"f{i}.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n" for i in range(4)}
+            base = _init_repo(repo, base_files)
+            head = _commit_files(repo, {f"f{i}.yaml": f"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c{i}\n" for i in range(4)})
+
+            too_many = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head, max_changed_files=2)
+            self.assertTrue(too_many["has_unknown"])
+            self.assertTrue(any("4 changed files exceeds max_changed_files=2" in e and "wave PRs" in e for e in too_many["errors"]))
+
+            # Oversized full patch (> 16 MiB) must not fail closed because --name-only/--numstat succeed.
+            orig_git_run = render._git_run
+
+            def _fake_git_run(repo_dir: Path, *args: str, **kwargs: Any) -> tuple[int, bytes, bytes, str]:
+                if args[:2] == ("diff", "--no-color"):
+                    return -1, b"", b"", "output exceeded 16777216 bytes"
+                return orig_git_run(repo_dir, *args, **kwargs)
+
+            with mock.patch.object(render, "_git_run", side_effect=_fake_git_run):
+                ok = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertFalse(ok["has_unknown"], ok["errors"])
+            self.assertTrue(ok.get("diff_truncated"))
+            self.assertEqual(len(ok["changed_files"]), 4)
+            self.assertEqual(ok["diff_stats"]["files"], 4)
+
+        # max_render_targets and max_total_render_bytes and concurrent rendering.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            files = {
+                "base/kustomization.yaml": "resources:\n  - cm.yaml\n",
+                "base/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  k: v1\n",
+            }
+            for i in range(3):
+                files[f"overlays/o{i}/kustomization.yaml"] = "resources:\n  - ../../base\n"
+            base = _init_repo(repo, files)
+            head = _commit_files(repo, {"base/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  k: v2\n"})
+
+            capped = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head, max_render_targets=2)
+            self.assertTrue(capped["has_unknown"])
+            self.assertTrue(any("exceeds max_render_targets=2" in e and "wave PRs" in e for e in capped["errors"]))
+
+            with mock.patch.object(render, "render_kustomize_dir", return_value=("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\ndata:\n  big: " + "x" * 2000 + "\n", "")):
+                byte_capped = render.render_changes(
+                    repo_dir=repo,
+                    base_ref=base,
+                    head_ref=head,
+                    max_render_targets=10,
+                    max_total_render_bytes=5000,
+                    max_workers=2,
+                )
+            self.assertTrue(byte_capped["has_unknown"])
+            self.assertTrue(any("max_total_render_bytes=5000" in e for e in byte_capped["errors"]))
+
+    def test_kustomize_discovery_skipped_when_no_candidates_and_hcl_parse_linear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo, {"main.tf": 'resource "google_container_cluster" "c" {\n  description = "a"\n}\n'})
+            head = _commit_files(repo, {"main.tf": 'resource "google_container_cluster" "c" {\n  description = "b"\n}\n'})
+            with mock.patch.object(render, "_find_kustomize_roots_git", side_effect=AssertionError("should skip")):
+                out = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertFalse(out["has_unknown"])
+
+        lines = [f'  k{i} = "v{i}"\r\n' for i in range(1500)]
+        lines.append('  nested "lbl" {\r\n    inner = 42\r\n  }\r\n')
+        parsed = render._parse_hcl_body("".join(lines))
+        self.assertEqual(parsed["k0"], "v0")
+        self.assertEqual(parsed["k1499"], "v1499")
+        self.assertEqual(parsed["nested.inner"], 42)
+
+    def test_pdb_overlay_isolation_and_detail_caps(self) -> None:
+        rendered = {
+            "objects_after": [
+                {
+                    "kind": "PodDisruptionBudget",
+                    "metadata": {"name": "api-pdb", "namespace": "prod"},
+                    "spec": {"minAvailable": 2, "selector": {"matchLabels": {"app": "api"}}},
+                    "_source_root": "overlays/cluster-a",
+                },
+                {
+                    "kind": "Deployment",
+                    "metadata": {"name": "api", "namespace": "prod"},
+                    "spec": {"replicas": 3, "template": {"metadata": {"labels": {"app": "api"}}}},
+                    "_source_root": "overlays/cluster-a",
+                },
+                {
+                    # Same namespace and label in a different cluster overlay must NOT cross-match.
+                    "kind": "Deployment",
+                    "metadata": {"name": "api", "namespace": "prod"},
+                    "spec": {"replicas": 2, "template": {"metadata": {"labels": {"app": "api"}}}},
+                    "_source_root": "overlays/cluster-b",
+                },
+            ]
+        }
+        res = invariants.evaluate_invariant("pdb_allows_disruption", rendered)
+        self.assertEqual(res.status, "pass", res.detail)
+
+        many_pods = {
+            "objects_after": [
+                {
+                    "kind": "Pod",
+                    "metadata": {"name": f"bad-pod-{i}", "namespace": "dev"},
+                    "spec": {"hostNetwork": True},
+                }
+                for i in range(35)
+            ]
+        }
+        bad = invariants.evaluate_invariant("no_privileged", many_pods)
+        self.assertEqual(bad.status, "fail")
+        self.assertIn("(+15 more)", bad.detail)
+        self.assertLessEqual(len(bad.detail), invariants.MAX_DETAIL_CHARS)
+
+        huge_pods = {
+            "objects_after": [
+                {
+                    "kind": "Pod",
+                    "metadata": {"name": f"bad-pod-{'x' * 250}-{i}", "namespace": "dev"},
+                    "spec": {"hostNetwork": True},
+                }
+                for i in range(25)
+            ]
+        }
+        huge_bad = invariants.evaluate_invariant("no_privileged", huge_pods)
+        self.assertEqual(huge_bad.status, "fail")
+        self.assertLessEqual(len(huge_bad.detail), invariants.MAX_DETAIL_CHARS)
+        self.assertIn("truncated", huge_bad.detail)
+
+    def test_format_preflight_markdown_ux_and_cap_and_cli_render_flags(self) -> None:
+        from agentic.verify import gate
+
+        res = contract.VerifyResult(
+            mode=contract.MODE_PREFLIGHT,
+            verdict=contract.VERDICT_FAIL,
+            risk=contract.RiskSummary(
+                level=contract.RISK_HIGH,
+                supported=True,
+                disruption=contract.DISRUPTION_IN_PLACE,
+                reasons=("HOST_NAMESPACE_ACCESS: Pod sets hostNetwork=true",),
+            ),
+            rendered_formats=("yaml",),
+            assertions=(
+                contract.AssertionResult("no_privileged", contract.VERDICT_FAIL, "Pod/default/x sets hostNetwork=true"),
+                contract.AssertionResult("pdb_allows_disruption", contract.VERDICT_PASS, "ok"),
+            ),
+            automerge_eligible=False,
+            blockers=("assertion failed (no_privileged): Pod/default/x sets hostNetwork=true",),
+        )
+        md = gate.format_preflight_markdown(res)
+        self.assertIn("## Verification Preflight: FAIL", md)
+        self.assertIn("Merge decision (Verdict)", md)
+        self.assertIn("Runtime disruption", md)
+        self.assertIn("Risk level", md)
+        self.assertNotIn("\u2014", md)
+        self.assertLess(md.index("### Blockers"), md.index("### Checks Needing Attention"))
+        self.assertIn("<details>\n<summary>", md)
+        details_start = md.index("<details>")
+        self.assertIn("automerge_eligible", md[details_start:])
+        self.assertIn("HOST_NAMESPACE_ACCESS", md[details_start:])
+        self.assertIn("pdb_allows_disruption", md[details_start:])
+        self.assertNotIn("automerge_eligible", md[:details_start])
+
+        # Cap at 60,000 chars with truncation notice.
+        huge = contract.VerifyResult(
+            mode=contract.MODE_PREFLIGHT,
+            verdict=contract.VERDICT_FAIL,
+            risk=contract.RiskSummary(level=contract.RISK_HIGH, supported=True, disruption=contract.DISRUPTION_IN_PLACE),
+            rendered_formats=("yaml",),
+            assertions=(contract.AssertionResult("no_privileged", contract.VERDICT_FAIL, "x" * 2000),),
+            blockers=tuple(f"blocker-{i}: " + ("y" * 2000) for i in range(40)),
+        )
+        huge_md = gate.format_preflight_markdown(huge)
+        self.assertLessEqual(len(huge_md), gate.MAX_PREFLIGHT_MARKDOWN_CHARS)
+        self.assertIn("truncated at 60,000 characters", huge_md)
+
+        # CLI verify render --summary --compact --out.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            base = _init_repo(repo, {"cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n"})
+            head = _commit_files(repo, {"cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: b\n"})
+            out_file = root / "render.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["render", "--repo", str(repo), "--base", base, "--head", head, "--summary", "--compact", "--out", str(out_file)])
+            self.assertEqual(rc, 0)
+            stdout_line = buf.getvalue().strip()
+            self.assertNotIn("\n", stdout_line)
+            summary = json.loads(stdout_line)
+            self.assertEqual(summary["output_file"], str(out_file))
+            self.assertNotIn("objects_after", summary)
+            self.assertEqual(summary["objects_after_count"], 1)
+            full = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(full["objects_after"]), 1)
+
+    def test_killswitch_multi_repo_cursor_broker_and_notify(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sf = root / "dial.json"
+            cursor = root / "cursor.json"
+            repos_file = root / "repos.txt"
+            repos_file.write_text("# comment\nacme/r1\nacme/r2\n", encoding="utf-8")
+            calls: list[tuple[str, dict[str, Any]]] = []
+
+            def _fake_call(verb: str, payload: dict[str, Any]) -> dict[str, Any]:
+                calls.append((verb, payload))
+                if payload["repository"] == "acme/r2" and len(calls) == 2:
+                    return {"proposals_scanned": 0, "labels_removed": [], "statuses_reset": [], "errors": ["boom"]}
+                return {"proposals_scanned": 1, "labels_removed": [], "statuses_reset": [], "errors": []}
+
+            with (
+                mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:9999"}),
+                mock.patch("vcs_client.call", side_effect=_fake_call),
+                mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r3"]),
+                mock.patch.object(autonomy, "pause", wraps=autonomy.pause) as pause_spy,
+            ):
+                res = killswitch.run_killswitch(
+                    repos_file=repos_file,
+                    all_managed_repos=True,
+                    execute=True,
+                    state_file=sf,
+                    state_cursor=cursor,
+                    max_workers=1,
+                    via_broker=True,
+                )
+            self.assertTrue(res["via_broker"])
+            self.assertEqual(pause_spy.call_args.kwargs.get("notify_broker"), True)
+            self.assertEqual(res["repos_total"], 3)
+            self.assertEqual(res["repos_processed"], 3)
+            self.assertEqual(res["repos_skipped"], 0)
+            self.assertEqual(len(res["errors"]), 1)
+
+            # Resume skips completed r1 and r3, retries only r2.
+            calls.clear()
+            with mock.patch("vcs_client.call", side_effect=_fake_call):
+                res2 = killswitch.run_killswitch(
+                    repos=["acme/r1", "acme/r2", "acme/r3"],
+                    execute=True,
+                    state_file=sf,
+                    state_cursor=cursor,
+                    max_workers=2,
+                    via_broker=True,
+                )
+            self.assertEqual(res2["repos_skipped"], 2)
+            self.assertEqual(res2["repos_processed"], 1)
+            self.assertEqual([c[1]["repository"] for c in calls], ["acme/r2"])
+
+    def test_clear_automerge_pagination_listing_skip_filter_backoff_and_draft(self) -> None:
+        import vcs_broker
+        from types import SimpleNamespace
+
+        sha = "d" * 40
+        sleeps: list[float] = []
+        status_reads: list[str] = []
+        list_pages: list[int] = []
+        attempts = {"list": 0}
+
+        class _PagedForge:
+            name = "github"
+            labels = True
+            commit_statuses = True
+            text_sets_labels = False
+
+            def proposal_list(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+                attempts["list"] += 1
+                if attempts["list"] == 1:
+                    raise vcs_broker.WorkspaceError("slow down", status=429, code="FORGE_RATE_LIMITED")
+                page = int(payload.get("page") or 1)
+                list_pages.append(page)
+                if page == 1:
+                    return {
+                        "proposals": [
+                            {"number": 1, "author": "alice", "source": "feat/human", "labels": [], "sourceRevision": sha},
+                            {"number": 2, "author": "bot", "source": "platform-agent/fix", "labels": [], "sourceRevision": sha},
+                        ],
+                        "truncated": True,
+                    }
+                return {
+                    "proposals": [
+                        {"number": 3, "author": "bob", "source": "feat/labeled", "labels": ["kube-agents:auto-merge"], "sourceRevision": sha},
+                        {"number": 4, "author": "carol", "source": "feat/extra", "labels": [], "sourceRevision": sha},
+                    ],
+                    "truncated": True,
+                }
+
+            def commit_status_get(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+                status_reads.append(payload["revision"])
+                return {"status": {"state": "pending"}}
+
+            def proposal_update(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+                return {"proposal": payload}
+
+        # Empty listing skips repo with 0 proposal_list calls.
+        empty_listing = SimpleNamespace(
+            scope=lambda f, r: ("github.com", r),
+            read=lambda max_age=None, scope=None: {
+                "repositories": [{"state": "listed", "proposals": [], "login": "bot"}]
+            },
+        )
+        skipped = vcs_broker.clear_automerge_marks_for_forge(
+            _PagedForge(), lambda *a, **k: {}, "acme/infra", proposal_listing=empty_listing
+        )
+        self.assertTrue(skipped["skipped_via_listing"])
+        self.assertEqual(list_pages, [])
+
+        # Paginated with cap=3, filters out #1 (human, no label, non-agent branch) before commit_status_get.
+        res = vcs_broker.clear_automerge_marks_for_forge(
+            _PagedForge(),
+            lambda *a, **k: {},
+            "acme/infra",
+            max_proposals=3,
+            viewer_login="bot",
+            sleep=sleeps.append,
+        )
+        self.assertEqual(list_pages, [1, 2])
+        self.assertTrue(res["truncated"])
+        self.assertEqual(res["proposals_scanned"], 3)
+        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(len(status_reads), 2)
+
+        # ProposalListing externalProposals cap and includeExternal passthrough.
+        import proposal_listing
+
+        class _FakeF:
+            name = "fake"
+            hosts = ("forge.example",)
+
+            def whoami(self, _api: Any) -> None:
+                return None
+
+            def proposal_list(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+                page = payload["page"]
+                items = [
+                    {
+                        "number": (page - 1) * 100 + i + 1,
+                        "author": "alice",
+                        "source": f"feat/{i}",
+                        "sourceRevision": sha,
+                        "labels": [],
+                        "updated": "2026-12-01T00:00:00Z",
+                        "url": f"https://forge.example/p/{i}",
+                    }
+                    for i in range(100)
+                ]
+                return {"proposals": items, "truncated": page < 3}
+
+        fake_f = _FakeF()
+        pl = proposal_listing.ProposalListing(
+            registry=SimpleNamespace(resolve=lambda loc: (fake_f, "acme/a")),
+            transport_for=lambda f, r: SimpleNamespace(api=lambda *a, **k: None, whoami=lambda: "bot"),
+            managed_repositories=lambda: ["fake:forge.example/acme/a"],
+        )
+        pl.run_pass()
+        default_ans = pl.read()["repositories"][0]
+        self.assertNotIn("externalProposals", default_ans)
+        ext_ans = pl.read(include_external=True)["repositories"][0]
+        self.assertEqual(len(ext_ans["externalProposals"]), proposal_listing.EXTERNAL_MAX_PER_REPO)
+        self.assertTrue(ext_ans["externalTruncated"])
+        self.assertEqual(
+            set(ext_ans["externalProposals"][0].keys()),
+            {"number", "source", "sourceRevision", "author", "labels", "updated", "url"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

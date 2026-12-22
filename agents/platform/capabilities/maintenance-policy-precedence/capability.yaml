@@ -12,12 +12,21 @@ references:
   - references/maintenance-precedence.md
 triggers:
   chat: true
-  pr: true
+  pr:
+    enabled: true
+    paths:
+      - "**/*maintenance*"
+      - "**/*exclusion*"
+      - "**/*upgrade*"
+      - "**/*cluster*"
+      - "**/*cluster*/**"
+      - "**/*.tf"
+      - "**/*.tofu"
   events:
     - kind: advisory
     - kind: drift
   schedule:
-    cron: 55 7 * * 1
+    cron: 42 12 * * 3
     enabled: true
 scope:
   default: cluster
@@ -52,3 +61,19 @@ tools_required:
   - gke
 metadata:
   proactive_issue: true
+delivery:
+  mode: rollup-issue
+  group_by: fleet
+  target_repo: primary-gitops
+  max_open_prs: 0
+  max_open_issues: 3
+  max_prs_per_run: 0
+  max_issues_per_run: 1
+  max_clusters_per_pr: 50
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

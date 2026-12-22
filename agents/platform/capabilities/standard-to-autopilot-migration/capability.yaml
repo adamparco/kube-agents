@@ -13,9 +13,22 @@ references:
 triggers:
   chat: true
   events: []
-  pr: true
+  pr:
+    enabled: true
+    paths:
+      - "**/*autopilot*"
+      - "**/*computeclass*"
+      - "**/*compute-class*"
+      - "**/*nodepool*"
+      - "**/*nodepool*/**"
+      - "**/*node-pool*"
+      - "**/*node-pool*/**"
+      - "**/*cluster*"
+      - "**/*cluster*/**"
+      - "**/*.tf"
+      - "**/*.tofu"
   schedule:
-    cron: 25 8 * * 3
+    cron: 47 19 * * 3
     enabled: true
 scope:
   default: cluster
@@ -73,3 +86,19 @@ tools_required:
   - verify
 metadata:
   proactive_issue: true
+delivery:
+  mode: rollup-issue
+  group_by: fleet
+  target_repo: primary-gitops
+  max_open_prs: 1
+  max_open_issues: 3
+  max_prs_per_run: 1
+  max_issues_per_run: 1
+  max_clusters_per_pr: 10
+  max_findings_per_run: 50
+  cooldown_hours: 24
+  waves:
+    - 1
+    - 10
+    - 50
+  shard_by: cluster

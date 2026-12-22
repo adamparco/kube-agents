@@ -143,7 +143,9 @@ RESERVED_TRIGGER_SOURCES = frozenset({"schedule", "run-now"})
 RESERVED_SOURCE_REWRITE_PREFIX = "signal-"
 EPISODE_KEY_SEPARATOR = "/"
 FOLD_KEY_SEPARATOR = "/"
+INCIDENT_KEY_SEPARATOR = "/"
 HASH_FIELD_SEPARATOR = "|"
+FLEET_REGION_LABEL = "fleet"
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SINGLE_LINE_WS_RE = re.compile(r"[\r\n\t]+")
@@ -152,6 +154,7 @@ MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 NON_DNS_LABEL_RE = re.compile(r"[^a-z0-9-]+")
 MULTI_HYPHEN_RE = re.compile(r"-{2,}")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+ZONE_SUFFIX_RE = re.compile(r"-[a-z]$")
 TASK_PARAM_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 NON_TASK_PARAM_CHAR_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 NON_IDEMPOTENCY_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -287,6 +290,29 @@ def compute_fold_key(target: dict[str, str]) -> str:
     namespace = sanitize_text(target.get("namespace", ""), MAX_TARGET_FIELD_LEN)
     workload = sanitize_text(target.get("workload", ""), MAX_TARGET_FIELD_LEN)
     return f"{cluster}{FOLD_KEY_SEPARATOR}{namespace}{FOLD_KEY_SEPARATOR}{workload}"
+
+
+def location_to_region(location: str) -> str:
+    """Normalize target.location to a region by stripping a trailing zone '-[a-z]', else 'fleet'."""
+    loc = sanitize_text(location, MAX_TARGET_FIELD_LEN).strip().lower()
+    if not loc:
+        return FLEET_REGION_LABEL
+    stripped = ZONE_SUFFIX_RE.sub("", loc)
+    return stripped or loc
+
+
+def compute_incident_key(
+    source: str, kind: str, target: dict[str, Any] | None, reason: str
+) -> str:
+    """Return the cross-cluster incident_key '<source>/<kind>/<region-or-fleet>/<reason>'."""
+    clean_source = sanitize_text(source, MAX_TARGET_FIELD_LEN).strip()
+    clean_kind = sanitize_text(kind, MAX_TARGET_FIELD_LEN).strip()
+    region = location_to_region(str((target or {}).get("location", "")))
+    clean_reason = sanitize_text(reason, MAX_REASON_LEN).strip()
+    return (
+        f"{clean_source}{INCIDENT_KEY_SEPARATOR}{clean_kind}"
+        f"{INCIDENT_KEY_SEPARATOR}{region}{INCIDENT_KEY_SEPARATOR}{clean_reason}"
+    )
 
 
 def compute_signal_id(
