@@ -249,18 +249,22 @@ def _resolve_rates_via_cbp(
         hit_reg, cached_reg = cache.get(region_key)
         if hit_reg:
             restored = _deserialize_regional_catalog(cached_reg, region)
-            if restored is not None and (not require_live or restored.pricing_source == _cbp.PRICING_SOURCE_CATALOG_LIVE):
+            if restored is not None and (
+                offline or restored.pricing_source == _cbp.PRICING_SOURCE_CATALOG_LIVE
+            ):
                 catalog = restored
         if catalog is None and shared_skus_key:
             hit_skus, cached_skus = cache.get(shared_skus_key)
             if hit_skus and isinstance(cached_skus, dict) and isinstance(cached_skus.get("skus"), list):
                 try:
-                    catalog = _cbp.extract_catalog_rates(
-                        cached_skus["skus"],
-                        region,
-                        str(cached_skus.get("source") or _cbp.PRICING_SOURCE_CATALOG_LIVE),
-                    )
-                    cache.set(region_key, _serialize_regional_catalog(catalog))
+                    cached_source = str(cached_skus.get("source") or _cbp.PRICING_SOURCE_CATALOG_LIVE)
+                    if cached_source == _cbp.PRICING_SOURCE_CATALOG_LIVE:
+                        catalog = _cbp.extract_catalog_rates(
+                            cached_skus["skus"],
+                            region,
+                            cached_source,
+                        )
+                        cache.set(region_key, _serialize_regional_catalog(catalog))
                 except _cbp.PricingError as exc:
                     raise InvalidQueryError(str(exc)) from exc
 
@@ -278,28 +282,40 @@ def _resolve_rates_via_cbp(
 
                 try:
                     active_session = credential_proxy_client.ApiSession()
-                except Exception:
+                except Exception as exc:
                     if require_live:
-                        raise
+                        raise InvalidQueryError(f"Unable to initialize live pricing session: {exc}") from exc
                     active_session = None
 
             if active_session is not None and cache.enabled and not skus_json:
-                compute_id, gke_id = _cbp.resolve_catalog_service_ids(active_session)
-                skus = [
-                    *_cbp.fetch_service_skus(active_session, compute_id),
-                    *_cbp.fetch_service_skus(active_session, gke_id),
-                ]
-                catalog = _cbp.extract_catalog_rates(skus, region, _cbp.PRICING_SOURCE_CATALOG_LIVE)
-                live_shared_key = shared_skus_key or _shared_skus_cache_key(cache)
-                cache.set(
-                    live_shared_key,
-                    {
-                        "source": _cbp.PRICING_SOURCE_CATALOG_LIVE,
-                        "service_ids": [compute_id, gke_id],
-                        "skus": skus,
-                    },
-                )
-                cache.set(_region_rates_cache_key(cache, region, False), _serialize_regional_catalog(catalog))
+                try:
+                    compute_id, gke_id = _cbp.resolve_catalog_service_ids(active_session)
+                    skus = [
+                        *_cbp.fetch_service_skus(active_session, compute_id),
+                        *_cbp.fetch_service_skus(active_session, gke_id),
+                    ]
+                    catalog = _cbp.extract_catalog_rates(skus, region, _cbp.PRICING_SOURCE_CATALOG_LIVE)
+                except Exception as exc:
+                    if require_live or session is not None:
+                        raise InvalidQueryError(f"Live Cloud Billing Catalog lookup failed: {exc}") from exc
+                    catalog = _cbp.resolve_regional_catalog(
+                        region,
+                        skus_json=skus_json,
+                        require_live=False,
+                        offline=True,
+                        session=None,
+                    )
+                else:
+                    live_shared_key = shared_skus_key or _shared_skus_cache_key(cache)
+                    cache.set(
+                        live_shared_key,
+                        {
+                            "source": _cbp.PRICING_SOURCE_CATALOG_LIVE,
+                            "service_ids": [compute_id, gke_id],
+                            "skus": skus,
+                        },
+                    )
+                    cache.set(_region_rates_cache_key(cache, region, False), _serialize_regional_catalog(catalog))
             else:
                 catalog = _cbp.resolve_regional_catalog(
                     region,
@@ -308,7 +324,13 @@ def _resolve_rates_via_cbp(
                     offline=offline,
                     session=active_session,
                 )
-                if cache.enabled and not skus_json and region_key:
+                # Never cache offline/reference SKUs under the `offline=False` key.
+                if (
+                    cache.enabled
+                    and not skus_json
+                    and region_key
+                    and (offline or catalog.pricing_source == _cbp.PRICING_SOURCE_CATALOG_LIVE)
+                ):
                     cache.set(region_key, _serialize_regional_catalog(catalog))
         except _cbp.PricingError as exc:
             raise InvalidQueryError(str(exc)) from exc
@@ -468,6 +490,15 @@ def estimate_price(
         "disclaimer": _cbp.PRICING_LABEL_DISCLAIMER if _cbp is not None else PRICING_DISCLAIMER,
     }
     if padding is not None:
+        if padding.get("padded") and (cpu_cores == 0 or memory_gib == 0):
+            padding = {
+                **padding,
+                "note": (
+                    "One resource was 0; Autopilot 1:1 to 1:6.5 ratio padding billed "
+                    "the omitted resource. To estimate a CPU-only or memory-only delta, "
+                    "price full proposed minus full current requests."
+                ),
+            }
         breakdown["autopilot_ratio_padding"] = padding
 
     return {
