@@ -2560,9 +2560,29 @@ class RecordOutcomeTests(unittest.TestCase):
             "session_id",
             "token_usage",
             "cost_usd",
+            "outcome_ledger.db",
         ):
             self.assertIn(token, doc)
+        self.assertNotIn("session_kv.db", doc)
         self.assertNotIn("\u2014", doc)
+
+    def test_record_outcome_rejects_non_finite_unserializable_and_oversized(self):
+        with patch.object(platform_mcp_server, "_findings_request") as req:
+            for bad in (
+                {"schema": "kube-agents.outcome/v1", "impact": {"modeled_monthly_usd": float("nan")}},
+                {"schema": "kube-agents.outcome/v1", "impact": {"modeled_monthly_usd": float("inf")}},
+                {"schema": "kube-agents.outcome/v1", "bad": object()},
+            ):
+                err = platform_mcp_server.record_outcome(bad)
+                self.assertTrue(err.startswith("ERROR:"), err)
+                self.assertNotIn("could not reach", err)
+            oversized = {
+                "schema": "kube-agents.outcome/v1",
+                "verdict_summary": "x" * (platform_mcp_server.OUTCOME_MAX_BODY_BYTES + 1024),
+            }
+            err_big = platform_mcp_server.record_outcome(oversized)
+            self.assertIn("exceeds maximum size", err_big)
+        req.assert_not_called()
 
 
 if __name__ == '__main__':

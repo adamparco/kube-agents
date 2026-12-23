@@ -38,7 +38,12 @@ REPO = Path(__file__).resolve().parents[3]
 # module's own `wraps` and `logger`: the helper must bind every name it reads.
 API_SERVER_STUB = '''class APIServerAdapter:
     def _http_route_table(self):
-        return [("POST", "/v1/responses", self._handle_responses), ("GET", "/health", self._handle_health)]
+        return [
+            ("POST", "/v1/responses", self._handle_responses),
+            ("POST", "/api/sessions/{id}/chat", self._handle_responses),
+            ("POST", "/api/sessions/{id}/chat/stream", self._handle_responses),
+            ("GET", "/health", self._handle_health),
+        ]
 
     async def _handle_responses(self, request):
         return request.answer
@@ -155,6 +160,17 @@ class BehaviourTest(unittest.TestCase):
         for path in ("/v1/responses", "/p/{profile}/v1/responses"):
             asyncio.run(self.handler("POST", path)(_Request(200)))
         self.assertEqual(["api_server", "api_server"], self.calls)
+
+    def test_web_console_session_chat_turns_count_unless_marked(self):
+        for path in (
+            "/api/sessions/{id}/chat",
+            "/api/sessions/{id}/chat/stream",
+            "/p/{profile}/api/sessions/{id}/chat",
+            "/p/{profile}/api/sessions/{id}/chat/stream",
+        ):
+            asyncio.run(self.handler("POST", path)(_Request(200)))
+            asyncio.run(self.handler("POST", path)(_Request(200, {RELAY_HEADER: "session-kv"})))
+        self.assertEqual(["api_server"] * 4, self.calls)
 
     def test_a_turn_with_any_marker_value_does_not_count(self):
         for header in UNCOUNTED_HEADERS:
