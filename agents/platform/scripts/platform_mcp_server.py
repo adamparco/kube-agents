@@ -1233,7 +1233,7 @@ FINDINGS_TIMEOUT_SECONDS = 20.0
 
 
 def _findings_request(method: str, path: str, body: dict | None = None) -> Any:
-    data = json.dumps(body).encode() if body is not None else None
+    data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
     headers = _session_kv_headers({"Content-Type": "application/json"} if data else None)
     req = urllib.request.Request(
         f"http://127.0.0.1:8699{path}", data=data, headers=headers, method=method
@@ -1655,16 +1655,18 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
 
 
 OUTCOME_SUBJECT = "the value ledger"
+OUTCOME_MAX_BODY_BYTES = 256 * 1024
 
 
 @mcp.tool()
 def record_outcome(outcome: dict) -> str:
     """Record one validated `kube-agents.outcome/v1` run in the persistent value ledger.
 
-    Forwards the payload to loopback Session KV (`POST /v1/value/runs`) on the
-    gateway pod so agents executing commands inside the isolated SSH sandbox
-    can persist outcomes for `GET /api/value` and the Web Console Value view
-    without holding `SESSION_KV_API_KEY` or mounting `session_kv.db`.
+    Forwards the payload to loopback Session KV (`POST /v1/value/runs`, which
+    enforces untrusted ingress) on the gateway pod so agents executing commands
+    inside the isolated SSH sandbox can persist outcomes for `GET /api/value`
+    and the Web Console Value view without holding `SESSION_KV_API_KEY` or
+    mounting `outcome_ledger.db`.
 
     Args:
         outcome: JSON object matching `kube-agents.outcome/v1`.
@@ -1697,7 +1699,13 @@ def record_outcome(outcome: dict) -> str:
     if not isinstance(outcome, dict) or not outcome:
         return "ERROR: outcome must be a non-empty JSON object matching kube-agents.outcome/v1."
     try:
-        return json.dumps(_findings_request("POST", "/v1/value/runs", outcome), indent=2)
+        encoded = json.dumps(outcome, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, OverflowError) as exc:
+        return f"ERROR: outcome payload is not valid strict JSON: {exc}"
+    if len(encoded) > OUTCOME_MAX_BODY_BYTES:
+        return f"ERROR: outcome payload exceeds maximum size of {OUTCOME_MAX_BODY_BYTES} bytes."
+    try:
+        return json.dumps(_findings_request("POST", "/v1/value/runs", outcome), indent=2, allow_nan=False)
     except Exception as exc:
         return _loopback_error(exc, OUTCOME_SUBJECT)
 

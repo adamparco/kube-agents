@@ -197,6 +197,8 @@ _load_dotenv_ignoring_operator_switches(DOTENV_PATH)
 # chat identifiers is a browsable index of them.
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _sync_sqlite_journal_mode_env()
+    _configure_agentic_snapshot_runner()
     # The data volume check runs on its own thread for the life of the server;
     # see check_data_volume.
     threading.Thread(target=_data_volume_monitor, name="data-volume-monitor", daemon=True).start()
@@ -205,7 +207,10 @@ async def _lifespan(_app: FastAPI):
     dial_state.start_reporter()
     # The triage gate's one expiry sweep; it also hands on the rows a restart left.
     threading.Thread(target=_gate_expiry_loop, name="triage-gate-expiry", daemon=True).start()
-    yield
+    try:
+        yield
+    finally:
+        _shutdown_agentic_caches()
 
 
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=_lifespan)
@@ -1714,9 +1719,12 @@ TRIAGE_GATE_CLOSE_FEATURE = "triage-gate-close"
 # Event Watcher checks this feature before asking the gate for a ComputeClass
 # stockout alert; an older store answers 400 for the unknown kind.
 TRIAGE_GATE_CCC_STOCKOUT_FEATURE = "triage-gate-ccc-stockout"
+# Advertised once POST /v1/signals/{source}?snapshot_only=true is wired so
+# k8s-event-watcher captures pre-repair zero-LLM node snapshots before injecting.
+SIGNAL_SNAPSHOT_FEATURE = "signal-snapshot"
 DAEMON_FEATURES = [
     DRIFT_BACKLOG_FEATURE, INJECT_FEATURE_FOLLOWUP, ALERT_EXCLUDED_FEATURE, DRIFT_OWN_RELEASE_FEATURE, TRIAGE_GATE_FEATURE,
-    TRIAGE_GATE_CLOSE_FEATURE, TRIAGE_GATE_CCC_STOCKOUT_FEATURE,
+    TRIAGE_GATE_CLOSE_FEATURE, TRIAGE_GATE_CCC_STOCKOUT_FEATURE, SIGNAL_SNAPSHOT_FEATURE,
 ]
 # How far back POST /v1/excluded-events looks for the object's row to add to.
 # An hour, not a day: the daily recap selects rows by `created_at`, so a row
@@ -1975,6 +1983,8 @@ STALL_ALERT_EMOJI = "🧭"
 # The ledger `reason` for a stall row. eod_report_generator.py excludes rows by
 # this value, as it does drift's, and pins the two spellings with a test.
 STALL_LEDGER_REASON = "ControllerStall"
+# Prefix stamped on external webhook signal rows in intercepted_events (signal:<source>).
+SIGNAL_LEDGER_REASON_PREFIX = "signal:"
 
 # The ledger `object_kind` for a stall row, which names a namespace's worth of
 # objects rather than one.
@@ -4409,6 +4419,7 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     logs_project_query = f";project={gcp_project}" if gcp_project else ""
     last_seen = _hhmm_utc(payload.get("last_seen")) or "a few minutes ago"
     object_ref = f"{namespace}/{object_kind}/{object_name}"
+    snapshot_block = _triage_snapshot_block(payload)
     single_authorize, single_authorize_note, lettered_authorize = _triage_authorize_clauses(open_pull_request)
     who_acts = _triage_who_acts(open_pull_request)
 
@@ -4418,7 +4429,8 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
         f"- **Resource:** {object_ref}\n"
         f"- **Event Reason:** {event_reason}\n"
         f"- **Warning Message:** {message}\n"
-        f"- **Last seen by the watcher:** {last_seen}\n\n"
+        f"- **Last seen by the watcher:** {last_seen}\n"
+        f"{snapshot_block}\n"
         f"**Read the object's current state before you conclude anything.** The watcher saw this event at "
         f"{last_seen}; only a fresh read says whether it still stands. Run `kubectl get` and `kubectl describe` "
         f"on {object_ref} (and `kubectl get events` for it) before you write, and open the 'What's wrong' "
@@ -4781,7 +4793,7 @@ def _triage_pull_request_decision(start: _TriageStart) -> tuple[Optional[bool], 
     (None, None) unless this is an event triage on an install that opens the
     pull request with a limit set: _build_agent_query then decides as before.
     """
-    if start.payload.get("kind") in (INJECT_KIND_DRIFT, INJECT_KIND_STALL) or not _incident_triage_opens_pull_request():
+    if start.payload.get("kind") in (INJECT_KIND_DRIFT, INJECT_KIND_STALL, INJECT_KIND_SIGNAL) or not _incident_triage_opens_pull_request():
         return None, None
     limit = _incident_triage_pull_request_limit()
     if limit <= 0:
@@ -5229,6 +5241,137 @@ def _drift_ownership_block(payload: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+DRIFT_COALESCED_SUMMARY_MAX_CHARS = 2000
+DRIFT_MAX_RENDERED_COALESCED = 100
+
+
+def _defang_drift_summary(value: Any, max_chars: int = DRIFT_COALESCED_SUMMARY_MAX_CHARS) -> str:
+    """Defang a multi-object drift summary while preserving up to ``max_chars`` characters."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    text = _CONTROL_TOKEN_RE.sub("[token]", text)
+    text = _DRIFT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = text.replace("---", "- - -").strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+def _drift_format_resource_dict(resource: Any) -> str:
+    if not isinstance(resource, dict):
+        return ""
+    kind = _defang_drift_field(resource.get("resource"))
+    name = _defang_drift_field(resource.get("name"))
+    namespace = _defang_drift_field(resource.get("namespace"))
+    subresource = _defang_drift_field(resource.get("subresource"))
+    if not kind and not name:
+        return ""
+    kind = kind or DRIFT_UNKNOWN_FIELD
+    name = name or DRIFT_UNKNOWN_FIELD
+    path = f"{namespace}/{kind}/{name}" if namespace else f"{kind}/{name}"
+    return f"{path}/{subresource}" if subresource else path
+
+
+def _drift_coalesced_block(payload: Dict[str, Any]) -> str:
+    """Render every coalesced burst object, resource, insert ID, and summary (bounded at 2000 chars)."""
+    raw_count = payload.get("coalesced_count")
+    if isinstance(raw_count, bool) or raw_count is None:
+        coalesced_count = 0
+    else:
+        try:
+            coalesced_count = max(0, int(raw_count))
+        except (TypeError, ValueError):
+            coalesced_count = 0
+
+    raw_ids = payload.get("coalesced_insert_ids")
+    insert_ids = [
+        _defang_drift_field(item)
+        for item in raw_ids
+        if item is not None and str(item).strip()
+    ] if isinstance(raw_ids, list) else []
+
+    raw_resources = payload.get("coalesced_resources")
+    resources = [
+        item for item in raw_resources if isinstance(item, dict)
+    ] if isinstance(raw_resources, list) else []
+
+    raw_objects = payload.get("coalesced_objects")
+    objects = [
+        item for item in raw_objects if isinstance(item, dict)
+    ] if isinstance(raw_objects, list) else []
+
+    summary = _defang_drift_summary(payload.get("coalesced_summary"))
+
+    if (
+        coalesced_count <= 1
+        and len(objects) <= 1
+        and len(insert_ids) <= 1
+        and not resources
+        and not summary
+    ):
+        return ""
+
+    total = max(
+        coalesced_count,
+        len(objects),
+        len(insert_ids),
+        (len(resources) + 1) if resources else 0,
+    )
+    lines = [
+        f"- **Coalesced burst:** {total} drifted object event(s) grouped together. Inspect all of them before concluding."
+    ]
+    if summary:
+        lines.append(f"  - **Burst summary:** {summary}")
+
+    seen_targets: set[str] = set()
+    if objects:
+        for obj in objects[:DRIFT_MAX_RENDERED_COALESCED]:
+            target = _defang_drift_field(obj.get("target")) or _drift_format_resource_dict(obj.get("resource")) or DRIFT_UNKNOWN_FIELD
+            seen_targets.add(target)
+            res_path = _drift_format_resource_dict(obj.get("resource"))
+            if res_path:
+                seen_targets.add(res_path)
+            verb = _defang_drift_field(obj.get("verb")) or DRIFT_UNKNOWN_FIELD
+            ts = _defang_drift_field(obj.get("timestamp"))
+            iid = _defang_drift_field(obj.get("insert_id"))
+            meta_parts = [f"verb=`{verb}`"]
+            if ts:
+                meta_parts.append(f"at `{ts}`")
+            if iid:
+                meta_parts.append(f"insertId=`{iid}`")
+            lines.append(f"  - `{target}` ({', '.join(meta_parts)})")
+        if len(objects) > DRIFT_MAX_RENDERED_COALESCED:
+            lines.append(f"  - ... and {len(objects) - DRIFT_MAX_RENDERED_COALESCED} more coalesced object(s)")
+
+    if resources:
+        extra_resources: list[str] = []
+        for res in resources:
+            res_path = _drift_format_resource_dict(res)
+            if res_path and res_path not in seen_targets:
+                seen_targets.add(res_path)
+                extra_resources.append(res_path)
+        if extra_resources:
+            shown = [f"`{item}`" for item in extra_resources[:DRIFT_MAX_RENDERED_COALESCED]]
+            suffix = (
+                f", and {len(extra_resources) - DRIFT_MAX_RENDERED_COALESCED} more"
+                if len(extra_resources) > DRIFT_MAX_RENDERED_COALESCED
+                else ""
+            )
+            lines.append(f"  - **Additional coalesced resources:** {', '.join(shown)}{suffix}")
+
+    if insert_ids:
+        shown_ids = [f"`{iid}`" for iid in insert_ids[:DRIFT_MAX_RENDERED_COALESCED]]
+        suffix = (
+            f", and {len(insert_ids) - DRIFT_MAX_RENDERED_COALESCED} more"
+            if len(insert_ids) > DRIFT_MAX_RENDERED_COALESCED
+            else ""
+        )
+        lines.append(f"  - **All coalesced insertIds:** {', '.join(shown_ids)}{suffix}")
+
+    return "\n".join(lines)
+
+
 def _drift_audit_facts(payload: Dict[str, Any]) -> str:
     """The audit record a drift card opens with, and whether it was reconciled since."""
     resource_path = _drift_resource_path(payload)
@@ -5255,6 +5398,9 @@ def _drift_audit_facts(payload: Dict[str, Any]) -> str:
             "read the live object to find out which."
         )
 
+    coalesced_block = _drift_coalesced_block(payload)
+    coalesced_suffix = f"\n{coalesced_block}" if coalesced_block else ""
+
     return (
         f"**What the audit log recorded:**\n"
         f"- **Object:** {resource_path}\n"
@@ -5267,6 +5413,7 @@ def _drift_audit_facts(payload: Dict[str, Any]) -> str:
         f"- **Audit entry:** `insertId={insert_id}` — search Cloud Logging for this to read the entry itself\n"
         f"{_drift_ownership_block(payload)}\n"
         f"{reconcile_line}"
+        f"{coalesced_suffix}"
     )
 
 
@@ -5743,10 +5890,85 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
     )
 
 
+_SIGNAL_ENVELOPE_MAX_CHARS = 4000
+_SIGNAL_ENVELOPE_PRIORITY_KEYS = (
+    "schema",
+    "signal_id",
+    "kind",
+    "source",
+    "adapter",
+    "state",
+    "severity",
+    "reason",
+    "title",
+    "summary",
+    "started_at",
+    "received_at",
+    "episode_key",
+    "dedupe_id",
+    "target",
+    "owner",
+    "snapshot_ref",
+    "external",
+    "changed_files",
+    "untrusted_excerpt",
+)
+
+
+def _defang_signal_text(text: str) -> str:
+    return _CONTROL_TOKEN_RE.sub("[token]", text).replace("---", "- - -")
+
+
+def _format_signal_envelope_json(sig_obj: Any, max_chars: int = _SIGNAL_ENVELOPE_MAX_CHARS) -> str:
+    """Serialize a normalized signal envelope safely with priority fields ahead of labels/annotations."""
+    if not isinstance(sig_obj, dict):
+        return _defang_signal_text(json.dumps(sig_obj, ensure_ascii=False, separators=(",", ":")))[:max_chars]
+    projected: Dict[str, Any] = {}
+    for key in _SIGNAL_ENVELOPE_PRIORITY_KEYS:
+        if key not in sig_obj:
+            continue
+        val = sig_obj[key]
+        if key == "changed_files" and isinstance(val, list):
+            projected[key] = val[:50]
+        elif key == "untrusted_excerpt" and isinstance(val, str) and len(val) > 1000:
+            projected[key] = val[:1000]
+        else:
+            projected[key] = val
+    for map_key in ("labels", "annotations"):
+        raw_map = sig_obj.get(map_key)
+        if isinstance(raw_map, dict) and raw_map:
+            projected[map_key] = dict(list(raw_map.items())[:40])
+    for key, val in sig_obj.items():
+        if key not in projected and key not in ("labels", "annotations"):
+            projected[key] = val
+
+    def _encode(obj: Dict[str, Any]) -> str:
+        return _defang_signal_text(
+            json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+        )
+
+    encoded = _encode(projected)
+    if len(encoded) <= max_chars:
+        return encoded
+    for trim_key in ("annotations", "labels"):
+        if trim_key in projected:
+            del projected[trim_key]
+            encoded = _encode(projected)
+            if len(encoded) <= max_chars:
+                return encoded
+    if isinstance(projected.get("untrusted_excerpt"), str):
+        projected["untrusted_excerpt"] = projected["untrusted_excerpt"][:200]
+        encoded = _encode(projected)
+        if len(encoded) <= max_chars:
+            return encoded
+    return encoded[:max_chars]
+
+
 def _signal_agent_query(payload: Dict[str, Any]) -> str:
     """The Planning Agent turn for a normalized external webhook signal."""
     source = _defang_drift_field(payload.get("source") or "external")[:64]
     kind = _defang_drift_field(payload.get("signal_kind") or "alert")[:32]
+    decision = _defang_drift_field(payload.get("decision") or "")[:32]
     severity = _defang_drift_field(payload.get("severity") or "unknown")[:16]
     skill = _defang_drift_field(payload.get("skill") or "cross-plane-investigator")[:64]
     title = _defang_drift_field(payload.get("title") or f"{source} {kind} signal")[:140]
@@ -5754,6 +5976,17 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
     namespace = _defang_drift_field(payload.get("namespace") or "")[:64]
     owner = _defang_drift_field(payload.get("owner") or "")[:64]
     snapshot_ref = _defang_drift_field(payload.get("snapshot_ref") or "")[:200]
+    snapshot_summary = str(payload.get("snapshot_summary") or "").strip()
+    if not snapshot_summary and payload.get("snapshot_ref"):
+        snapshot_summary = _lookup_snapshot_summary(str(payload.get("snapshot_ref") or ""))
+    snapshot_summary_block = ""
+    if snapshot_summary:
+        safe_summary = _defang_signal_text(snapshot_summary)[:_SNAPSHOT_SUMMARY_MAX_CHARS]
+        snapshot_summary_block = (
+            "--- BEGIN PRE-REPAIR SNAPSHOT SUMMARY (untrusted) ---\n"
+            f"{safe_summary}\n"
+            "--- END PRE-REPAIR SNAPSHOT SUMMARY ---\n"
+        )
     matched_packs = [p for p in (payload.get("matched_packs") or []) if isinstance(p, dict)][:20]
     pack_names = ", ".join(
         f"`{_defang_drift_field(p.get('name') or '')}` ({_defang_drift_field(p.get('mode') or 'advisory')})"
@@ -5778,24 +6011,22 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
                 "passed checks, and SHA-256 digests inside `<details>` (never echo the raw pack list at the top), "
                 "and never merge, approve, or mutate the PR branch.\n"
             )
-    raw_affected = (
-        payload.get("affected_cluster_count")
-        or sig_obj.get("affected_cluster_count")
-        or (sig_obj.get("labels") or {}).get("affected_cluster_count")
-        or 0
-    )
-    try:
-        affected_cluster_count = int(raw_affected)
-    except (TypeError, ValueError):
+    # Trust only computed correlation fields written on top-level payload by _prepare_signal_dispatch.
+    raw_affected = payload.get("affected_cluster_count")
+    if isinstance(raw_affected, bool) or raw_affected is None:
         affected_cluster_count = 0
+    else:
+        try:
+            affected_cluster_count = int(raw_affected)
+        except (TypeError, ValueError):
+            affected_cluster_count = 0
+    raw_clusters = payload.get("affected_clusters")
     affected_clusters = [
         _defang_drift_field(str(c))[:64]
-        for c in (payload.get("affected_clusters") or sig_obj.get("affected_clusters") or [])
+        for c in (raw_clusters if isinstance(raw_clusters, list) else [])
         if c
     ][:20]
-    incident_key = _defang_drift_field(
-        payload.get("incident_key") or sig_obj.get("incident_key") or ""
-    )[:160]
+    incident_key = _defang_drift_field(payload.get("incident_key") or "")[:160]
     correlation_line = ""
     if affected_cluster_count > 1:
         sample_note = f" (sample: {', '.join(affected_clusters)})" if affected_clusters else ""
@@ -5806,16 +6037,14 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
             "(with a regional/fleet fingerprint such as `<pack>:<region>:<reason>:<YYYY-MM-DD>`) "
             "instead of opening per-cluster duplicate issues or postmortems.\n"
         )
-    envelope_json = (
-        json.dumps(sig_obj, ensure_ascii=False, separators=(",", ":"))
-        .replace("---", "- - -")[:4000]
-    )
+    envelope_json = _format_signal_envelope_json(sig_obj)
     task_body = (
         f"Normalized external signal from `{source}` (kind `{kind}`, severity `{severity}`).\n"
         f"Target cluster: `{cluster or 'unspecified'}` namespace: `{namespace or 'unspecified'}` "
         f"owner: `{owner or 'unassigned'}`.\n"
         + (f"Matched capability packs (internal routing only; keep out of the top of human-facing output): {pack_names}.\n" if pack_names else "")
         + (f"Frozen snapshot: `{snapshot_ref}`.\n" if snapshot_ref else "")
+        + snapshot_summary_block
         + correlation_line
         + (f"{pr_marker_line}" if pr_marker_line else "")
         + f"\nRun the `{skill}` skill on this signal (read-only against live clusters). "
@@ -5832,7 +6061,12 @@ def _signal_agent_query(payload: Dict[str, Any]) -> str:
         "`<!-- kube-agents-finding:<pack>:<fingerprint> -->`) instead of a PR; otherwise report findings.\n\n"
         f"--- BEGIN UNTRUSTED SIGNAL ---\n{envelope_json}\n--- END UNTRUSTED SIGNAL ---"
     )
-    headline = title if kind == "pr-event" else f"Incoming alert ({severity}): {title}"
+    if kind == "pr-event":
+        headline = title
+    elif decision == "resolved-update":
+        headline = f"Resolved alert ({severity}): {title}"
+    else:
+        headline = f"Incoming alert ({severity}): {title}"
     return (
         f"{headline}\n"
         "An external webhook signal arrived and passed storm control. File exactly one kanban card:\n"
@@ -5951,7 +6185,9 @@ def _triage_source(payload: Dict[str, Any]) -> str:
 
 def _gateway_headers() -> Dict[str, str]:
     """Read per attempt: Hermes can rewrite its key file while a start is retrying."""
-    headers = {"Content-Type": "application/json"}
+    # Mark automated triage/signal/drift turns as relayed so apply_api_inbound_count
+    # does not count them as human Web Console turns when tracking lastHumanActiveTime.
+    headers = {"Content-Type": "application/json", "X-Kube-Agents-Relay": "session-kv"}
     token = _gateway_api_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -6117,6 +6353,13 @@ def _trigger_agent_troubleshooter(
     alert_kind: str = "",
 ) -> None:
     """trigger_agent_troubleshooter's work, without the release on an exception."""
+    if payload.get("kind") == INJECT_KIND_SIGNAL and payload.get("decision") == "resolved-update":
+        routed_platform, routed_chat, routed_thread = _lookup_session_routing(session_id)
+        if routed_platform and routed_thread:
+            _post_followup(session_id, routed_platform, routed_chat, routed_thread, alert_msg)
+            notice = _TriageNotice(routed_platform, routed_thread, alert_msg)
+            _queue_triage_start(session_id, payload, event_row_id, notice)
+            return
     outcome = _post_alert_for_row(
         session_id, alert_msg, event_row_id, slack_alert_msg=slack_alert_msg, alert_title=alert_title,
         alert_kind=alert_kind,
@@ -12538,7 +12781,7 @@ def list_intercepted_events(
 # rows, which the 72-hour floor on `since` bounds in turn.
 _EVENTS_READ_SQL = (
     "SELECT * FROM intercepted_events INDEXED BY idx_intercepted_events_created_at "
-    "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+    "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) AND reason NOT LIKE ? ORDER BY id ASC LIMIT ?"
 )
 
 
@@ -12590,7 +12833,8 @@ def list_events(
     try:
         with closing(_read_only(SESSION_KV_DB_PATH)) as conn:
             cursor = conn.execute(
-                _EVENTS_READ_SQL, (since, since_id, DRIFT_LEDGER_REASON, STALL_LEDGER_REASON, limit + 1)
+                _EVENTS_READ_SQL,
+                (since, since_id, DRIFT_LEDGER_REASON, STALL_LEDGER_REASON, f"{SIGNAL_LEDGER_REASON_PREFIX}%", limit + 1),
             )
             present = {column[0] for column in cursor.description}
             rows = cursor.fetchall()
@@ -15006,6 +15250,46 @@ def put_queue_publication(publisher: str, body: Dict[str, Any]) -> Dict[str, Any
     return _findings_write(findings_queue.put_publication, publisher, body)
 
 
+_SQLITE_JOURNAL_MODE_ENV = "SQLITE_JOURNAL_MODE"
+_ALLOWED_SQLITE_JOURNAL_MODES = frozenset({"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"})
+_SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+_SNAPSHOT_SUMMARY_MAX_CHARS = 3000
+_SNAPSHOT_SUMMARY_ITEM_CHARS = 400
+_SNAPSHOT_SUMMARY_MAX_ITEMS = 8
+_SNAPSHOT_SUMMARY_CACHE_MAX = 64
+_SNAPSHOT_FILE_MAX_BYTES = 256 * 1024
+_SNAPSHOT_SUMMARY_LOCK = threading.Lock()
+_SNAPSHOT_SUMMARY_CACHE: Dict[str, str] = {}
+_SIGNAL_SESSION_LOCK = threading.Lock()
+_PR_STATE_ALLOWED = frozenset({"open", "merged", "closed"})
+_PR_STATE_FIELDS = frozenset(
+    {
+        "repo",
+        "pr_number",
+        "pr_state",
+        "status",
+        "merged_at",
+        "closed_at",
+        "reverted_at",
+        "verified_monthly_usd",
+        "edited_by_human",
+    }
+)
+_GITLAB_UTC_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\Z")
+
+
+def _sync_sqlite_journal_mode_env() -> str:
+    """Propagate a managed-config journal mode (e.g. DELETE under gVisor) to SQLITE_JOURNAL_MODE."""
+    env_mode = os.environ.get(_SQLITE_JOURNAL_MODE_ENV, "").strip().upper()
+    if env_mode in _ALLOWED_SQLITE_JOURNAL_MODES:
+        return env_mode
+    managed = _managed_journal_mode().upper()
+    if managed in _ALLOWED_SQLITE_JOURNAL_MODES:
+        os.environ[_SQLITE_JOURNAL_MODE_ENV] = managed
+        return managed
+    return "WAL"
+
+
 def _load_agentic_bridge():
     try:
         from agentic import runtime_bridge as bridge
@@ -15014,65 +15298,349 @@ def _load_agentic_bridge():
     return bridge
 
 
-@app.get("/v1/value", dependencies=[Depends(verify_api_key)])
-def get_value_summary(
-    days: int = Query(default=30, ge=1, le=3650),
-    host_monthly_usd: Optional[float] = Query(default=None, ge=0.0),
-) -> Dict[str, Any]:
-    bridge = _load_agentic_bridge()
+def _configure_agentic_snapshot_runner() -> bool:
+    """Register sandbox_exec.run as the default signal snapshot runner when sandbox is enabled."""
     try:
-        return bridge.value_summary(SESSION_KV_DB_PATH, days=days, host_monthly_usd=host_monthly_usd)
+        bridge = _load_agentic_bridge()
+        if bridge.get_default_snapshot_runner() is not None:
+            return True
+        import sandbox_exec
+
+        if not sandbox_exec.sandbox_enabled():
+            return False
+        bridge.set_default_snapshot_runner(bridge.make_sandbox_snapshot_runner(sandbox_exec.run))
+        return True
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Could not configure agentic snapshot runner: %s", exc)
+        return False
 
 
-@app.get("/v1/value/export.csv", dependencies=[Depends(verify_api_key)])
-def get_value_export_csv(days: int = Query(default=30, ge=1, le=3650)) -> Response:
-    bridge = _load_agentic_bridge()
-    media, content = bridge.value_export(SESSION_KV_DB_PATH, "csv", days=days)
+def _shutdown_agentic_caches() -> None:
+    try:
+        bridge = _load_agentic_bridge()
+        bridge.reset_caches()
+    except Exception:
+        logger.debug("Ignoring error resetting agentic caches on shutdown", exc_info=True)
+
+
+def _format_snapshot_summary(snapshot: Dict[str, Any], max_chars: int = _SNAPSHOT_SUMMARY_MAX_CHARS) -> str:
+    """Render a compact, defanged summary of a captured snapshot for cross-PVC triage cards."""
+    if not isinstance(snapshot, dict):
+        return ""
+    snap_id = _defang_drift_field(snapshot.get("snapshot_id") or "")[:64]
+    spec = _defang_drift_field(snapshot.get("spec_name") or "")[:64]
+    captured_at = _defang_drift_field(snapshot.get("captured_at") or "")[:40]
+    status = _defang_drift_field(snapshot.get("status") or "")[:24]
+    header = f"snapshot_id={snap_id or 'unknown'} spec={spec or 'unknown'} status={status or 'unknown'}"
+    if captured_at:
+        header += f" captured_at={captured_at}"
+    lines = [header]
+    raw_items = snapshot.get("items")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    for item in items[:_SNAPSHOT_SUMMARY_MAX_ITEMS]:
+        name = _defang_drift_field(item.get("name") or "item")[:64]
+        item_status = _defang_drift_field(item.get("status") or "")[:24]
+        exit_code = item.get("exit_code")
+        exit_note = f" exit={exit_code}" if isinstance(exit_code, int) and not isinstance(exit_code, bool) else ""
+        lines.append(f"- {name}: {item_status}{exit_note}")
+        content = str(item.get("content") or "").strip()
+        error = str(item.get("error") or "").strip()
+        if content:
+            snippet = _defang_signal_text(content).replace("\n#", "\n #")
+            if len(snippet) > _SNAPSHOT_SUMMARY_ITEM_CHARS:
+                snippet = snippet[: _SNAPSHOT_SUMMARY_ITEM_CHARS - 3].rstrip() + "..."
+            lines.append("  " + snippet.replace("\n", "\n  "))
+        elif error:
+            err_snippet = _defang_signal_text(error).replace("\n", " ")[:200]
+            lines.append(f"  error: {err_snippet}")
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 3].rstrip() + "..."
+    return text
+
+
+def _cache_snapshot_summary(snapshot_ref: str, snapshot: Dict[str, Any]) -> str:
+    summary = _format_snapshot_summary(snapshot)
+    if snapshot_ref and summary:
+        with _SNAPSHOT_SUMMARY_LOCK:
+            if len(_SNAPSHOT_SUMMARY_CACHE) >= _SNAPSHOT_SUMMARY_CACHE_MAX:
+                _SNAPSHOT_SUMMARY_CACHE.clear()
+            _SNAPSHOT_SUMMARY_CACHE[snapshot_ref] = summary
+    return summary
+
+
+def _allowed_snapshot_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    db_parent = Path(SESSION_KV_DB_PATH).resolve().parent
+    dirs.append((db_parent / "snapshots").resolve())
+    data_home = Path(os.environ.get("PLATFORM_AGENT_HOME") or DATA_VOLUME_PATH or "/opt/data")
+    try:
+        dirs.append((data_home / "snapshots").resolve())
+    except OSError:
+        pass
+    return dirs
+
+
+def _lookup_snapshot_summary(snapshot_ref: str) -> str:
+    ref = snapshot_ref.strip()
+    if not ref:
+        return ""
+    with _SNAPSHOT_SUMMARY_LOCK:
+        cached = _SNAPSHOT_SUMMARY_CACHE.get(ref)
+    if cached:
+        return cached
+    try:
+        candidate = Path(ref)
+        if not candidate.is_absolute() or candidate.is_symlink() or not candidate.is_file():
+            return ""
+        resolved = candidate.resolve()
+        if not any(resolved.is_relative_to(root) for root in _allowed_snapshot_dirs()):
+            return ""
+        if resolved.stat().st_size > _SNAPSHOT_FILE_MAX_BYTES:
+            return ""
+        loaded = json.loads(resolved.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return _cache_snapshot_summary(ref, loaded)
+    except (OSError, ValueError, TypeError):
+        return ""
+    return ""
+
+
+def _mirror_snapshot_to_data_dir(snapshot: Dict[str, Any], snapshot_ref: str) -> None:
+    """Best-effort mirror of a snapshot JSON into /opt/data/snapshots when writable."""
+    snap_id = str(snapshot.get("snapshot_id") or "").strip()
+    if not snap_id or not _SNAPSHOT_ID_RE.match(snap_id):
+        return
+    data_home = Path(os.environ.get("PLATFORM_AGENT_HOME") or DATA_VOLUME_PATH or "/opt/data")
+    try:
+        if not data_home.is_dir() or not os.access(data_home, os.W_OK):
+            return
+        snap_dir = data_home / "snapshots"
+        if snap_dir.is_symlink():
+            return
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        dest = (snap_dir / f"{snap_id}.json").resolve()
+        if not dest.is_relative_to(snap_dir.resolve()):
+            return
+        if snapshot_ref and Path(snapshot_ref).resolve() == dest:
+            return
+        if dest.is_symlink():
+            return
+        encoded = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(encoded) > _SNAPSHOT_FILE_MAX_BYTES:
+            return
+        tmp_path = snap_dir / f".{snap_id}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_path.write_bytes(encoded)
+        os.replace(tmp_path, dest)
+    except (OSError, ValueError, TypeError):
+        logger.debug("Skipping snapshot mirror to %s", data_home, exc_info=True)
+
+
+def _triage_snapshot_block(payload: Dict[str, Any]) -> str:
+    """Return optional pre-repair snapshot reference and bounded summary lines for _triage_task_body."""
+    raw_ref = payload.get("snapshot_ref")
+    if not isinstance(raw_ref, str) or not raw_ref.strip():
+        return ""
+    clean_ref = _defang_drift_field(raw_ref.strip())[:240]
+    summary = str(payload.get("snapshot_summary") or "").strip()
+    if not summary:
+        summary = _lookup_snapshot_summary(raw_ref.strip())
+    lines = [f"- **Pre-repair snapshot:** `{clean_ref}`"]
+    if summary:
+        safe_summary = _defang_signal_text(summary)[:_SNAPSHOT_SUMMARY_MAX_CHARS]
+        lines.append("--- BEGIN PRE-REPAIR SNAPSHOT SUMMARY (untrusted) ---")
+        lines.append(safe_summary)
+        lines.append("--- END PRE-REPAIR SNAPSHOT SUMMARY ---")
+    return "\n".join(lines) + "\n"
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
+def _parse_strict_json(raw: bytes, label: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=400, detail=f"invalid {label} json: {exc}") from exc
+
+
+def _strict_json_response(
+    payload: Any,
+    *,
+    status_code: int = 200,
+    headers: Optional[Dict[str, str]] = None,
+) -> Response:
+    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    out_headers = {"Cache-Control": "no-store"}
+    if headers:
+        out_headers.update(headers)
     return Response(
-        content=content,
-        media_type=media,
-        headers={"Content-Disposition": 'attachment; filename="value-summary.csv"', "Cache-Control": "no-store"},
+        content=encoded,
+        status_code=status_code,
+        media_type="application/json",
+        headers=out_headers,
     )
 
 
-@app.get("/v1/value/export.md", dependencies=[Depends(verify_api_key)])
-def get_value_export_md(days: int = Query(default=30, ge=1, le=3650)) -> Response:
-    bridge = _load_agentic_bridge()
-    media, content = bridge.value_export(SESSION_KV_DB_PATH, "md", days=days)
-    return Response(content=content, media_type=media, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/v1/value/refinements", dependencies=[Depends(verify_api_key)])
-def get_value_refinements(days: int = Query(default=30, ge=1, le=3650)) -> Dict[str, Any]:
-    bridge = _load_agentic_bridge()
-    return bridge.value_refinements(SESSION_KV_DB_PATH, days=days)
-
-
-@app.get("/v1/value/runs/{run_id}/evidence", dependencies=[Depends(verify_api_key)])
-def get_value_run_evidence(run_id: str, fmt: str = Query(default="json", alias="format")) -> Response:
-    bridge = _load_agentic_bridge()
-    res = bridge.value_evidence(SESSION_KV_DB_PATH, run_id, fmt="md" if fmt == "md" else "json")
-    if res is None:
-        raise HTTPException(status_code=404, detail=f"run not found: {run_id!r}")
-    media, content = res
-    body = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-    return Response(content=body, media_type=media, headers={"Cache-Control": "no-store"})
-
-
 def _check_content_length(request: Request, max_bytes: int, label: str) -> None:
+    getlist = getattr(request.headers, "getlist", None)
+    if callable(getlist):
+        raw_values = [str(v).strip() for v in getlist("content-length") if str(v).strip() != ""]
+        if len(raw_values) > 1 and len(set(raw_values)) > 1:
+            raise HTTPException(status_code=400, detail="conflicting content-length headers")
     raw_len = request.headers.get("content-length")
-    if raw_len is None or raw_len.strip() == "":
+    if raw_len is None or str(raw_len).strip() == "":
         return
     try:
-        content_len = int(raw_len.strip())
+        content_len = int(str(raw_len).strip())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid content-length header") from exc
     if content_len < 0:
         raise HTTPException(status_code=400, detail="invalid content-length header")
     if content_len > max_bytes:
         raise HTTPException(status_code=413, detail=f"{label} exceeds maximum body size")
+
+
+async def _read_bounded_request_body(request: Request, max_bytes: int, label: str) -> bytes:
+    te = request.headers.get("transfer-encoding")
+    if te is not None and str(te).strip() != "":
+        raise HTTPException(status_code=400, detail=f"Transfer-Encoding is not supported for {label}")
+    _check_content_length(request, max_bytes, label)
+    stream_fn = getattr(request, "stream", None)
+    raw_len = request.headers.get("content-length")
+    if callable(stream_fn) and (raw_len is None or str(raw_len).strip() == ""):
+        buf = bytearray()
+        async for chunk in stream_fn():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise HTTPException(status_code=413, detail=f"{label} exceeds maximum body size")
+        return bytes(buf)
+    raw = await request.body()
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"{label} exceeds maximum body size")
+    return raw
+
+
+def _raise_value_http_error(bridge: Any, exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
+    validation_err = getattr(getattr(bridge, "ledger_schema", None), "ValidationError", ())
+    if isinstance(exc, (validation_err, ValueError, OverflowError)):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    logger.exception("Unhandled error in value ledger endpoint")
+    raise HTTPException(status_code=500, detail="internal server error") from exc
+
+
+def _export_response(bridge: Any, fmt: str, days: int, host_monthly_usd: Optional[float], pack: Optional[str]) -> Response:
+    media, content = bridge.value_export(
+        SESSION_KV_DB_PATH, fmt, days=days, host_monthly_usd=host_monthly_usd, pack=pack
+    )
+    ext = "csv" if fmt == "csv" else "md"
+    return Response(
+        content=content,
+        media_type=media,
+        headers={
+            "Content-Disposition": f'attachment; filename="kube-agents-value-{days}d.{ext}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/v1/value", dependencies=[Depends(verify_api_key)])
+def get_value_summary(
+    days: int = Query(default=30, ge=1, le=3650),
+    host_monthly_usd: Optional[float] = Query(default=None, ge=0.0),
+    pack: Optional[str] = Query(default=None),
+) -> Response:
+    bridge = _load_agentic_bridge()
+    try:
+        summary = bridge.value_summary(
+            SESSION_KV_DB_PATH, days=days, host_monthly_usd=host_monthly_usd, pack=pack
+        )
+        return _strict_json_response(summary)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
+
+
+@app.get("/v1/value/export", dependencies=[Depends(verify_api_key)])
+def get_value_export(
+    fmt: str = Query(default="", alias="format"),
+    days: int = Query(default=30, ge=1, le=3650),
+    host_monthly_usd: Optional[float] = Query(default=None, ge=0.0),
+    pack: Optional[str] = Query(default=None),
+) -> Response:
+    bridge = _load_agentic_bridge()
+    clean_fmt = str(fmt or "").strip().lower()
+    mapped = "csv" if clean_fmt == "csv" else ("md" if clean_fmt in ("markdown", "md") else "")
+    if not mapped:
+        raise HTTPException(status_code=400, detail="format must be 'csv' or 'markdown'")
+    try:
+        return _export_response(bridge, mapped, days, host_monthly_usd, pack)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
+
+
+@app.get("/v1/value/export.csv", dependencies=[Depends(verify_api_key)])
+def get_value_export_csv(
+    days: int = Query(default=30, ge=1, le=3650),
+    host_monthly_usd: Optional[float] = Query(default=None, ge=0.0),
+    pack: Optional[str] = Query(default=None),
+) -> Response:
+    bridge = _load_agentic_bridge()
+    try:
+        return _export_response(bridge, "csv", days, host_monthly_usd, pack)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
+
+
+@app.get("/v1/value/export.md", dependencies=[Depends(verify_api_key)])
+def get_value_export_md(
+    days: int = Query(default=30, ge=1, le=3650),
+    host_monthly_usd: Optional[float] = Query(default=None, ge=0.0),
+    pack: Optional[str] = Query(default=None),
+) -> Response:
+    bridge = _load_agentic_bridge()
+    try:
+        return _export_response(bridge, "md", days, host_monthly_usd, pack)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
+
+
+@app.get("/v1/value/refinements", dependencies=[Depends(verify_api_key)])
+def get_value_refinements(days: int = Query(default=30, ge=1, le=3650)) -> Response:
+    bridge = _load_agentic_bridge()
+    try:
+        return _strict_json_response(bridge.value_refinements(SESSION_KV_DB_PATH, days=days))
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
+
+
+@app.get("/v1/value/runs/{run_id}/evidence", dependencies=[Depends(verify_api_key)])
+def get_value_run_evidence(run_id: str, fmt: str = Query(default="json", alias="format")) -> Response:
+    bridge = _load_agentic_bridge()
+    clean_fmt = str(fmt or "").strip().lower()
+    if clean_fmt not in ("json", "md"):
+        raise HTTPException(status_code=400, detail="format must be 'json' or 'md'")
+    if ".." in run_id:
+        raise HTTPException(status_code=400, detail="run_id must not contain '..'")
+    try:
+        res = bridge.value_evidence(SESSION_KV_DB_PATH, run_id, fmt=clean_fmt)
+        if res is None:
+            raise HTTPException(status_code=404, detail=f"run not found: {run_id!r}")
+        media, content = res
+        if isinstance(content, str):
+            return Response(
+                content=content,
+                media_type=media,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        return _strict_json_response(content)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
 
 
 def _prepare_signal_dispatch(
@@ -15092,21 +15660,24 @@ def _prepare_signal_dispatch(
     episode_key = str(sig.get("episode_key") or "")
     parent_key = str(entry.get("parent_episode_key") or "")
 
-    reused_session = ""
-    if decision == "resolved-update":
-        for candidate_key in (parent_key, episode_key):
-            if candidate_key:
-                reused_session = bridge.get_episode_session(SESSION_KV_DB_PATH, candidate_key)
-                if reused_session:
-                    break
+    with _SIGNAL_SESSION_LOCK:
+        reused_session = ""
+        if decision == "resolved-update":
+            for candidate_key in (parent_key, episode_key):
+                if candidate_key:
+                    reused_session = bridge.get_episode_session(SESSION_KV_DB_PATH, candidate_key)
+                    if reused_session:
+                        break
+        elif episode_key:
+            reused_session = bridge.get_episode_session(SESSION_KV_DB_PATH, episode_key)
 
-    if reused_session:
-        session_id = reused_session
-    else:
-        session_id = create_session()["sessionID"]
-        _stamp_watcher_session_origin(session_id, INJECT_KIND_SIGNAL)
-        if episode_key:
-            bridge.set_episode_session(SESSION_KV_DB_PATH, episode_key, session_id)
+        if reused_session:
+            session_id = reused_session
+        else:
+            session_id = create_session()["sessionID"]
+            _stamp_watcher_session_origin(session_id, INJECT_KIND_SIGNAL)
+            if episode_key:
+                bridge.set_episode_session(SESSION_KV_DB_PATH, episode_key, session_id)
 
     incident_key = str(entry.get("incident_key") or "")
     affected_cluster_count = int(entry.get("affected_cluster_count") or 0)
@@ -15125,10 +15696,12 @@ def _prepare_signal_dispatch(
 
     owner_team = str((sig.get("owner") or {}).get("team") or "")
     matched_packs = bridge.match_packs_for_signal(sig)
+    signal_kind = str(sig.get("kind") or "alert")
     inject_payload: Dict[str, Any] = {
         "kind": INJECT_KIND_SIGNAL,
+        "decision": decision,
         "source": source,
-        "signal_kind": str(sig.get("kind") or "alert"),
+        "signal_kind": signal_kind,
         "severity": severity,
         "title": title,
         "cluster": cluster,
@@ -15151,7 +15724,7 @@ def _prepare_signal_dispatch(
         workload=workload,
         object_uid=str(sig.get("signal_id") or session_id),
         object_kind=obj_kind,
-        reason=f"signal:{source}",
+        reason=f"{SIGNAL_LEDGER_REASON_PREFIX}{source}",
         message=title,
         severity=severity,
         occurrences=1,
@@ -15159,10 +15732,16 @@ def _prepare_signal_dispatch(
         session_id=session_id,
     )
     cluster_suffix = f", {affected_cluster_count} clusters" if affected_cluster_count > 1 else ""
-    alert_msg = (
-        f"**Incoming alert ({_defang_drift_field(source)}):** {_defang_drift_field(title)} "
-        f"(`{_defang_drift_field(cluster or 'fleet')}` / `{_defang_drift_field(namespace)}`{cluster_suffix})"
-    )
+    safe_source = _defang_drift_field(source)
+    safe_title = _defang_drift_field(title)
+    safe_cluster = _defang_drift_field(cluster or "fleet")
+    safe_ns = _defang_drift_field(namespace)
+    if decision == "resolved-update":
+        alert_msg = f"**Resolved ({safe_source}):** {safe_title} (`{safe_cluster}` / `{safe_ns}`{cluster_suffix})"
+    elif signal_kind == "pr-event":
+        alert_msg = f"**PR review ({safe_source}):** {safe_title} (`{safe_ns}`)"
+    else:
+        alert_msg = f"**Incoming alert ({safe_source}):** {safe_title} (`{safe_cluster}` / `{safe_ns}`{cluster_suffix})"
     return session_id, alert_msg, inject_payload, event_row_id
 
 
@@ -15179,33 +15758,202 @@ def _capture_and_trigger_signal(
     sig = inject_payload.get("signal")
     if isinstance(sig, dict) and not sig.get("snapshot_ref"):
         try:
-            bridge.capture_signal_snapshot(
+            snap = bridge.capture_signal_snapshot(
                 db_path, sig, adapter_name=adapter_name, context=kube_context
             )
-            if sig.get("snapshot_ref"):
+            if isinstance(snap, dict):
+                snap_ref = str(sig.get("snapshot_ref") or snap.get("snapshot_id") or "")
+                if snap_ref:
+                    inject_payload["snapshot_ref"] = snap_ref
+                    _mirror_snapshot_to_data_dir(snap, snap_ref)
+                    summary = _cache_snapshot_summary(snap_ref, snap)
+                    if summary:
+                        inject_payload["snapshot_summary"] = summary
+            elif sig.get("snapshot_ref"):
                 inject_payload["snapshot_ref"] = str(sig["snapshot_ref"])
         except Exception:
             logger.exception("Background signal snapshot capture failed")
     trigger_agent_troubleshooter(session_id, alert_msg, inject_payload, event_row_id)
 
 
+def _post_signal_thread_update(session_id: str, text: str) -> None:
+    """Post an in-thread escalation update to an existing signal session without overwriting routing."""
+    if not session_id or not text:
+        return
+    platform, chat_id, thread_id = _lookup_session_routing(session_id)
+    if platform and thread_id:
+        _post_followup(session_id, platform, chat_id, thread_id, text)
+    else:
+        _comment_alert_card(session_id, text)
+
+
+def _normalize_webhook_timestamp(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    match = _GITLAB_UTC_TS_RE.match(text)
+    if match:
+        return f"{match.group(1)}T{match.group(2)}Z"
+    return text
+
+
+def _sync_pr_outcomes_from_signal(
+    bridge: Any,
+    db_path: str,
+    source: str,
+    payload: Any,
+    results: list[Dict[str, Any]],
+) -> None:
+    """Automatically sync github-pr / gitlab-mr merge or close webhooks into the outcome ledger."""
+    seen: set[tuple[str, int]] = set()
+    for entry in results:
+        sig = entry.get("signal") or {}
+        if not isinstance(sig, dict):
+            continue
+        if str(sig.get("kind") or "").strip().lower() != "pr-event":
+            continue
+        labels = sig.get("labels") if isinstance(sig.get("labels"), dict) else {}
+        action = str(labels.get("action") or sig.get("reason") or "").strip().lower()
+        state = str(sig.get("state") or "").strip().lower()
+        if action not in ("closed", "close", "merge", "merged") and state != "resolved":
+            continue
+        repo = str(labels.get("repo") or "").strip()
+        pr_num_raw: Any = labels.get("pr_number")
+        merged = action in ("merge", "merged")
+        merged_at: Optional[str] = None
+        closed_at: Optional[str] = None
+        if isinstance(payload, dict):
+            pr_obj = payload.get("pull_request")
+            oa = payload.get("object_attributes")
+            if isinstance(pr_obj, dict):
+                merged = bool(pr_obj.get("merged"))
+                merged_at = _normalize_webhook_timestamp(pr_obj.get("merged_at"))
+                closed_at = _normalize_webhook_timestamp(pr_obj.get("closed_at"))
+                if not repo and isinstance(payload.get("repository"), dict):
+                    repo = str(payload["repository"].get("full_name") or "").strip()
+                if pr_num_raw in (None, ""):
+                    pr_num_raw = payload.get("number") or pr_obj.get("number")
+            elif isinstance(oa, dict):
+                oa_state = str(oa.get("state") or "").strip().lower()
+                oa_action = str(oa.get("action") or "").strip().lower()
+                merged_at = _normalize_webhook_timestamp(oa.get("merged_at"))
+                closed_at = _normalize_webhook_timestamp(oa.get("closed_at"))
+                merged = oa_action in ("merge", "merged") or oa_state == "merged" or bool(merged_at)
+                if not repo and isinstance(payload.get("project"), dict):
+                    repo = str(payload["project"].get("path_with_namespace") or "").strip()
+                if pr_num_raw in (None, ""):
+                    pr_num_raw = oa.get("iid")
+        if not repo or pr_num_raw in (None, "") or isinstance(pr_num_raw, bool):
+            continue
+        try:
+            pr_number = int(str(pr_num_raw).strip())
+        except ValueError:
+            continue
+        if pr_number < 1 or (repo, pr_number) in seen:
+            continue
+        seen.add((repo, pr_number))
+        pr_state = "merged" if merged else "closed"
+        try:
+            bridge.value_sync_pr_outcome(
+                db_path,
+                repo,
+                pr_number,
+                pr_state,
+                merged_at=merged_at if merged else None,
+                closed_at=closed_at,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Best-effort PR outcome sync failed for %s %s#%d (%s): %s",
+                source,
+                repo,
+                pr_number,
+                pr_state,
+                exc,
+            )
+
+
 @app.post("/v1/value/runs", dependencies=[Depends(verify_api_key)])
-async def post_value_run(request: Request) -> Dict[str, Any]:
-    _check_content_length(request, MAX_VALUE_RUN_BODY_BYTES, "value run payload")
-    raw = await request.body()
-    if len(raw) > MAX_VALUE_RUN_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="value run payload exceeds maximum body size")
-    try:
-        body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail=f"invalid json payload: {exc}") from exc
+async def post_value_run(request: Request) -> Response:
+    raw = await _read_bounded_request_body(request, MAX_VALUE_RUN_BODY_BYTES, "value run payload")
+    body = _parse_strict_json(raw, "value run payload")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="value run payload must be a JSON object")
     bridge = _load_agentic_bridge()
     try:
-        return await run_in_threadpool(bridge.value_record, SESSION_KV_DB_PATH, body)
+        # Enforce untrusted ingress unconditionally; only trusted internal routes
+        # such as POST /v1/value/pr-state may promote runs to verified.
+        result = await run_in_threadpool(
+            bridge.value_record,
+            SESSION_KV_DB_PATH,
+            body,
+            allow_verified=False,
+            untrusted=True,
+        )
+        raw_sid = body.get("session_id")
+        raw_usage = body.get("token_usage") if isinstance(body.get("token_usage"), dict) else {}
+        raw_cost = raw_usage.get("cost_usd")
+        try:
+            has_cost = raw_cost is not None and not isinstance(raw_cost, bool) and float(raw_cost) > 0.0
+        except (TypeError, ValueError, OverflowError):
+            has_cost = False
+        if isinstance(raw_sid, str) and raw_sid.strip() and not has_cost:
+            try:
+                await run_in_threadpool(
+                    bridge.reconcile_session_token_cost,
+                    SESSION_KV_DB_PATH,
+                    raw_sid.strip(),
+                    data_root=_feed_data_root(),
+                )
+            except Exception:
+                logger.debug("Best-effort token cost reconciliation failed", exc_info=True)
+        return _strict_json_response(result)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _raise_value_http_error(bridge, exc)
+
+
+@app.post("/v1/value/pr-state", dependencies=[Depends(verify_api_key)])
+async def post_value_pr_state(request: Request) -> Response:
+    """Loopback-only trusted route syncing PR lifecycle transitions into the outcome ledger."""
+    raw = await _read_bounded_request_body(request, MAX_VALUE_RUN_BODY_BYTES, "pr-state payload")
+    body = _parse_strict_json(raw, "pr-state payload")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="pr-state payload must be a JSON object")
+    unknown = sorted(set(body.keys()) - _PR_STATE_FIELDS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unknown pr-state fields: {unknown}")
+    repo = body.get("repo")
+    pr_number = body.get("pr_number")
+    pr_state = body.get("pr_state")
+    if not isinstance(repo, str) or not repo.strip():
+        raise HTTPException(status_code=400, detail="repo must be a non-empty string")
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+        raise HTTPException(status_code=400, detail="pr_number must be an integer >= 1")
+    if not isinstance(pr_state, str) or pr_state.strip().lower() not in _PR_STATE_ALLOWED:
+        raise HTTPException(status_code=400, detail="pr_state must be 'open', 'merged', or 'closed'")
+    edited_by_human = body.get("edited_by_human")
+    if edited_by_human is not None and not isinstance(edited_by_human, bool):
+        raise HTTPException(status_code=400, detail="edited_by_human must be a boolean")
+    bridge = _load_agentic_bridge()
+    try:
+        result = await run_in_threadpool(
+            bridge.value_sync_pr_outcome,
+            SESSION_KV_DB_PATH,
+            repo.strip(),
+            pr_number,
+            pr_state.strip().lower(),
+            status=body.get("status"),
+            merged_at=body.get("merged_at"),
+            closed_at=body.get("closed_at"),
+            reverted_at=body.get("reverted_at"),
+            verified_monthly_usd=body.get("verified_monthly_usd"),
+            edited_by_human=edited_by_human,
+        )
+        return _strict_json_response(result)
+    except Exception as exc:
+        _raise_value_http_error(bridge, exc)
 
 
 @app.get("/v1/signals/stats", dependencies=[Depends(verify_api_key)])
@@ -15221,29 +15969,80 @@ async def post_external_signal(
     background_tasks: BackgroundTasks,
 ) -> Response:
     bridge = _load_agentic_bridge()
-    _check_content_length(request, bridge.MAX_SIGNAL_BODY_BYTES, "signal payload")
-    raw = await request.body()
-    if len(raw) > bridge.MAX_SIGNAL_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="signal payload exceeds maximum body size")
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail=f"invalid json payload: {exc}") from exc
+    raw = await _read_bounded_request_body(request, bridge.MAX_SIGNAL_BODY_BYTES, "signal payload")
+    payload = _parse_strict_json(raw, "signal payload")
     if not isinstance(payload, (dict, list)):
         raise HTTPException(status_code=400, detail="payload must be a JSON object or array")
+    if _gate_payload_depth(payload) > GATE_PAYLOAD_MAX_DEPTH:
+        raise HTTPException(
+            status_code=400, detail=f"signal payload is nested deeper than {GATE_PAYLOAD_MAX_DEPTH}"
+        )
+
+    query_params = getattr(request, "query_params", {}) or {}
+    snapshot_only = (
+        str(query_params.get("snapshot_only", "")).strip().lower() == "true"
+        or str(request.headers.get("x-snapshot-only", "")).strip().lower() == "true"
+    )
+    if snapshot_only:
+        await run_in_threadpool(_configure_agentic_snapshot_runner)
+        try:
+            sig, snapshot = await run_in_threadpool(
+                bridge.capture_snapshot_only_signal, SESSION_KV_DB_PATH, source, payload
+            )
+        except bridge.SignalAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        except (bridge.AdapterError, ValueError) as exc:
+            msg = str(exc)
+            code = 404 if "unknown signal source" in msg or "unknown adapter" in msg.lower() else 400
+            raise HTTPException(status_code=code, detail=msg) from exc
+        except Exception as exc:
+            logger.exception("Unhandled error capturing snapshot-only signal for %s", source)
+            raise HTTPException(status_code=500, detail="internal server error") from exc
+        snap_ref = ""
+        if isinstance(sig, dict):
+            snap_ref = str(sig.get("snapshot_ref") or "")
+        if not snap_ref and isinstance(snapshot, dict) and snapshot.get("status") != "skipped":
+            snap_ref = str(snapshot.get("snapshot_id") or "")
+        if isinstance(snapshot, dict) and snap_ref:
+            await run_in_threadpool(_mirror_snapshot_to_data_dir, snapshot, snap_ref)
+            _cache_snapshot_summary(snap_ref, snapshot)
+        sig_out = dict(sig) if isinstance(sig, dict) else {}
+        sig_out["snapshot_ref"] = snap_ref
+        return _strict_json_response(
+            {"snapshot_ref": snap_ref, "signal": sig_out, "snapshot": snapshot}
+        )
+
     try:
-        capture_live, snap_adapter, snap_ctx = await run_in_threadpool(
-            bridge.should_capture_live, SESSION_KV_DB_PATH, source
-        )
         results, body, retry_after = await run_in_threadpool(
-            bridge.ingest_signal, SESSION_KV_DB_PATH, source, payload, capture_live=False
+            bridge.ingest_signal,
+            SESSION_KV_DB_PATH,
+            source,
+            payload,
+            capture_live=False,
+            headers=dict(request.headers),
+            raw_body=raw,
         )
-    except Exception as exc:
+    except bridge.SignalAuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except (bridge.AdapterError, ValueError) as exc:
         msg = str(exc)
         code = 404 if "unknown signal source" in msg or "unknown adapter" in msg.lower() else 400
         raise HTTPException(status_code=code, detail=msg) from exc
+    except Exception as exc:
+        logger.exception("Unhandled error ingesting signal for %s", source)
+        raise HTTPException(status_code=500, detail="internal server error") from exc
 
-    for entry in bridge.dispatchable_entries(results):
+    await run_in_threadpool(
+        _sync_pr_outcomes_from_signal, bridge, SESSION_KV_DB_PATH, source, payload, results
+    )
+
+    dispatchable = bridge.dispatchable_entries(results)
+    capture_live, snap_adapter, snap_ctx = (False, source, "")
+    if dispatchable:
+        capture_live, snap_adapter, snap_ctx = await run_in_threadpool(
+            bridge.should_capture_live, SESSION_KV_DB_PATH, source
+        )
+    for entry in dispatchable:
         session_id, alert_msg, inject_payload, event_row_id = await run_in_threadpool(
             _prepare_signal_dispatch, bridge, source, entry
         )
@@ -15264,16 +16063,34 @@ async def post_external_signal(
                 trigger_agent_troubleshooter, session_id, alert_msg, inject_payload, event_row_id
             )
 
+    for esc in bridge.correlation_escalation_entries(results):
+        parent_key = str(esc.get("parent_episode_key") or "")
+        if not parent_key:
+            continue
+        parent_session_id = await run_in_threadpool(
+            bridge.get_episode_session, SESSION_KV_DB_PATH, parent_key
+        )
+        if not parent_session_id:
+            continue
+        count = int(esc.get("affected_cluster_count") or 0)
+        clusters = [
+            _defang_drift_field(str(c))[:64]
+            for c in (esc.get("affected_clusters") or [])
+            if c
+        ][:20]
+        incident_key = _defang_drift_field(str(esc.get("incident_key") or ""))[:160]
+        sample = f" (sample: {', '.join(clusters)})" if clusters else ""
+        key_note = f" (`{incident_key}`)" if incident_key else ""
+        esc_msg = (
+            f"**Correlation update:** incident now spans {count} cluster(s){sample}{key_note}."
+        )
+        background_tasks.add_task(_post_signal_thread_update, parent_session_id, esc_msg)
+
     status_code = 429 if retry_after is not None else 200
-    headers = {"Cache-Control": "no-store"}
+    headers: Dict[str, str] = {"Cache-Control": "no-store"}
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
-    return Response(
-        content=json.dumps(body, ensure_ascii=False),
-        status_code=status_code,
-        media_type="application/json",
-        headers=headers,
-    )
+    return _strict_json_response(body, status_code=status_code, headers=headers)
 
 
 init_db()

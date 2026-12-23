@@ -891,6 +891,29 @@ class TestLedgerLoading(unittest.TestCase):
             source,
         )
 
+    def test_signal_rows_are_not_counted_as_watcher_events(self):
+        path = self._db(
+            [
+                ("prod", "api", "OOMKilled", 1, 2),
+                ("prod", "pr-42", "signal:github-pr", 1, 2),
+                ("prod", "alert-1", "signal:alertmanager", 1, 2),
+            ]
+        )
+        rows = load_intercepted_events(path, window_hours=24)
+
+        self.assertEqual(
+            [row["workload"] for row in rows],
+            ["api"],
+            "an external signal row reached the event watcher's recap",
+        )
+
+    def test_the_signal_reason_prefix_matches_the_writer(self):
+        source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
+        self.assertIn(
+            f'SIGNAL_LEDGER_REASON_PREFIX = "{eod_report_generator.SIGNAL_LEDGER_REASON_PREFIX}"',
+            source,
+        )
+
     def test_window_excludes_older_rows(self):
         path = self._db(
             [

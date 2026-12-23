@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import http.client
 import io
 import json
@@ -681,7 +682,7 @@ class GatewaySessionKVForwardingTests(unittest.TestCase):
         self.proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Proxy)
         self.proxy_port = self.proxy_srv.server_address[1]
         for srv in (self.kv_srv, self.up_srv, self.proxy_srv):
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             t.start()
 
     def tearDown(self) -> None:
@@ -1140,6 +1141,204 @@ class RuntimeBridgeScalePhase2Tests(unittest.TestCase):
             ])),
             1,
         )
+
+    def test_ledger_delegation_atomic_rollup_migration_and_host_cost(self) -> None:
+        from datetime import timedelta
+        from agentic.ledger import aggregator, store as ledger_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "session_kv.db"
+            # Delegation of resolve_ledger_db_path honors AGENTIC_SHARED_DB / AGENTIC_ISOLATE_DBS.
+            self.assertEqual(
+                runtime_bridge.resolve_ledger_db_path(base),
+                ledger_store.resolve_ledger_db_path(base),
+            )
+            with mock.patch.dict(os.environ, {"AGENTIC_SHARED_DB": "1"}):
+                self.assertEqual(runtime_bridge.resolve_ledger_db_path(base), base.resolve())
+
+            # default_host_monthly_usd rejects non-finite / negative / out-of-range values.
+            for bad in ("inf", "-inf", "nan", "-5", "1e20", "not-a-num", ""):
+                with mock.patch.dict(os.environ, {runtime_bridge.LEDGER_HOST_MONTHLY_USD_ENV: bad}):
+                    self.assertEqual(
+                        runtime_bridge.default_host_monthly_usd(),
+                        aggregator.default_host_monthly_usd(),
+                    )
+            with mock.patch.dict(os.environ, {runtime_bridge.LEDGER_HOST_MONTHLY_USD_ENV: "42.5"}):
+                self.assertEqual(runtime_bridge.default_host_monthly_usd(), 42.5)
+
+            # Seed legacy session_kv.db with an old verified run, prune it so only rollups remain,
+            # then open through runtime_bridge and confirm the pruned rollup survives migration.
+            legacy = OutcomeStore(base)
+            old_run = _sample_outcome("old-pruned-1", verified=300.0, modeled=0.0)
+            old_run["timestamp"] = (datetime.now(timezone.utc) - timedelta(days=120)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            legacy.record(old_run)
+            pruned = legacy.prune_old_runs(retention_days=90)
+            self.assertEqual(pruned["runs_deleted"], 1)
+            legacy.close()
+
+            runtime_bridge.reset_caches()
+            summary = runtime_bridge.value_summary(base, days=365, host_monthly_usd=0.0)
+            self.assertEqual(summary["totals"]["runs_total"], 1)
+            self.assertEqual(summary["totals"]["verified_monthly_usd"], 300.0)
+
+    def test_ledger_pack_filter_evidence_untrusted_sync_and_cost(self) -> None:
+        from agentic.ledger import schema as ledger_schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            r1 = _sample_outcome("run-a", verified=0.0, modeled=100.0)
+            r1["capability"] = "pack-alpha"
+            r1["session_id"] = "sess-shared"
+            r1["token_usage"]["cost_usd"] = 0.0
+            r1["pr"]["number"] = 101
+
+            r2 = _sample_outcome("run-b", verified=0.0, modeled=200.0)
+            r2["capability"] = "pack-beta"
+            r2["session_id"] = "sess-shared"
+            r2["token_usage"]["cost_usd"] = 0.0
+            r2["pr"]["number"] = 102
+
+            # Untrusted rejects verified status or verified_monthly_usd > 0.
+            bad_verified = _sample_outcome("run-bad", verified=50.0)
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_record(db_path, bad_verified, untrusted=True)
+            bad_status = _sample_outcome("run-bad2", verified=0.0)
+            bad_status["status"] = "verified"
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_record(db_path, bad_status, untrusted=True)
+            bad_flag = _sample_outcome("run-bad3", verified=10.0)
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_record(db_path, bad_flag, allow_verified=False)
+
+            runtime_bridge.value_record(db_path, r1, untrusted=True)
+            runtime_bridge.value_record(db_path, r2, untrusted=True)
+
+            # Untrusted rejects conflicting overwrite (status / session_id / receipts).
+            r1_conflict = copy.deepcopy(r1)
+            r1_conflict["session_id"] = "sess-other"
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_record(db_path, r1_conflict, untrusted=True)
+
+            # Pack filter separates cache entries and filters exports.
+            s_all = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+            s_alpha = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0, pack="pack-alpha")
+            s_beta = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0, pack="pack-beta")
+            self.assertEqual(s_all["totals"]["runs_total"], 2)
+            self.assertEqual(s_alpha["totals"]["runs_total"], 1)
+            self.assertEqual(s_beta["totals"]["runs_total"], 1)
+            _, csv_alpha = runtime_bridge.value_export(db_path, "csv", days=30, pack="pack-alpha")
+            self.assertIn("pack-alpha", csv_alpha)
+            self.assertNotIn("pack-beta", csv_alpha)
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_summary(db_path, days=30, pack="../escape")
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=float("inf"))
+
+            # Evidence format and run_id validation.
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_evidence(db_path, "run-a", fmt="xml")
+            with self.assertRaises(ledger_schema.ValidationError):
+                runtime_bridge.value_evidence(db_path, "..", fmt="json")
+            ev_media, ev_md = runtime_bridge.value_evidence(db_path, "run-a", fmt="md") or ("", "")
+            self.assertIn("markdown", ev_media)
+            self.assertIn("run-a", ev_md)
+
+            # value_sync_pr_outcome promotes PR and invalidates cache.
+            sync_res = runtime_bridge.value_sync_pr_outcome(
+                db_path,
+                "acme/gitops",
+                101,
+                "merged",
+                status="verified",
+                verified_monthly_usd=100.0,
+            )
+            self.assertEqual(sync_res["updated"], 1)
+            s_after_sync = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0, pack="pack-alpha")
+            self.assertEqual(s_after_sync["totals"]["verified_monthly_usd"], 100.0)
+
+            # value_update_token_cost splits across session runs and invalidates cache.
+            cost_res = runtime_bridge.value_update_token_cost(
+                db_path, "sess-shared", 1.50, input_tokens=2000, output_tokens=500, model="gemini-pro"
+            )
+            self.assertEqual(cost_res["updated"], 2)
+            s_after_cost = runtime_bridge.value_summary(db_path, days=30, host_monthly_usd=0.0)
+            self.assertAlmostEqual(s_after_cost["totals"]["llm_cost_usd"], 1.50, places=4)
+            self.assertEqual(s_after_cost["totals"]["runs_with_cost"], 2)
+
+            # reconcile_session_token_cost reads positive cost from OTel spans, ignores $0.
+            r3 = _sample_outcome("run-otel", verified=0.0, modeled=10.0)
+            r3["session_id"] = "sess-otel-1"
+            r3["token_usage"]["cost_usd"] = 0.0
+            runtime_bridge.value_record(db_path, r3, untrusted=True)
+            data_root = Path(tmp) / "data"
+            data_root.mkdir()
+            otel_db = data_root / "hermes_otel_live.db"
+            with closing(sqlite3.connect(otel_db)) as conn:
+                conn.execute("CREATE TABLE events (kind TEXT, data TEXT)")
+                conn.execute(
+                    "INSERT INTO events VALUES (?, ?)",
+                    (
+                        "span",
+                        json.dumps({
+                            "name": "api.gemini-2.5",
+                            "attributes": {"session.id": "sess-otel-1", "gen_ai.usage.cost": 0.0},
+                        }),
+                    ),
+                )
+                conn.commit()
+            self.assertIsNone(
+                runtime_bridge.reconcile_session_token_cost(db_path, "sess-otel-1", data_root=data_root)
+            )
+            with closing(sqlite3.connect(otel_db)) as conn:
+                conn.execute(
+                    "INSERT INTO events VALUES (?, ?)",
+                    (
+                        "span",
+                        json.dumps({
+                            "name": "api.gemini-2.5",
+                            "attributes": {
+                                "session.id": "sess-otel-1",
+                                "gen_ai.usage.cost": 0.42,
+                                "gen_ai.usage.input_tokens": 500,
+                                "gen_ai.usage.output_tokens": 120,
+                            },
+                        }),
+                    ),
+                )
+                conn.commit()
+            rec_res = runtime_bridge.reconcile_session_token_cost(db_path, "sess-otel-1", data_root=data_root)
+            self.assertIsNotNone(rec_res)
+            self.assertEqual((rec_res or {})["updated"], 1)
+
+    def test_capture_snapshot_only_signal_skips_storm_db(self) -> None:
+        from agentic.signals.recorder import CommandResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            # Even when signals.yaml only configures alertmanager, k8s-event snapshot-only succeeds.
+            cfg_path.write_text(yaml.safe_dump({"sources": {"alertmanager": {"adapter": "alertmanager"}}}), encoding="utf-8")
+            runtime_bridge.set_default_snapshot_runner(
+                lambda _argv, _timeout: CommandResult(0, b'{"kind":"Node"}', b"")
+            )
+            sig, snap = runtime_bridge.capture_snapshot_only_signal(
+                db_path,
+                "k8s-event",
+                {
+                    "kind": "k8s-event",
+                    "reason": "NodeNotReady",
+                    "kind_of_object": "Node",
+                    "name": "gke-node-snap",
+                    "uid": "uid-snap-only",
+                },
+                config_path=cfg_path,
+            )
+            self.assertIsNotNone(sig)
+            self.assertIsNotNone(snap)
+            self.assertTrue((sig or {}).get("snapshot_ref"))
+            self.assertEqual(runtime_bridge.signal_stats(db_path, config_path=cfg_path)["stats"]["active_episodes"], 0)
 
 
 if __name__ == "__main__":
