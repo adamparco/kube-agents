@@ -33,6 +33,7 @@ SEVERITY_UNKNOWN = "unknown"
 STATE_FIRING = "firing"
 STATE_RESOLVED = "resolved"
 STATE_INFO = "info"
+KIND_K8S_EVENT = "k8s-event"
 KIND_PR_EVENT = "pr-event"
 SELF_BRANCH_PREFIXES = ("platform-agent/", "kube-agents/")
 

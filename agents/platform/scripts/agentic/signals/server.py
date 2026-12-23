@@ -67,7 +67,7 @@ from agentic.signals.storm import (
     DEFAULT_STALE_FIRING_RETENTION_SECONDS,
     StormConfig,
     StormController,
-    _pr_event_filter_reason,
+    _event_filter_reason,
     is_platform_signal_needs_owner,
 )
 
@@ -747,11 +747,11 @@ class SignalProcessor:
         dedup_window = self.storm.config.dedup_window_seconds
         resolved_owner_indices: set[int] = set()
 
-        # Run pr-event filter and dedup check before resolve_owner so CODEOWNERS is
+        # Run event filter and dedup check before resolve_owner so CODEOWNERS is
         # skipped unless platform_only requires it or a signal is actually dispatched.
         candidate_indices: list[int] = []
         for idx, signal in enumerate(signals):
-            if _pr_event_filter_reason(signal) is not None:
+            if _event_filter_reason(signal) is not None:
                 continue
             candidate_indices.append(idx)
 

@@ -72,12 +72,16 @@ fields:
   kind:
     literal: k8s-event
   state:
+    # Only a followup overrides the event type. A missing type still defaults to firing.
     - path: kind
       map:
         k8s-event-followup: resolved
-        k8s-event: firing
     - type
   severity:
+    # Normal is informational even if the reason also appears on critical Warnings.
+    - path: type
+      map:
+        normal: info
     - reason
     - type
   dedupe_id:

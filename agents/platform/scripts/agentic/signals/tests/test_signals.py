@@ -386,6 +386,7 @@ class AdapterTests(unittest.TestCase):
             source="events",
         )[0]
         self.assertEqual(raw_normal["state"], "info")
+        self.assertEqual(raw_normal["severity"], "info")
 
         # Drift payload (firing and reconciled)
         drift_adapter = load_adapter("drift")
@@ -728,6 +729,65 @@ class RecorderTests(unittest.TestCase):
 
 class EnvelopeAndServerTests(unittest.TestCase):
     """A2A trigger envelope shape, HTTP auth, rate limit, and CLI subcommands."""
+
+    def test_k8s_normal_events_do_not_page_or_suppress_a_warning(self) -> None:
+        storm = StormController(config=StormConfig(budget_per_hour=1))
+        self.addCleanup(storm.close)
+        runner = mock.Mock(return_value=CommandResult(0, b'{"kind":"Node"}', b""))
+        proc = SignalProcessor(storm, snapshot_runner=runner)
+        watcher = {
+            "kind": "k8s-event", "type": "Normal", "reason": "Scheduled",
+            "kind_of_object": "Node", "name": "node-1", "uid": "uid-1",
+        }
+        raw = {
+            "kind": "Event", "type": "Normal", "reason": "Scheduled",
+            "involvedObject": {"kind": "Pod", "namespace": "default", "name": "web", "uid": "uid-2"},
+        }
+        node = dict(watcher, reason="NodeNotReady")
+        for event in (watcher, raw, node):
+            with self.subTest(event=event):
+                result = proc.process_payload(
+                    adapter_name="k8s-event", source="k8s-event", payload=event, capture_live=True,
+                )[0]
+                self.assertEqual(result["decision"], DECISION_FILTERED)
+                self.assertEqual(result["signal"]["state"], "info")
+                self.assertEqual(result["signal"]["severity"], "info")
+                self.assertIsNone(result["snapshot"])
+                self.assertIsNone(result["trigger_envelope"])
+                self.assertIsNone(storm.get_episode(result["signal"]["episode_key"]))
+        runner.assert_not_called()
+
+        # The same UID/reason can still fire, capture a node snapshot and recover.
+        warning = proc.process_payload(
+            adapter_name="k8s-event", source="k8s-event", payload=dict(node, type="Warning"), capture_live=True,
+        )[0]
+        self.assertEqual(warning["decision"], DECISION_DISPATCH)
+        self.assertEqual(warning["signal"]["severity"], "critical")
+        self.assertEqual(warning["snapshot"]["spec_name"], "node-failure")
+        self.assertTrue(any("node/node-1" in call.args[0] for call in runner.call_args_list))
+        recovery = proc.process_payload(
+            adapter_name="k8s-event", source="k8s-event", payload=dict(node, kind="k8s-event-followup"),
+        )[0]
+        self.assertEqual(recovery["decision"], DECISION_RESOLVED_UPDATE)
+        self.assertEqual(recovery["signal"]["state"], "resolved")
+        self.assertIsNotNone(recovery["trigger_envelope"])
+
+    def test_k8s_normal_event_cannot_extend_an_active_warning(self) -> None:
+        storm = StormController()
+        self.addCleanup(storm.close)
+        proc = SignalProcessor(storm)
+        event = {
+            "kind": "Event", "type": "Warning", "reason": "FailedMount",
+            "involvedObject": {"kind": "Pod", "namespace": "app", "name": "web", "uid": "uid-1"},
+        }
+        warning = proc.process_payload(adapter_name="k8s-event", source="events", payload=event)[0]
+        self.assertEqual(warning["decision"], DECISION_DISPATCH)
+        self.assertEqual(warning["signal"]["severity"], "warning")
+        normal = proc.process_payload(
+            adapter_name="k8s-event", source="events", payload=dict(event, type="Normal"), platform_only=True,
+        )[0]
+        self.assertEqual(normal["decision"], DECISION_FILTERED)
+        self.assertEqual(storm.get_episode(warning["signal"]["episode_key"])["count"], 1)
 
     def test_trigger_envelope_matches_a2a_contract(self) -> None:
         sig = normalize_payload(
