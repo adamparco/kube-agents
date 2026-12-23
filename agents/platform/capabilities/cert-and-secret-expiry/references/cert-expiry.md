@@ -56,12 +56,14 @@ python3 -m agentic.fleet_query k8s --resource managedcertificates --group networ
   --page-size 100 --max-workers 4
 ```
 
+For an unready, overdue or expiring `Certificate`, check its conditions, issuer and active revision, then the corresponding `CertificateRequest` conditions. Match the request by its certificate owner reference and revision; do not attribute an old failure to the current request. Check namespace events for the named certificate and request. Report the last observed reason and exact evidence gaps. Never suggest a `Secret` command, even as a manual follow-up.
+
 For `CertificateRequest` failures when any `Certificate` is unready, failing issuance, or expiring inside `warn_days`:
 
 ```bash
 python3 -m agentic.fleet_query k8s --resource certificaterequests --group cert-manager.io --version v1 \
   --contexts CTX --namespace CERT_NS \
-  --fields 'ns=metadata.namespace,name=metadata.name,conditions=status.conditions,created=metadata.creationTimestamp' \
+  --fields 'ns=metadata.namespace,name=metadata.name,owners=metadata.ownerReferences,conditions=status.conditions,created=metadata.creationTimestamp' \
   --page-size 100 --max-workers 4
 ```
 
