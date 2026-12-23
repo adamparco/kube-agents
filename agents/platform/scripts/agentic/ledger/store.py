@@ -48,7 +48,7 @@ DEFAULT_JOURNAL_MODE = "WAL"
 ALLOWED_JOURNAL_MODES = frozenset({"WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"})
 META_KEY_LEGACY_MIGRATED = "legacy_ledger_migrated"
 META_KEY_PRUNED_CUTOFF = "pruned_cutoff_iso"
-META_KEY_REFS_BACKFILLED = "run_refs_backfilled_v2"
+META_KEY_REFS_BACKFILLED = "run_refs_backfilled_v3"
 MIN_TIMESTAMP_SENTINEL = "0000-01-01T00:00:00Z"
 LEGACY_NO_FORGE_REPO = "no_forge/local"
 LEGACY_INTERNAL_DIRS = frozenset({"_declared", "_state", "_report", "run-starts"})
@@ -1101,6 +1101,7 @@ class OutcomeStore:
                 conn.execute(CREATE_MIGRATION_META_SQL)
                 conn.execute(CREATE_OUTCOME_RUN_PRS_SQL)
                 conn.execute(proposals.CREATE_REFS_SQL)
+                conn.execute(proposals.CREATE_IDENTITY_INDEX_SQL)
                 conn.execute(CREATE_OUTCOME_RUN_SESSIONS_SQL)
                 for stmt in CREATE_INDEX_STATEMENTS:
                     conn.execute(stmt)
@@ -1802,13 +1803,14 @@ class OutcomeStore:
             conn = self._get_conn()
             conn.execute("BEGIN IMMEDIATE")
             try:
-                live_ids = [
+                # The post-merge reader holds a URL while GitHub outcomes often
+                # store owner/repo. Resolve only primary identities on that forge.
+                aliases = proposals.github_primary_ids(conn, clean_repo, clean_number)
+                live_ids = {
                     str(r["run_id"])
-                    for r in conn.execute(
-                        SELECT_RUN_IDS_BY_PR_SQL, (clean_repo, clean_number)
-                    ).fetchall()
-                ]
-                for run_id in live_ids:
+                    for r in conn.execute(SELECT_RUN_IDS_BY_PR_SQL, (clean_repo, clean_number))
+                }
+                for run_id in sorted(live_ids | aliases):
                     row = conn.execute(SELECT_BY_RUN_ID_SQL, (run_id,)).fetchone()
                     if row is None:
                         continue
@@ -1827,7 +1829,9 @@ class OutcomeStore:
                         updated_obj["pr"]["edited_by_human"] = edited_by_human
                     if norm_merged is not None:
                         updated_obj["pr"]["merged_at"] = norm_merged
-                    if norm_closed is not None:
+                    if clean_state == schema.PR_STATE_OPEN:
+                        updated_obj["pr"].pop("closed_at", None)
+                    elif norm_closed is not None:
                         updated_obj["pr"]["closed_at"] = norm_closed
                     if norm_reverted is not None:
                         updated_obj["pr"]["reverted_at"] = norm_reverted
@@ -1849,11 +1853,15 @@ class OutcomeStore:
                     _apply_rollup_update(conn, existing_obj, normalized)
                     updated_runs.append(run_id)
 
-                tomb_rows = conn.execute(
-                    SELECT_TOMBSTONES_BY_PR_SQL, (clean_repo, clean_number)
-                ).fetchall()
-                for tomb in tomb_rows:
-                    run_id = str(tomb["run_id"])
+                tomb_rows = {
+                    str(tomb["run_id"]): tomb
+                    for tomb in conn.execute(SELECT_TOMBSTONES_BY_PR_SQL, (clean_repo, clean_number))
+                }
+                for run_id in aliases - tomb_rows.keys():
+                    tomb = conn.execute(SELECT_TOMBSTONE_BY_RUN_ID_SQL, (run_id,)).fetchone()
+                    if tomb is not None:
+                        tomb_rows[run_id] = tomb
+                for run_id, tomb in sorted(tomb_rows.items()):
                     old_key, old_metrics = _tombstone_rollup_parts(tomb)
                     old_status = str(tomb["status"])
                     if old_status == schema.STATUS_REVERTED and target_status == schema.STATUS_VERIFIED:
