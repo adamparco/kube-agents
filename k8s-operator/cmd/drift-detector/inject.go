@@ -168,6 +168,7 @@ const (
 	// inline in driftSummary for a coalesced burst.
 	maxSummaryCoalescedResources = 5
 	coalescedSummarySeparator    = ", "
+	maxCoalescedSummaryChars     = 2000
 
 	perRecordInjectBudget = 5 * time.Second
 )
@@ -295,11 +296,24 @@ type DriftInjectPayload struct {
 	OwnReleaseRevision    string `json:"own_release_revision,omitempty"`
 	OwnReleaseRevisionEnd string `json:"own_release_revision_end,omitempty"`
 
-	// CoalescedCount, CoalescedInsertIDs, and CoalescedResources are populated
-	// only when burstCoalescer merged two or more rapid events into one payload.
-	CoalescedCount     int                   `json:"coalesced_count,omitempty"`
-	CoalescedInsertIDs []string              `json:"coalesced_insert_ids,omitempty"`
-	CoalescedResources []DriftInjectResource `json:"coalesced_resources,omitempty"`
+	// CoalescedCount, CoalescedInsertIDs, CoalescedResources, CoalescedObjects,
+	// and CoalescedSummary are populated only when burstCoalescer merged two or
+	// more rapid events into one payload. CoalescedObjects includes the primary
+	// event at index 0 followed by all folded events (len == CoalescedCount).
+	CoalescedCount     int                    `json:"coalesced_count,omitempty"`
+	CoalescedInsertIDs []string               `json:"coalesced_insert_ids,omitempty"`
+	CoalescedResources []DriftInjectResource  `json:"coalesced_resources,omitempty"`
+	CoalescedObjects   []DriftCoalescedObject `json:"coalesced_objects,omitempty"`
+	CoalescedSummary   string                 `json:"coalesced_summary,omitempty"`
+}
+
+// DriftCoalescedObject describes one drift event included in a coalesced burst.
+type DriftCoalescedObject struct {
+	InsertID  string              `json:"insert_id,omitempty"`
+	Verb      string              `json:"verb,omitempty"`
+	Timestamp string              `json:"timestamp,omitempty"`
+	Target    string              `json:"target"`
+	Resource  DriftInjectResource `json:"resource"`
 }
 
 // DriftInjectResource is the object reference on the payload.
@@ -642,13 +656,29 @@ func (e *injectHTTPError) Error() string {
 func retryableInjectFailure(err error) bool {
 	var httpErr *injectHTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.status >= httpStatusServerErrorFloor
+		return httpErr.status >= httpStatusServerErrorFloor ||
+			httpErr.status == http.StatusTooManyRequests ||
+			httpErr.status == http.StatusRequestTimeout
 	}
 	// Not an HTTP status at all: a dial failure, a TLS error, a timeout. The
 	// marshalling errors above reach here too and are not retryable, but they
 	// cannot arise from a payload this binary builds -- every field is a string,
 	// a time, or a slice of them.
 	return true
+}
+
+// isNonRetryableClientError reports whether err is a permanent 4xx response
+// from the daemon that should be acknowledged after logging rather than nacked
+// into an infinite poison-pill redelivery loop.
+func isNonRetryableClientError(err error) bool {
+	var httpErr *injectHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.status >= http.StatusBadRequest &&
+		httpErr.status < httpStatusServerErrorFloor &&
+		httpErr.status != http.StatusTooManyRequests &&
+		httpErr.status != http.StatusRequestTimeout
 }
 
 // injectCounts tallies what became of the events this handler was given, for
@@ -850,6 +880,11 @@ func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) error
 	if event.Digest {
 		if err := h.sendBacklog(injectCtx, payloadForEvent(event)); err != nil {
 			h.counts.Failed++
+			if isNonRetryableClientError(err) {
+				log.Printf("%s: BACKLOG POST FAILED (non-retryable 4xx, acking to prevent poison-pill loop) for insert_id=%s cluster=%s resource=%s: %v",
+					commandName, record.InsertID, record.Cluster, record.Resource, err)
+				return nil
+			}
 			log.Printf("%s: BACKLOG POST FAILED for insert_id=%s cluster=%s resource=%s; the record was not marked seen and will be nacked for redelivery: %v",
 				commandName, record.InsertID, record.Cluster, record.Resource, err)
 			return err
@@ -862,6 +897,11 @@ func (h *driftInjectHandler) Handle(ctx context.Context, event DriftEvent) error
 	status, err := h.send(injectCtx, payloadForEvent(event))
 	if err != nil {
 		h.counts.Failed++
+		if isNonRetryableClientError(err) {
+			log.Printf("%s: INJECT FAILED (non-retryable 4xx, acking to prevent poison-pill loop) for insert_id=%s cluster=%s resource=%s: %v",
+				commandName, record.InsertID, record.Cluster, record.Resource, err)
+			return nil
+		}
 		log.Printf("%s: INJECT FAILED for insert_id=%s cluster=%s resource=%s; the record was not marked seen and will be nacked for redelivery: %v",
 			commandName, record.InsertID, record.Cluster, record.Resource, err)
 		return err
@@ -1019,21 +1059,74 @@ func payloadForEvent(event DriftEvent) DriftInjectPayload {
 		payload.CoalescedCount = 1 + len(event.Coalesced)
 		payload.CoalescedInsertIDs = allInsertIDs(event)
 		resources := make([]DriftInjectResource, 0, len(event.Coalesced))
+		objects := make([]DriftCoalescedObject, 0, 1+len(event.Coalesced))
+		objects = append(objects, DriftCoalescedObject{
+			InsertID:  record.InsertID,
+			Verb:      record.Verb,
+			Timestamp: formatAuditTimestamp(record.Timestamp),
+			Target:    record.Resource.String(),
+			Resource:  payload.Resource,
+		})
 		for _, extra := range event.Coalesced {
 			res := extra.Record.Resource
-			resources = append(resources, DriftInjectResource{
+			wireRes := DriftInjectResource{
 				Group:       res.Group,
 				Version:     res.Version,
 				Namespace:   res.Namespace,
 				Resource:    res.Resource,
 				Name:        res.Name,
 				Subresource: res.Subresource,
+			}
+			resources = append(resources, wireRes)
+			objects = append(objects, DriftCoalescedObject{
+				InsertID:  extra.Record.InsertID,
+				Verb:      extra.Record.Verb,
+				Timestamp: formatAuditTimestamp(extra.Record.Timestamp),
+				Target:    res.String(),
+				Resource:  wireRes,
 			})
 		}
 		payload.CoalescedResources = resources
+		payload.CoalescedObjects = objects
+		payload.CoalescedSummary = buildCoalescedSummary(objects)
 	}
 
 	return payload
+}
+
+func buildCoalescedSummary(objects []DriftCoalescedObject) string {
+	if len(objects) <= 1 {
+		return ""
+	}
+	header := fmt.Sprintf("%d events coalesced: ", len(objects))
+	var b strings.Builder
+	b.WriteString(header)
+	included := 0
+	for i, obj := range objects {
+		entry := obj.Target
+		if obj.Verb != "" {
+			entry = obj.Verb + " " + entry
+		}
+		if obj.InsertID != "" {
+			entry += " (" + obj.InsertID + ")"
+		}
+		sep := ""
+		if i > 0 {
+			sep = coalescedSummarySeparator
+		}
+		if b.Len()+len(sep)+len(entry) > maxCoalescedSummaryChars-32 {
+			remaining := len(objects) - included
+			if included > 0 {
+				b.WriteString(coalescedSummarySeparator)
+			}
+			fmt.Fprintf(&b, "and %d more", remaining)
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(entry)
+		included++
+	}
+	return b.String()
 }
 
 // driftSummary is the one-line rendering that goes in the chat message.

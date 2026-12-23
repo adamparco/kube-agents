@@ -54,14 +54,20 @@ const (
 )
 
 type burstKey struct {
-	project    string
-	location   string
-	cluster    string
-	principal  string
-	namespace  string
-	kind       string
-	digest     bool
-	outOfScope bool
+	project               string
+	location              string
+	cluster               string
+	principal             string
+	namespace             string
+	kind                  string
+	verb                  string
+	reconciled            bool
+	ownRelease            ownReleaseKind
+	ownReleaseRevision    string
+	ownReleaseRevisionEnd string
+	backlog               bool
+	digest                bool
+	outOfScope            bool
 }
 
 type burstGroup struct {
@@ -88,14 +94,20 @@ func isBatchApply(record AuditRecord) bool {
 func burstKeyFor(event DriftEvent) burstKey {
 	record := event.Record
 	key := burstKey{
-		project:    record.Project,
-		location:   record.Location,
-		cluster:    record.Cluster,
-		principal:  record.Principal,
-		namespace:  record.Resource.Namespace,
-		kind:       record.Resource.Resource,
-		digest:     event.Digest,
-		outOfScope: event.OutOfScope,
+		project:               record.Project,
+		location:              record.Location,
+		cluster:               record.Cluster,
+		principal:             record.Principal,
+		namespace:             record.Resource.Namespace,
+		kind:                  record.Resource.Resource,
+		verb:                  record.Verb,
+		reconciled:            event.Reconciled,
+		ownRelease:            event.OwnRelease,
+		ownReleaseRevision:    event.ReleaseRevision,
+		ownReleaseRevisionEnd: event.ReleaseRevisionEnd,
+		backlog:               record.Backlog,
+		digest:                event.Digest,
+		outOfScope:            event.OutOfScope,
 	}
 	if record.Resource.Subresource == evictionSubresource {
 		key.namespace = ""
@@ -127,11 +139,12 @@ type burstCoalescer struct {
 	alreadyInjected func(insertID string) bool
 	now             func() time.Time
 
-	groups      map[burstKey]*burstGroup
-	inOrder     map[burstKey]bool
-	order       []burstKey
-	settledAck  []string
-	settledNack []string
+	groups       map[burstKey]*burstGroup
+	inOrder      map[burstKey]bool
+	order        []burstKey
+	pendingFlush []*burstGroup
+	settledAck   []string
+	settledNack  []string
 }
 
 func newBurstCoalescer(
@@ -176,7 +189,11 @@ func (c *burstCoalescer) Handle(ctx context.Context, event DriftEvent) error {
 	key := burstKeyFor(event)
 	group := c.groups[key]
 	if group != nil && (ts.Sub(group.firstAt) > c.window || group.firstAt.Sub(ts) > c.window) {
-		c.flushGroup(ctx, group, false)
+		if ctx.Err() != nil {
+			c.pendingFlush = append(c.pendingFlush, group)
+		} else {
+			c.flushGroup(ctx, group, false)
+		}
 		delete(c.groups, key)
 		group = nil
 	}
@@ -196,7 +213,11 @@ func (c *burstCoalescer) Handle(ctx context.Context, event DriftEvent) error {
 		group.lastAt = ts
 	}
 	if len(group.events) >= c.maxSize {
-		c.flushGroup(ctx, group, false)
+		if ctx.Err() != nil {
+			c.pendingFlush = append(c.pendingFlush, group)
+		} else {
+			c.flushGroup(ctx, group, false)
+		}
 		delete(c.groups, key)
 	}
 	return errDeferred
@@ -206,6 +227,10 @@ func (c *burstCoalescer) Handle(ctx context.Context, event DriftEvent) error {
 // which case all buffered AckIDs are returned as nacked without invoking next)
 // and returns all AckIDs settled during the batch.
 func (c *burstCoalescer) Flush(ctx context.Context, aborted bool) (acked []string, nacked []string) {
+	for _, group := range c.pendingFlush {
+		c.flushGroup(ctx, group, aborted)
+	}
+	c.pendingFlush = nil
 	for _, key := range c.order {
 		if group, ok := c.groups[key]; ok {
 			c.flushGroup(ctx, group, aborted)

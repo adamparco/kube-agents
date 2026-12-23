@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -1146,9 +1147,13 @@ func truncateMessage(msg string) string {
 	return msg[:max] + "... [truncated by k8s-event-watcher]"
 }
 
-// nodeFromSource pulls the node name out of an Event's Source or
-// ReportingController fields, whichever the API server populated.
+// nodeFromSource pulls the node name out of an Event. For Node events,
+// InvolvedObject.Name is authoritative because node-controller leaves
+// Source.Host empty or sets ReportingInstance to "node-controller".
 func nodeFromSource(ev *corev1.Event) string {
+	if strings.EqualFold(ev.InvolvedObject.Kind, "Node") && ev.InvolvedObject.Name != "" {
+		return ev.InvolvedObject.Name
+	}
 	if ev.Source.Host != "" {
 		return ev.Source.Host
 	}

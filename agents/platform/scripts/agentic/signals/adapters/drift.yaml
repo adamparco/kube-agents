@@ -68,6 +68,11 @@ fields:
       - resource.name
     workload:
       - resource.name
+    node:
+      - when:
+          path: resource.resource
+          equals: nodes
+        path: resource.name
   labels:
     extra:
       principal: principal
@@ -87,6 +92,13 @@ fields:
       resource_group: resource.group
       resource_version: resource.version
       subresource: resource.subresource
+      coalesced_insert_ids:
+        path: coalesced_insert_ids
+        json_dump: true
+      coalesced_objects:
+        path: coalesced_objects
+        json_dump: true
+      coalesced_summary: coalesced_summary
   external:
     incident_id:
       - insert_id

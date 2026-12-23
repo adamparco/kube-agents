@@ -121,15 +121,16 @@ type InjectPayload struct {
 	// and the timestamps still all describe the same event object.
 	// Omitted whenever Message already carries the cause, and for every
 	// non-image-pull event.
-	PullCause string         `json:"pull_cause,omitempty"`
-	Count     int            `json:"count"`
-	FirstSeen time.Time      `json:"first_seen"`
-	LastSeen  time.Time      `json:"last_seen"`
-	Cluster   string         `json:"cluster"`
-	Project   string         `json:"project,omitempty"`
-	Location  string         `json:"location,omitempty"`
-	Context   PayloadContext `json:"context"`
-	Type      string         `json:"type"`
+	PullCause   string         `json:"pull_cause,omitempty"`
+	Count       int            `json:"count"`
+	FirstSeen   time.Time      `json:"first_seen"`
+	LastSeen    time.Time      `json:"last_seen"`
+	Cluster     string         `json:"cluster"`
+	Project     string         `json:"project,omitempty"`
+	Location    string         `json:"location,omitempty"`
+	Context     PayloadContext `json:"context"`
+	Type        string         `json:"type"`
+	SnapshotRef string         `json:"snapshot_ref,omitempty"`
 }
 
 // PayloadContext is the nested "context" object on InjectPayload.

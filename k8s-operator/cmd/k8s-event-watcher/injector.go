@@ -76,6 +76,10 @@ type injector struct {
 	// (main builds it once and every cluster's dispatcher shares it), so an
 	// open breaker holds every cluster's session creates at once.
 	breaker *sessionBreaker
+
+	signalSnapMu        sync.Mutex
+	signalSnapSupported bool
+	signalSnapCheckedAt time.Time
 }
 
 // sessionBreaker counts consecutive 429 and 5xx answers to POST /sessions
@@ -392,7 +396,115 @@ func (i *injector) Features(ctx context.Context) ([]string, error) {
 
 // excludedEventsPath is the daemon's route for the events alert-exclude rules
 // hold back (session_kv_server post_excluded_event).
-const excludedEventsPath = "/v1/excluded-events"
+const (
+	excludedEventsPath = "/v1/excluded-events"
+	// injectFeatureSignalSnapshot is advertised on /healthz when the daemon
+	// supports POST /v1/signals/k8s-event?snapshot_only=true to capture a
+	// zero-LLM pre-repair snapshot without opening a duplicate triage card.
+	injectFeatureSignalSnapshot = "signal-snapshot"
+	signalK8sEventSnapshotPath  = "/v1/signals/k8s-event?snapshot_only=true"
+	signalSnapshotOnlyHeader    = "X-Snapshot-Only"
+	signalFeatureProbeTimeout   = 2 * time.Second
+	signalFeatureCacheTTL       = 60 * time.Second
+	nodeSnapshotTimeout         = 8 * time.Second
+)
+
+// isNodeSnapshotReason reports whether reason warrants an immediate zero-LLM
+// pre-repair node snapshot before the agent turn runs (and before auto-repair).
+func isNodeSnapshotReason(reason string) bool {
+	switch reason {
+	case "NodeNotReady",
+		"NodeHasDiskPressure",
+		"NodeHasMemoryPressure",
+		"NodeHasPIDPressure",
+		"KernelDeadlock",
+		"FailedToDrainNode",
+		"NetworkNotReady":
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsSignalSnapshot reports whether the daemon advertises
+// injectFeatureSignalSnapshot on /healthz, caching the answer briefly so
+// un-upgraded daemons never receive duplicate-card signal POSTs.
+func (i *injector) SupportsSignalSnapshot(ctx context.Context) bool {
+	if i == nil {
+		return false
+	}
+	now := time.Now()
+	i.signalSnapMu.Lock()
+	if !i.signalSnapCheckedAt.IsZero() && now.Sub(i.signalSnapCheckedAt) < signalFeatureCacheTTL {
+		supported := i.signalSnapSupported
+		i.signalSnapMu.Unlock()
+		return supported
+	}
+	i.signalSnapMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, signalFeatureProbeTimeout)
+	defer cancel()
+	features, err := i.Features(probeCtx)
+	supported := err == nil && hasFeature(features, injectFeatureSignalSnapshot)
+
+	i.signalSnapMu.Lock()
+	i.signalSnapSupported = supported
+	i.signalSnapCheckedAt = time.Now()
+	i.signalSnapMu.Unlock()
+	return supported
+}
+
+type signalSnapshotResponse struct {
+	SnapshotRef string `json:"snapshot_ref"`
+	Signal      *struct {
+		SnapshotRef string `json:"snapshot_ref"`
+	} `json:"signal"`
+}
+
+// CaptureNodeSnapshot triggers a best-effort zero-LLM snapshot via the daemon's
+// /v1/signals/k8s-event?snapshot_only=true route and returns snapshot_ref.
+func (i *injector) CaptureNodeSnapshot(ctx context.Context, payload InjectPayload) (string, error) {
+	if i == nil {
+		return "", nil
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("injector: marshal node snapshot signal: %w", err)
+	}
+	snapCtx, cancel := context.WithTimeout(ctx, nodeSnapshotTimeout)
+	defer cancel()
+	// #nosec G704 -- the daemon URL is the operator's own loopback address from --daemon-url, not a request's input
+	req, err := http.NewRequestWithContext(snapCtx, http.MethodPost, i.cfg.daemonURL+signalK8sEventSnapshotPath, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("injector: build POST node snapshot: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+i.cfg.bearerToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(signalSnapshotOnlyHeader, "true")
+	if i.cfg.assertedCaller != "" {
+		req.Header.Set("X-Asserted-Caller", i.cfg.assertedCaller)
+	}
+	resp, err := i.client.Do(req) // #nosec G704 -- same URL as above
+	if err != nil {
+		return "", fmt.Errorf("injector: POST node snapshot: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, healthzBodyMax))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("injector: POST node snapshot: status %d: %s", resp.StatusCode, string(respBody))
+	}
+	var parsed signalSnapshotResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return "", nil
+	}
+	if parsed.SnapshotRef != "" {
+		return parsed.SnapshotRef, nil
+	}
+	if parsed.Signal != nil {
+		return parsed.Signal.SnapshotRef, nil
+	}
+	return "", nil
+}
 
 // PostExcluded sends one excluded-event record. No session: the daemon writes
 // a ledger row for the daily recap and nothing else.

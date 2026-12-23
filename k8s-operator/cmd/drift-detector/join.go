@@ -1025,6 +1025,16 @@ func (j *joiner) Counts() joinCounts {
 // the terminal handler with the inject on: driftInjectHandler.Handle calls it
 // before sending, so a record whose inject fails is still on stdout.
 func logDriftEvent(_ context.Context, event DriftEvent) error {
+	log.Print(formatDriftLogLine(event, ""))
+	primaryID := event.Record.InsertID
+	for _, extra := range event.Coalesced {
+		extra.Coalesced = nil
+		log.Print(formatDriftLogLine(extra, primaryID))
+	}
+	return nil
+}
+
+func formatDriftLogLine(event DriftEvent, coalescedInto string) string {
 	record := event.Record
 
 	// The record half of the line is unchanged from T2's, deliberately: an
@@ -1086,11 +1096,22 @@ func logDriftEvent(_ context.Context, event DriftEvent) error {
 		line += fmt.Sprintf(" %s=%s", releaseRevisionEndField, event.ReleaseRevisionEnd)
 	}
 	if len(event.Coalesced) > 0 {
+		extraIDs := make([]string, 0, len(event.Coalesced))
+		for _, extra := range event.Coalesced {
+			if extra.Record.InsertID != "" {
+				extraIDs = append(extraIDs, extra.Record.InsertID)
+			}
+		}
 		line += fmt.Sprintf(" coalesced=%d", 1+len(event.Coalesced))
+		if len(extraIDs) > 0 {
+			line += fmt.Sprintf(" coalesced_insert_ids=[%s]", strings.Join(extraIDs, summaryListSeparator))
+		}
+	}
+	if coalescedInto != "" {
+		line += fmt.Sprintf(" coalesced_into=%s", coalescedInto)
 	}
 
-	log.Print(line)
-	return nil
+	return line
 }
 
 // renderOwners formats the ownership list for a log line.
