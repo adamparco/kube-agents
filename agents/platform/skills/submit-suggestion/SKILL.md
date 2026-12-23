@@ -414,7 +414,12 @@ hostile one runs in the working copy you are about to publish:
 ```bash
 BODY=$(mktemp -p /opt/data/scratch pr_body.XXXXXX.md)
 cat > "$BODY" <<'EOF'
-<1-2 plain-English sentences: what changed, where, and what problem it solves.>
+<What changes, where and why. Link the related finding if available.>
+
+## Before you merge
+
+- [ ] <Owner: confirm the target, values and any prerequisites.>
+- [ ] Check repository automation before marking ready; this can trigger a merge.
 
 ## Why this matters
 
@@ -428,14 +433,9 @@ cat > "$BODY" <<'EOF'
 
 ## Risk, blast radius, and rollback
 
-- **Risk:** <Low/Medium/High> - <1-line reason>
+- **Risk:** <Match the risk label; distinguish proposal checks from actual deployment.>
 - **Runtime impact:** <`in-place` / `drain` / `node-recreate`>
-- **How to undo:** Revert this PR (and let your verified reconciler sync). <Extra step or "No data loss; fully reversible.">
-
-## Before you merge
-
-- [ ] Confirm target and proposed value match expectations
-- [ ] Run the read-only check under **Evidence -> Verify after merge** after merging
+- **How to undo:** <How recovery works, what a revert cannot restore, and any repeat restart.>
 EOF
 ```
 
@@ -443,7 +443,9 @@ Follow `capabilities/_shared/human-friendly-output.md` (Template A): start at
 `##` (never `#` or `###`), explain K8s/GKE terms on first mention, collapse
 verbose checks inside `<details>` (blank lines around inner Markdown), and do
 not duplicate `## Evidence` (`submit` appends it). Use an action-oriented title
-without internal pack suffixes.
+without internal pack suffixes. For proactive findings use the exact line-1 marker
+from Template A and put the first action within 120 visible words. Fix a
+refused draft in place with its marker intact before retrying.
 
 Keep `<<'EOF'` quoted (so backticks and `$(...)` do not expand) and use `mktemp`
 directly inside `/opt/data/scratch` (the only directory `--body-file` reads, and
@@ -473,8 +475,10 @@ EOF
 - `checks`: commands you ran this session, each with the output lines that show
   the finding. Read-only commands only (`kubectl get`, `kubectl describe`,
   `gcloud ... describe`). Long output is clipped.
-- `verify`: what a reviewer runs after merge to see the fix took. `expect` is
-  optional.
+- `verify`: read-only checks the reviewer runs **after** merge. For marked
+  findings supply `expect` for each, explicit `--context` for each `kubectl`
+  command, and separate checks for the workload and hub. Use complete commands
+  (500 characters maximum) without placeholder arguments in either list.
 - A requested change with no defect: `finding` is the request; `checks` is the
   read that shows the current state.
 - No secret values in any field: name a Secret and its keys, never its
@@ -497,7 +501,9 @@ A refusal naming `--evidence-file` or an evidence field: fix the file and run
 the same `submit` again. Nothing was published.
 
 `--draft` opens the pull request as a draft (use this for proactive/scheduled
-`pre-pr` proposals so a human reviews before any auto-merge workflow can run).
+`pre-pr` proposals). A draft is not a guarantee of manual review. Repository
+rules can merge it on marking ready. Requesting a draft on an existing ready
+proposal does not convert it back to draft.
 
 `--base <branch>` names what the change merges into, for the rare case where it
 is not the `base` Step 1 reported. It may not name the branch you are

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
+import importlib.util
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 PLATFORM_DIR = SCRIPTS_DIR.parent
@@ -262,11 +265,131 @@ class TestFormattingHelpers(unittest.TestCase):
         self.assertEqual(formatting.strip_html_comments(commented), "abc")
 
 
+class TestFindingPublication(unittest.TestCase):
+    marker = "<!-- kube-agents-finding:sample:canary -->\n\n"
+    body = (
+        marker + "Limit one namespace.\n\n## Before you merge\n\n"
+        "- [ ] Confirm the new pod limit with the app owner.\n\n"
+        "Revert the manifest to remove the limit for future admissions.\n"
+    )
+
+    def test_legacy_proposal_template_is_not_a_rollout_receipt(self):
+        stale = self.body + (
+            "- [ ] After merging, run the read-only check below.\n"
+            "<details>\n<summary>Automated verification checks (5/5 passed)</summary>\n\n"
+            "- **Auto-merge:** Off (human review required; draft PR)\n\n</details>\n"
+            "No data loss; fully reversible.\n"
+        )
+        report = formatting.lint_markdown(stale, surface="pr")
+        for expected in ("proposal checks", "repository", "after merge", "rollback"):
+            self.assertIn(expected, " ".join(report["errors"]).lower())
+        self.assertTrue(formatting.lint_markdown(stale[len(self.marker):], surface="pr")["ok"])
+
+    def test_action_is_visible_and_early_not_hidden_in_receipts(self):
+        for text in ("Details " * 200 + "\n- [ ] Review.", "<details>\n- [ ] Review.\n</details>"):
+            with self.subTest(text=text[:20]):
+                report = formatting.lint_markdown(self.marker + text, surface="issue")
+                self.assertIn("checklist", " ".join(report["errors"]))
+        good = self.body + formatting.render_details("Observations", "Details " * 200)
+        self.assertTrue(formatting.lint_markdown(good, surface="issue")["ok"])
+
+    def test_rollup_actions_do_not_offer_mutations_to_copy(self):
+        for text in (
+            "```bash\nkubectl --context west -n cd annotate application sync argocd.argoproj.io/deletion-approved=now\n```",
+            "Use `kubectl delete statefulset my-app --cascade=orphan` if rejected.",
+            "```sh\ngcloud container clusters upgrade hub --location east\n```",
+        ):
+            with self.subTest(text=text):
+                report = formatting.lint_markdown(self.body + text, surface="issue")
+                self.assertIn("read-only", " ".join(report["errors"]))
+        plain = self.body + "Ask the owner to inspect the pending deletion set.\n```sh\nkubectl --context hub get applications\n```"
+        self.assertTrue(formatting.lint_markdown(plain, surface="issue")["ok"])
+
+    def test_review_cautions_and_read_only_object_names_are_not_write_steps(self):
+        for text in (
+            "Do not run `kubectl edit`, `kubectl patch`, or `kubectl apply`.",
+            "Not run: `kubectl apply --dry-run=server`.",
+            "```sh\nkubectl --context hub get deploy scale\n```",
+        ):
+            with self.subTest(text=text):
+                result = formatting.lint_markdown(self.body + text, surface="issue")
+                self.assertTrue(result["ok"], result)
+
+    def test_issue_verification_checks_are_targeted_without_linting_raw_receipts(self):
+        body = self.body + "\n## How to verify after fixing\n\n```sh\n"
+        receipts = "\n```\n<details><summary>Receipts</summary>\n\n`kubectl get pods`\n\n</details>"
+        for check in ("kubectl get quota", "kubectl --context east get deploy <app>"):
+            self.assertFalse(formatting.lint_markdown(body + check + receipts, surface="issue")["ok"])
+        valid = "kubectl --context=east get quota\nkubectl --context west get quota"
+        self.assertTrue(formatting.lint_markdown(body + valid + receipts, surface="issue")["ok"])
+
+    def test_marked_submit_checks_evidence_before_session_or_publish(self):
+        path = PLATFORM_DIR / "skills/submit-suggestion/scripts/submit_suggestion.py"
+        spec = importlib.util.spec_from_file_location("proposal_under_test", path)
+        submit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(submit)
+        checks = [{"command": "git show HEAD:quota.yaml", "output": "pods: 50"}]
+        verify = [{"command": "kubectl --context east -n sample get quota", "expect": "pods: 50"}]
+        evidence = {"finding": "Missing budget", "checks": checks, "change": "Set cap", "verify": verify}
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(submit, "SCRATCH_DIR", root), mock.patch.object(
+            submit.vcs_client, "resolve_session", side_effect=AssertionError("session reached")
+        ):
+            file = Path(root) / "inputs.json"
+            args = argparse.Namespace(
+                keep_description=False, body=self.body, body_file=None, evidence_file=str(file),
+                title="Limit pods", branch="platform-agent/quota", repo="demo/infra",
+            )
+            for change, reason in (
+                ({"verify": [{"command": "kubectl get quota", "expect": "exists"}]}, "--context"),
+                ({"verify": [{"command": "kubectl --context east get quota && kubectl get apps", "expect": "exists"}]}, "--context"),
+                ({"verify": [{"command": "kubectl --context east get quota"}]}, "expect"),
+                ({"checks": [{"command": "analysis --code '...'", "output": "0%"}]}, "placeholder"),
+                ({"verify": [{"command": "kubectl --context east delete quota", "expect": "gone"}]}, "read-only"),
+                ({"verify": [{"command": "git show " + "x" * 500, "expect": "quota"}]}, "clipped"),
+            ):
+                with self.subTest(reason=reason):
+                    file.write_text(json.dumps({**evidence, **change}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, reason):
+                        submit.handle_submit(args)
+            file.write_text(json.dumps(evidence), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "session reached"):
+                submit.handle_submit(args)
+
+    def test_shared_rollup_example_counts_distinct_targets_not_table_rows(self):
+        from agentic.fleet_query.analyzer import run_analysis
+
+        guide = (PLATFORM_DIR / "capabilities/_shared/human-friendly-output.md").read_text()
+        self.assertIn("### Count targets before grouping", guide)
+        code = guide.split("### Count targets before grouping", 1)[1].split("```python\n", 1)[1].split("```", 1)[0]
+        rows = [
+            {"cluster": cluster, "namespace": "shop", "type": kind}
+            for cluster in ("east", "west", "north")
+            for kind in ("quota", "limits")
+            if (cluster, kind) != ("west", "quota")
+        ]
+        report = run_analysis(code=code, data={
+            "targets": rows + rows[:1],
+            "ceilings": {"pods": [7, 50], "cpu": [1750, 20000], "unknown": [1, 0]},
+        })
+        self.assertEqual(report["result"], {
+            "clusters": 3, "namespaces": 3,
+            "by_type": {"quota": 2, "limits": 3},
+            "percent": {"pods": 14.0, "cpu": 8.75, "unknown": None},
+        }, report)
+
+    def test_storage_revert_can_interrupt_a_single_replica_again(self):
+        recipe = formatting.RECIPE_SUMMARIES["fsgroup-on-root-mismatch"]
+        self.assertIn("Recreate", recipe["rollback"])
+        self.assertNotIn("every file", recipe["if_ignored"])
+
+
 class TestLintMarkdown(unittest.TestCase):
     def test_clean_outputs_pass_without_warnings(self):
         pr_body = (
             "<!-- kube-agents-finding:storage-csi-guard:fp1 -->\n\n"
             "Updates media/thumbs to skip recursive volume ownership scans on restart.\n\n"
+            "## Before you merge\n\n"
+            "- [ ] Confirm restart timing with the media team.\n\n"
             "## Why this matters\n\n"
             "- Faster pod restarts on large disks.\n\n"
             "## Risk and rollback\n\n"
