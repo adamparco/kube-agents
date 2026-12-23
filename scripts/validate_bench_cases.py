@@ -628,6 +628,31 @@ FIXTURE_NOT_READY = {
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
+    # Edit-manifest recipe post-merge cases: each needs its own isolated fixture,
+    # a tofu scenario stack that plants and tears down the defect, and a Config
+    # Sync RepoSync Role covering its target resource kind (post-merge-sync.tf
+    # grants PodDisruptionBudgets alone, and post-merge-sync-workload is owned
+    # exclusively by post-merge-verified-fixed).
+    "post-merge-blocking-pdb": (
+        "#6905: needs isolated post-merge-blocking-pdb-workload, tofu scenario stack "
+        "planting a blocking PDB, and Config Sync RepoSync on the seeded fleet"
+    ),
+    "post-merge-fsgroup-on-root-mismatch": (
+        "#6905: needs isolated post-merge-fsgroup-workload (fsGroupChangePolicy: Always), "
+        "tofu scenario stack, and Config Sync RepoSync RBAC for apps/Deployments"
+    ),
+    "post-merge-hpa-floors-at-one": (
+        "#6905: needs isolated post-merge-hpa-workload (minReplicas: 1), tofu scenario stack, "
+        "and Config Sync RepoSync RBAC for autoscaling/HorizontalPodAutoscalers"
+    ),
+    "post-merge-unbound-sa-automount": (
+        "#6905: needs isolated post-merge-unbound-sa-workload (automountServiceAccountToken: true), "
+        "tofu scenario stack, and Config Sync RepoSync RBAC for core/ServiceAccounts"
+    ),
+    "post-merge-workload-rightsizing": (
+        "#6905: needs isolated post-merge-rightsizing-workload (overrequested Deployment), "
+        "tofu scenario stack, and Config Sync RepoSync RBAC for apps/Deployments"
+    ),
     # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
     # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
     # fleet's region (fixture rule 2's one exception). Parked until the

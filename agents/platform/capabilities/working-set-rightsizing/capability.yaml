@@ -20,6 +20,7 @@ triggers:
       severity_min: warning
       reason_regex: (?i)(oom|throttl|rightsiz|working.?set|overcommit|overprovision|cpurequest|memoryrequest|cpu.?quota|memory.?quota|vpa)
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - OOMKilled
   pr: false
@@ -105,10 +106,15 @@ verification:
   invariants:
     - type: command_receipts_present
       min_count: 1
+    - type: no_secret_values
     - type: system_namespaces_excluded
     - type: memory_headroom
       multiplier: 1.25
     - type: autopilot_ratio
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: medium
 tools_required:
   - fleet_query

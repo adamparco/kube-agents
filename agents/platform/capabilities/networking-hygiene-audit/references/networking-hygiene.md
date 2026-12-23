@@ -7,7 +7,7 @@ Use this reference with `conformance-auditor` to find silent deadlocks across `G
 On a live cluster, run the existing single-pass networking auditor first:
 
 ```bash
-python3 scripts/audit_networking.py
+python3 /opt/data/scripts/audit_networking.py
 ```
 
 Pass `--kubeconfig <path>` when targeting a non-default kubeconfig. `audit_networking.py` inspects LoadBalancer/NodePort Services, Ingresses, Gateways, HTTPRoutes, BackendConfigs, and HealthCheckPolicies in one pass.

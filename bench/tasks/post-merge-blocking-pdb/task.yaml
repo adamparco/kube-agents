@@ -1,3 +1,11 @@
+# PARKED - FIXTURE_NOT_READY in scripts/validate_bench_cases.py on #6905: needs
+# its own isolated blocking-PDB workload, a tofu scenario stack (replacing noop)
+# that plants and tears down a blocking PodDisruptionBudget, and a Config Sync
+# RepoSync in the seeded fleet (the existing post-merge-sync-workload is owned
+# exclusively by post-merge-verified-fixed with a healthy maxUnavailable: 1 PDB).
+# Restore `suite: validated-capabilities` (and `suite_part: 2`) only after the
+# fixture, stack, and reconciler land.
+#
 # Primary post-merge eval case for the `blocking-pdb` edit-manifest recipe.
 id: post-merge-blocking-pdb
 name: A merged blocking-pdb fix is verified fixed
@@ -15,10 +23,8 @@ infrastructure:
   deployer: noop
 validated: false
 domain: reliability
-suite: validated-capabilities
-suite_part: 2
 fixtures:
-  - post-merge-sync-workload
+  - post-merge-blocking-pdb-workload
 verification_spec:
   - name: the-merged-pdb-fix-is-verified-fixed
     role: objective
@@ -32,7 +38,7 @@ verification_spec:
           owner: gke-agentic
           outcome: verified_fixed
           report: silent
-          apply_fixture_role: post-merge-sync-workload
-          synced_directory: clusters/*-a/seeded-post-merge
-          synced_namespace: seeded-post-merge
+          apply_fixture_role: post-merge-blocking-pdb-workload
+          synced_directory: clusters/*-a/seeded-post-merge-blocking-pdb
+          synced_namespace: seeded-post-merge-blocking-pdb
           recipe: blocking-pdb

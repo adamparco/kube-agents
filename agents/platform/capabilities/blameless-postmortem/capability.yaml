@@ -16,9 +16,19 @@ triggers:
     - kind: alert
       state: resolved
       severity_min: critical
+    # Scope k8s-event postmortems to node/cluster-level critical reasons (including
+    # KernelDeadlock) rather than isolated single-pod OOMKilled follow-ups.
     - kind: k8s-event
       state: resolved
       severity_min: critical
+      reasons:
+        - KernelDeadlock
+        - NodeNotReady
+        - FailedToDrainNode
+        - NodeHasDiskPressure
+        - NodeHasMemoryPressure
+        - NodeHasPIDPressure
+        - NetworkNotReady
   pr: false
 scope:
   default: cluster

@@ -20,6 +20,7 @@ triggers:
       severity_min: warning
       reason_regex: (?i)(backup|restore|velero|rpo|volumesnapshot|snapshot)
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - BackupFailed
         - RestoreFailed
@@ -28,13 +29,30 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*backup*"
-      - "**/*backup*/**"
-      - "**/*restore*"
-      - "**/*velero*"
-      - "**/*velero*/**"
-      - "**/*snapshot*"
-      - "**/dr/**"
+      - "**/*backup*.yaml"
+      - "**/*backup*.yml"
+      - "**/*backup*.tf"
+      - "**/*backup*.tofu"
+      - "**/*backup*/**/*.yaml"
+      - "**/*backup*/**/*.yml"
+      - "**/*backup*/**/*.tf"
+      - "**/*backup*/**/*.tofu"
+      - "**/*restore*.yaml"
+      - "**/*restore*.yml"
+      - "**/*restore*.tf"
+      - "**/*restore*.tofu"
+      - "**/*velero*.yaml"
+      - "**/*velero*.yml"
+      - "**/*velero*.tf"
+      - "**/*velero*.tofu"
+      - "**/*velero*/**/*.yaml"
+      - "**/*velero*/**/*.yml"
+      - "**/*snapshot*.yaml"
+      - "**/*snapshot*.yml"
+      - "**/dr/**/*.yaml"
+      - "**/dr/**/*.yml"
+      - "**/dr/**/*.tf"
+      - "**/dr/**/*.tofu"
 scope:
   default: fleet
   allow_override: true

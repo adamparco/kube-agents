@@ -78,9 +78,10 @@ container `requests` vs `limits` before proposing any cut:
 
 - GKE Autopilot general-purpose pods enforce a CPU-to-memory ratio between
   `1:1` and `1:6.5` GiB per vCPU (`1.0 <= memory_gib / cpu_cores <= 6.5`), plus
-  minimum `250m` CPU and `50m` CPU rounding increments on `general-purpose`
-  compute class (other compute classes such as `Balanced` or `Scale-Out` have
-  their own bounds).
+  minimum `50m` CPU / `52Mi` memory (round to `50m` tidy steps) on bursting
+  Autopilot (`1.30.2-gke.1394000+` cgroupv2), or `250m` CPU / `512Mi` memory
+  (`250m` step, `limits == requests`) on non-bursting Autopilot (other compute
+  classes such as `Balanced` or `Scale-Out` have their own bounds).
 - If you propose a request outside `1:1` to `1:6.5` (for example `100m` CPU and
   `4Gi` memory, which is `1:40`), Autopilot silently pads CPU up to at least
   `4 / 6.5 = 0.6154` vCPU (and rounds up to `650m` in 50m Autopilot increments;
@@ -109,7 +110,8 @@ container `requests` vs `limits` before proposing any cut:
   `values*.yaml` edits or Kustomize patches rather than raw rendered YAML.
 - When verifying a committed Git PR diff (or when explicitly requested; skip on
   plain non-Git workspaces), run `agentic.verify check` with `--base`, `--head`,
-  working-set p95, and cluster mode:
+  working-set p95, and cluster mode (pass `"cluster_mode":"standard"` when
+  verifying Standard cluster PRs so `autopilot_ratio` skips appropriately):
   ```bash
   python3 -m agentic.verify check \
     --contract /opt/data/profiles/platform/capabilities/working-set-rightsizing/capability.yaml \

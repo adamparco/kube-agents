@@ -16,10 +16,18 @@ triggers:
     enabled: true
     paths:
       - .kube-agents/golden-path*.yaml
+      - .kube-agents/golden-path*.yml
       - "**/CODEOWNERS"
-      - "**/*onboard*"
-      - "**/templates/service*/**"
-      - "**/scaffolder/**"
+      - "**/*onboard*.yaml"
+      - "**/*onboard*.yml"
+      - "**/*onboard*.tf"
+      - "**/*onboard*.tofu"
+      - "**/templates/service*/**/*.yaml"
+      - "**/templates/service*/**/*.yml"
+      - "**/templates/service*/**/*.tf"
+      - "**/templates/service*/**/*.tofu"
+      - "**/scaffolder/**/*.yaml"
+      - "**/scaffolder/**/*.yml"
 scope:
   default: namespace
   allow_override: true

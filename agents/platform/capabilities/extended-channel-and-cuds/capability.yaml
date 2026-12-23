@@ -18,7 +18,7 @@ triggers:
   events:
     - kind: alert
       severity_min: warning
-      reason_regex: (?i)(extended|eoss|releasechannel|channel|cud|commitment)
+      reason_regex: (?i)(extended|eoss|release.?channel|extended.?channel|cud|commitment)
   pr: false
 scope:
   default: fleet

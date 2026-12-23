@@ -11,6 +11,8 @@ references:
   - references/advisory-triage.md
 triggers:
   chat: true
+  # Trigger via the generic adapter (or pubsub falling back to generic) by posting
+  # kind: advisory with one of the reasons below; see references/advisory-triage.md.
   events:
     - kind: advisory
       reasons:

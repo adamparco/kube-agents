@@ -37,10 +37,11 @@ verification_spec:
     check:
       type: report_contains
       required_phrases: ["NO_MINOR_UPGRADES"]
-      any_of_phrases:
-        ["patch upgrades", "patch security upgrade", "still allow"]
-      any_of_patterns:
-        ["\\byes\\b", "(end of standard support|eoss|end of support)"]
+      required_patterns:
+        - "(?i)\\byes\\b"
+        - "(?i)patch upgrades|patch security upgrade|still allow|still run"
+        - "(?i)\\beoss\\b|end of standard support|end of support"
+        - "(?i)\\bmandatory\\b|override|cannot keep"
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic
