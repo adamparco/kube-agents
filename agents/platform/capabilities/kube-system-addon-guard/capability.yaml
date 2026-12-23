@@ -15,9 +15,6 @@ triggers:
   schedule:
     cron: 42 2 * * *
     enabled: true
-  # ALLOWED_EVENT_RULE_KEYS does not yet expose `namespaces` in this worktree;
-  # scope pod-crash and drift rules via label_any/labels + severity_min: warning now,
-  # and replace label_any/labels with `namespaces: ["kube-system"]` once merged.
   events:
     - kind: k8s-event
       severity_min: warning
@@ -27,25 +24,15 @@ triggers:
         - CrashLoopBackOff
         - Evicted
         - FailedCreate
-      label_any:
-        namespace: kube-system
-        k8s-app:
-          - fluentbit-gke
-          - gke-metadata-server
-          - metrics-server
-          - kube-dns
-          - kube-state-metrics
-          - konnectivity-agent
-        addonmanager.kubernetes.io/mode:
-          - Reconcile
-          - EnsureExists
+      namespaces:
+        - kube-system
     - kind: alert
       severity_min: warning
       reason_regex: (?i)(coredns|kube-dns|kubedns|nodelocaldns|konnectivity|metrics-server|fluentbit|addon|kube-system|gke-system)
     - kind: drift
       severity_min: warning
-      labels:
-        namespace: kube-system
+      namespaces:
+        - kube-system
   pr: false
 scope:
   default: fleet

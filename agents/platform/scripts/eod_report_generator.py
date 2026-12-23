@@ -66,6 +66,8 @@ DEFAULT_EXCLUDE_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node
 DRIFT_LEDGER_REASON = "OutOfBandChange"
 # The same for the stall watch's rows, and copied for the same reason.
 STALL_LEDGER_REASON = "ControllerStall"
+# Prefix session_kv_server.py stamps on external webhook signal rows (signal:<source>).
+SIGNAL_LEDGER_REASON_PREFIX = "signal:"
 
 # The ledger columns the recap reads, in the order the database read selects
 # them; also the keys of a row of `GET /v1/events`, where the alert-exclude
@@ -350,8 +352,14 @@ def load_intercepted_events(
                     "FROM intercepted_events "
                     "WHERE created_at >= datetime('now', ?) "
                     "AND reason NOT IN (?, ?) "
+                    "AND reason NOT LIKE ? "
                     "ORDER BY created_at DESC",
-                    (f"-{int(window_hours)} hours", DRIFT_LEDGER_REASON, STALL_LEDGER_REASON),
+                    (
+                        f"-{int(window_hours)} hours",
+                        DRIFT_LEDGER_REASON,
+                        STALL_LEDGER_REASON,
+                        f"{SIGNAL_LEDGER_REASON_PREFIX}%",
+                    ),
                 )
                 rows = cursor.fetchall()
             finally:

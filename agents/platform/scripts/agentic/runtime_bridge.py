@@ -1,7 +1,9 @@
 """Runtime bridge wiring P1 signals and P5 outcome ledger onto Session KV.
 
-Reuses the existing persistent ``session_kv.db`` SQLite WAL database on the
-``system-metadata`` PVC so installs need no extra database, PVC, or sidecar.
+By default isolates signals state and the outcome ledger into sibling SQLite
+databases (``signals_storm.db`` and ``outcome_ledger.db``) beside
+``session_kv.db`` on the ``system-metadata`` PVC; set ``AGENTIC_SHARED_DB=1``
+or ``AGENTIC_ISOLATE_DBS=0`` to share ``session_kv.db``.
 """
 
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -19,9 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from agentic.capabilities import loader as cap_loader, runner as cap_runner, schema as cap_schema
-from agentic.ledger import aggregator, evidence, refinement, schema as ledger_schema
+from agentic.ledger import aggregator, evidence, refinement, schema as ledger_schema, store as ledger_store
 from agentic.ledger.store import OutcomeStore
-from agentic.signals.adapters import AdapterError, list_adapters
+from agentic.signals.adapters import AdapterError, list_adapters, normalize_payload_with_meta
 from agentic.signals.recorder import command_runner_from_sandbox_exec, list_snapshots
 from agentic.signals.schema import (
     DECISION_RATE_LIMITED,
@@ -77,7 +80,7 @@ _CACHE_LOCK = threading.Lock()
 _STORE_CACHE: dict[str, OutcomeStore] = {}
 _SIGNAL_CACHE: dict[tuple[str, str, float], tuple[ServerConfig, SignalProcessor]] = {}
 _PACKS_CACHE: dict[str, dict[str, cap_loader.LoadedPack]] = {}
-_VALUE_SUMMARY_CACHE: dict[tuple[str, int, float], tuple[float, dict[str, Any]]] = {}
+_VALUE_SUMMARY_CACHE: dict[tuple[str, int, float, str | None], tuple[float, dict[str, Any]]] = {}
 _VALUE_REFINEMENTS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _VALUE_CACHE_GEN: dict[str, int] = {}
 _DEFAULT_SNAPSHOT_RUNNER: Any = None
@@ -144,10 +147,7 @@ def resolve_signals_db_path(db_path: str | Path) -> Path:
 
 def resolve_ledger_db_path(db_path: str | Path) -> Path:
     """Return the SQLite path for the outcome ledger (sibling DB when isolated)."""
-    base = Path(db_path).resolve()
-    if _should_isolate_db(base):
-        return base.parent / LEDGER_DB_FILENAME
-    return base
+    return ledger_store.resolve_ledger_db_path(db_path)
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -164,29 +164,9 @@ def _table_has_rows(conn: sqlite3.Connection, table: str) -> bool:
     return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
 
 
-def _migrate_legacy_ledger(base_path: Path, target_path: Path, store: OutcomeStore) -> None:
-    """Copy non-empty legacy outcome_runs from session_kv.db into an empty sibling ledger DB."""
-    if base_path == target_path or not base_path.is_file():
-        return
-    try:
-        if base_path.stat().st_size == 0:
-            return
-        with closing(sqlite3.connect(str(target_path), timeout=2.0)) as dst:
-            if _table_has_rows(dst, "outcome_runs"):
-                return
-        with closing(sqlite3.connect(f"{base_path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as src:
-            if not _table_has_rows(src, "outcome_runs"):
-                return
-            rows = src.execute("SELECT record_json FROM outcome_runs").fetchall()
-    except (OSError, sqlite3.Error):
-        return
-    for row in rows:
-        if not row or not row[0]:
-            continue
-        try:
-            store.record(json.loads(str(row[0])))
-        except Exception:
-            continue
+def _migrate_legacy_ledger(base_path: Path, target_path: Path, store: OutcomeStore) -> dict[str, Any]:
+    """Atomically migrate legacy ledger tables from session_kv.db into the sibling ledger DB."""
+    return ledger_store.migrate_legacy_ledger(base_path, target_path, store)
 
 
 def _migrate_legacy_signals(base_path: Path, target_path: Path) -> None:
@@ -230,14 +210,7 @@ def _migrate_legacy_signals(base_path: Path, target_path: Path) -> None:
 
 
 def default_host_monthly_usd() -> float:
-    raw = os.environ.get(LEDGER_HOST_MONTHLY_USD_ENV, "").strip()
-    if not raw:
-        return float(aggregator.DEFAULT_HOST_MONTHLY_USD)
-    try:
-        val = float(raw)
-        return val if val >= 0.0 else float(aggregator.DEFAULT_HOST_MONTHLY_USD)
-    except ValueError:
-        return float(aggregator.DEFAULT_HOST_MONTHLY_USD)
+    return aggregator.default_host_monthly_usd(LEDGER_HOST_MONTHLY_USD_ENV)
 
 
 def get_outcome_store(db_path: str | Path) -> OutcomeStore:
@@ -487,6 +460,46 @@ def ingest_signal(
     if results and all(entry.get("decision") == DECISION_RATE_LIMITED for entry in results):
         retry_after = max(int(entry.get("retry_after_seconds", 1)) for entry in results)
     return results, body, retry_after
+
+
+def capture_snapshot_only_signal(
+    db_path: str | Path,
+    source: str,
+    payload: Any,
+    *,
+    config_path: str | Path | None = None,
+    command_runner: Any = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Normalize one signal and capture its snapshot synchronously without storm dispatch."""
+    if not is_dns_label(source):
+        raise AdapterError(f"invalid signal source name: {source!r}")
+    config, processor = get_signal_runtime(db_path, config_path=config_path)
+    src_cfg = config.sources.get(source)
+    if src_cfg is None and config.sources and source != "k8s-event":
+        raise AdapterError(f"unknown signal source: {source!r}")
+    adapter_name = src_cfg.adapter if src_cfg is not None else source
+    adapter = processor.get_adapter(adapter_name)
+    signals, _ = normalize_payload_with_meta(
+        adapter,
+        payload,
+        source=src_cfg.name if src_cfg is not None else source,
+        fan_out_mode=src_cfg.fan_out_mode if src_cfg is not None else None,
+        extra_dirs=processor.adapters_dirs,
+        max_items=1,
+        adapter_loader=processor.get_adapter,
+        allowed_delegates=allowed_delegates_for_source(config, src_cfg) if src_cfg is not None else None,
+    )
+    if not signals:
+        return None, None
+    sig = signals[0]
+    kube_ctx = src_cfg.kube_context if src_cfg is not None else ""
+    snapshot = processor.capture_snapshot_for_signal(
+        sig,
+        adapter=adapter,
+        context=kube_ctx,
+        command_runner=command_runner,
+    )
+    return sig, snapshot
 
 
 def signal_stats(
@@ -894,17 +907,25 @@ def _invalidate_value_cache(ledger_key: str) -> None:
             _VALUE_REFINEMENTS_CACHE.pop(key, None)
 
 
-def value_summary(db_path: str | Path, days: int | None = None, host_monthly_usd: float | None = None) -> dict[str, Any]:
-    window = aggregator.DEFAULT_SUMMARY_DAYS if days is None else int(days)
-    if window < ledger_schema.MIN_WINDOW_DAYS or window > ledger_schema.MAX_WINDOW_DAYS:
-        raise ledger_schema.ValidationError(
-            f"days must be between {ledger_schema.MIN_WINDOW_DAYS} and {ledger_schema.MAX_WINDOW_DAYS}"
-        )
-    host_cost = default_host_monthly_usd() if host_monthly_usd is None else float(host_monthly_usd)
-    if host_cost < 0.0:
-        raise ledger_schema.ValidationError("host_monthly_usd must be >= 0")
+def value_summary(
+    db_path: str | Path,
+    days: int | None = None,
+    host_monthly_usd: float | None = None,
+    pack: str | None = None,
+) -> dict[str, Any]:
+    window = (
+        aggregator.DEFAULT_SUMMARY_DAYS
+        if days is None
+        else ledger_schema.validate_window_days(days, "days")
+    )
+    host_cost = (
+        default_host_monthly_usd()
+        if host_monthly_usd is None
+        else ledger_schema.validate_usd(host_monthly_usd, "host_monthly_usd")
+    )
+    pack_filter = ledger_schema.validate_pack_filter(pack)
     ledger_key = str(resolve_ledger_db_path(db_path))
-    cache_key = (ledger_key, window, host_cost)
+    cache_key = (ledger_key, window, host_cost, pack_filter)
     now_mono = time.monotonic()
     with _CACHE_LOCK:
         cached = _VALUE_SUMMARY_CACHE.get(cache_key)
@@ -912,7 +933,9 @@ def value_summary(db_path: str | Path, days: int | None = None, host_monthly_usd
             return copy.deepcopy(cached[1])
         gen = _VALUE_CACHE_GEN.get(ledger_key, 0)
     store = get_outcome_store(db_path)
-    result = aggregator.summarize_outcomes(store, days=window, host_monthly_usd=host_cost)
+    result = aggregator.summarize_outcomes(
+        store, days=window, host_monthly_usd=host_cost, pack=pack_filter
+    )
     with _CACHE_LOCK:
         if _VALUE_CACHE_GEN.get(ledger_key, 0) == gen:
             if len(_VALUE_SUMMARY_CACHE) >= 256:
@@ -921,8 +944,15 @@ def value_summary(db_path: str | Path, days: int | None = None, host_monthly_usd
     return result
 
 
-def value_export(db_path: str | Path, fmt: str, days: int | None = None) -> tuple[str, str]:
-    summary = value_summary(db_path, days=days)
+def value_export(
+    db_path: str | Path,
+    fmt: str,
+    days: int | None = None,
+    *,
+    pack: str | None = None,
+    host_monthly_usd: float | None = None,
+) -> tuple[str, str]:
+    summary = value_summary(db_path, days=days, host_monthly_usd=host_monthly_usd, pack=pack)
     if fmt == "csv":
         return "text/csv; charset=utf-8", aggregator.format_csv(summary)
     if fmt == "md":
@@ -931,11 +961,11 @@ def value_export(db_path: str | Path, fmt: str, days: int | None = None) -> tupl
 
 
 def value_refinements(db_path: str | Path, days: int | None = None) -> dict[str, Any]:
-    window = aggregator.DEFAULT_SUMMARY_DAYS if days is None else int(days)
-    if window < ledger_schema.MIN_WINDOW_DAYS or window > ledger_schema.MAX_WINDOW_DAYS:
-        raise ledger_schema.ValidationError(
-            f"days must be between {ledger_schema.MIN_WINDOW_DAYS} and {ledger_schema.MAX_WINDOW_DAYS}"
-        )
+    window = (
+        aggregator.DEFAULT_SUMMARY_DAYS
+        if days is None
+        else ledger_schema.validate_window_days(days, "days")
+    )
     ledger_key = str(resolve_ledger_db_path(db_path))
     cache_key = (ledger_key, window)
     now_mono = time.monotonic()
@@ -955,21 +985,243 @@ def value_refinements(db_path: str | Path, days: int | None = None) -> dict[str,
 
 
 def value_evidence(db_path: str | Path, run_id: str, fmt: str = "json") -> tuple[str, Any] | None:
+    clean_fmt = str(fmt).strip().lower()
+    if clean_fmt not in ("json", "md"):
+        raise ledger_schema.ValidationError("format must be 'json' or 'md'")
+    clean_run_id = ledger_schema.validate_run_id(run_id)
     store = get_outcome_store(db_path)
-    record = store.get_run(run_id)
+    record = store.get_run(clean_run_id)
     if record is None:
         return None
     packet = evidence.build_evidence_packet(record)
-    if fmt == "md":
+    if clean_fmt == "md":
         return "text/markdown; charset=utf-8", evidence.format_evidence_markdown(packet)
     return "application/json; charset=utf-8", packet
 
 
-def value_record(db_path: str | Path, payload: Any) -> dict[str, Any]:
+def value_record(
+    db_path: str | Path,
+    payload: Any,
+    *,
+    allow_verified: bool = True,
+    untrusted: bool = False,
+) -> dict[str, Any]:
     store = get_outcome_store(db_path)
-    result = store.record(payload)
+    result = store.record(payload, allow_verified=allow_verified, untrusted=untrusted)
     _invalidate_value_cache(str(resolve_ledger_db_path(db_path)))
     return {"run_id": result["run_id"], "action": result["action"]}
+
+
+def value_sync_pr_outcome(
+    db_path: str | Path,
+    repo: str,
+    pr_number: int,
+    pr_state: str,
+    *,
+    status: str | None = None,
+    merged_at: str | None = None,
+    closed_at: str | None = None,
+    reverted_at: str | None = None,
+    verified_monthly_usd: float | None = None,
+    edited_by_human: bool | None = None,
+) -> dict[str, Any]:
+    store = get_outcome_store(db_path)
+    result = store.sync_pr_outcome(
+        repo,
+        pr_number,
+        pr_state,
+        status=status,
+        merged_at=merged_at,
+        closed_at=closed_at,
+        reverted_at=reverted_at,
+        verified_monthly_usd=verified_monthly_usd,
+        edited_by_human=edited_by_human,
+    )
+    _invalidate_value_cache(str(resolve_ledger_db_path(db_path)))
+    return result
+
+
+def value_update_token_cost(
+    db_path: str | Path,
+    run_id_or_session_id: str,
+    token_cost_usd: float,
+    *,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    store = get_outcome_store(db_path)
+    result = store.update_run_token_cost(
+        run_id_or_session_id,
+        token_cost_usd,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model=model,
+    )
+    _invalidate_value_cache(str(resolve_ledger_db_path(db_path)))
+    return result
+
+
+_OTEL_COST_ATTR_KEYS = (
+    "gen_ai.usage.cost",
+    "gen_ai.usage.cost_usd",
+    "llm.usage.cost_usd",
+    "response_cost",
+    "cost_usd",
+)
+_OTEL_MAX_SPAN_ROWS = 500
+
+
+def _positive_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if math.isfinite(num) and num > 0.0:
+        return num
+    return None
+
+
+def _non_negative_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return num if num > 0 else 0
+
+
+def reconcile_session_token_cost(
+    db_path: str | Path,
+    session_id: str,
+    *,
+    data_root: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort token-cost lookup for a session from local OTel spans or session metadata.
+
+    Only updates the ledger when a strictly positive finite USD cost is recorded;
+    never marks $0.00 or unattributed runs as attributed.
+    """
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid or len(clean_sid) > ledger_schema.MAX_ID_LEN:
+        return None
+
+    total_cost = 0.0
+    total_in = 0
+    total_out = 0
+    model_name: str | None = None
+
+    if data_root is not None:
+        root = Path(data_root)
+        candidates: list[Path] = []
+        seen_paths: set[str] = set()
+        for rel in (
+            root / "hermes_otel_live.db",
+            root / "profiles" / "platform" / "hermes_otel_live.db",
+            root / "profiles" / "default" / "hermes_otel_live.db",
+        ):
+            try:
+                if not rel.is_file():
+                    continue
+                resolved = str(rel.resolve())
+            except OSError:
+                continue
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                candidates.append(Path(resolved))
+        escaped_sid = clean_sid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped_sid}%"
+        for span_db in candidates:
+            try:
+                with closing(
+                    sqlite3.connect(f"{span_db.as_uri()}?mode=ro", uri=True, timeout=1.0)
+                ) as conn:
+                    if not _table_exists(conn, "events"):
+                        continue
+                    rows = conn.execute(
+                        "SELECT data FROM events WHERE kind = 'span' AND data LIKE ? ESCAPE '\\' "
+                        "ORDER BY rowid DESC LIMIT ?",
+                        (like_pat, _OTEL_MAX_SPAN_ROWS),
+                    ).fetchall()
+            except (OSError, sqlite3.Error):
+                continue
+            for (raw_data,) in rows:
+                if not raw_data:
+                    continue
+                try:
+                    span = json.loads(str(raw_data))
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(span, dict):
+                    continue
+                attrs = span.get("attributes")
+                if not isinstance(attrs, dict):
+                    continue
+                span_sid = str(attrs.get("session.id") or attrs.get("session_id") or "").strip()
+                if span_sid != clean_sid:
+                    continue
+                span_cost: float | None = None
+                for key in _OTEL_COST_ATTR_KEYS:
+                    span_cost = _positive_finite_float(attrs.get(key))
+                    if span_cost is not None:
+                        break
+                if span_cost is None:
+                    continue
+                total_cost += span_cost
+                total_in += _non_negative_int(attrs.get("gen_ai.usage.input_tokens"))
+                total_out += _non_negative_int(attrs.get("gen_ai.usage.output_tokens"))
+                raw_model = str(attrs.get("gen_ai.request.model") or "").strip()
+                if not raw_model:
+                    name_str = str(span.get("name") or "")
+                    if name_str.startswith("api."):
+                        raw_model = name_str[4:].strip()
+                if raw_model:
+                    model_name = raw_model[: ledger_schema.MAX_ID_LEN]
+
+    if total_cost <= 0.0:
+        kv_path = Path(db_path)
+        try:
+            if kv_path.is_file():
+                with closing(
+                    sqlite3.connect(f"{kv_path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+                ) as conn:
+                    if _table_exists(conn, "session_metadata"):
+                        row = conn.execute(
+                            "SELECT metadata FROM session_metadata WHERE session_id = ? LIMIT 1",
+                            (clean_sid,),
+                        ).fetchone()
+                        if row and row[0]:
+                            meta = json.loads(str(row[0]))
+                            if isinstance(meta, dict):
+                                meta_cost = _positive_finite_float(
+                                    meta.get("token_cost_usd") or meta.get("cost_usd")
+                                )
+                                if meta_cost is not None:
+                                    total_cost = meta_cost
+                                    total_in = _non_negative_int(meta.get("input_tokens"))
+                                    total_out = _non_negative_int(meta.get("output_tokens"))
+                                    raw_model = str(meta.get("model") or "").strip()
+                                    if raw_model:
+                                        model_name = raw_model[: ledger_schema.MAX_ID_LEN]
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            return None
+
+    if not math.isfinite(total_cost) or total_cost <= 0.0 or total_cost > ledger_schema.MAX_USD:
+        return None
+    try:
+        return value_update_token_cost(
+            db_path,
+            clean_sid,
+            total_cost,
+            input_tokens=total_in if total_in > 0 else None,
+            output_tokens=total_out if total_out > 0 else None,
+            model=model_name,
+        )
+    except (ledger_schema.ValidationError, ValueError, OverflowError, sqlite3.Error, OSError):
+        return None
 
 
 def _run_matches_shard(run: dict[str, Any], shard_key: str) -> bool:

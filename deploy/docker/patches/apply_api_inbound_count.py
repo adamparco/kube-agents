@@ -55,6 +55,8 @@ COUNTED_ROUTES = (
     ("POST", "/v1/chat/completions"),
     ("POST", "/v1/responses"),
     ("POST", "/v1/runs"),
+    ("POST", "/api/sessions/{id}/chat"),
+    ("POST", "/api/sessions/{id}/chat/stream"),
 )
 # The first status that is not an answered turn.
 STATUS_CEILING = 400
