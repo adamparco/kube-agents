@@ -206,7 +206,7 @@ def _build_pr_body(
         "| --- | ---: |",
         f"| Runs evaluated | {metrics['runs_total']} |",
         f"| Error runs | {metrics['error_runs']} ({_fmt_pct(metrics['error_rate'])}) |",
-        f"| PRs opened | {metrics['prs_opened']} |",
+        f"| Distinct PRs tracked | {metrics['prs_opened']} |",
         f"| PRs closed | {metrics['prs_closed']} ({_fmt_pct(metrics['pr_close_rate'])}) |",
         f"| PRs merged (edited / total) | {metrics['prs_merged_edited']} / {metrics['prs_merged']} ({_fmt_pct(metrics['pr_edit_rate'])}) |",
         f"| Repeated unresolved findings | {metrics['repeated_unresolved_count']} |",
@@ -272,12 +272,14 @@ def detect_refinements(
         prs_closed = bucket["prs_closed"]
         prs_merged_edited = bucket["prs_merged_edited"]
         prs_merged = bucket["prs_merged_unedited"] + prs_merged_edited
+        # Do not recommend policy changes from incomplete PR lifecycle data.
+        complete = not (bucket["prs_state_unknown"] or bucket["pr_runs_unidentified"])
         pr_close_rate = (
-            round(prs_closed / prs_opened, schema.RATE_ROUND_DIGITS) if prs_opened > 0 else None
+            round(prs_closed / prs_opened, schema.RATE_ROUND_DIGITS) if complete and prs_opened > 0 else None
         )
         pr_edit_rate = (
             round(prs_merged_edited / prs_merged, schema.RATE_ROUND_DIGITS)
-            if prs_merged > 0
+            if complete and prs_merged > 0
             else None
         )
 
