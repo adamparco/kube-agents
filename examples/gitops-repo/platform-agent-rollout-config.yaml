@@ -49,6 +49,10 @@ data:
 #         value: "true"   # set "false" to disable the 10-minute fallback PR sweep
 #       - name: PR_RISK_GATE_MAX_PER_TICK
 #         value: "10"     # default 10 per 10-minute tick; lower to throttle fallback PR queue rate
+#       # Optional: observe scoped proposal state without posting merge reports.
+#       # The scheduled job alone does not enable this feature. No auto-merge is required.
+#       - name: KUBEAGENTS_POST_MERGE_CHECK
+#         value: "silent"
 #       - name: VALUE_LEDGER_HOST_MONTHLY_USD
 #         value: "185"    # monthly hosting baseline used in the outcome ledger Value & ROI summary
 #       # Optional drift-detector classification lists (forwarded to agent-api-auth):
