@@ -184,6 +184,8 @@ def read_state() -> dict:
         state["set_by"] = set_by if MEMBER_ID.fullmatch(set_by) else ""
         set_at = raw.get("set_at")
         state["set_at"] = set_at if type(set_at) is int and set_at > 0 else 0
+    if raw.get("paused") is True:
+        state["level"] = LEVEL_EXPLAIN
     if isinstance(raw.get("kinds"), dict):
         state["kinds"] = {
             str(kind): {str(key): entry for key, entry in repos.items() if isinstance(entry, dict)}
@@ -191,6 +193,73 @@ def read_state() -> dict:
             if isinstance(repos, dict)
         }
     return state
+
+
+def _scope_candidates(
+    *,
+    scope: str | None = None,
+    environment: str | None = None,
+    repo: str | None = None,
+) -> list[str]:
+    """Return normalized scope keys (most direct first), stripping host prefixes on 3+ segment repos."""
+    candidates: list[str] = []
+    for raw_val in (scope, environment):
+        cleaned = str(raw_val or "").strip().lower()
+        if cleaned and cleaned != "global" and cleaned not in candidates:
+            candidates.append(cleaned)
+    if repo:
+        cleaned_repo = str(repo).strip().lower().strip("/")
+        if cleaned_repo.endswith(".git"):
+            cleaned_repo = cleaned_repo[:-4]
+        if cleaned_repo and cleaned_repo != "global":
+            if cleaned_repo not in candidates:
+                candidates.append(cleaned_repo)
+            parts = cleaned_repo.split("/")
+            if len(parts) >= 3 and "." in parts[0]:
+                stripped = "/".join(parts[1:])
+                if stripped not in candidates:
+                    candidates.append(stripped)
+    return candidates
+
+
+def effective_level(
+    *,
+    scope: str | None = None,
+    environment: str | None = None,
+    repo: str | None = None,
+) -> str:
+    """Return effective autonomy level honoring global `paused` and per-scope `scopes` entries.
+
+    When multiple candidate scopes match (for example both `environment` and
+    `repo`), the most restrictive level wins (`explain` < `propose` < `automerge`).
+    """
+    try:
+        raw = _read_raw()
+    except UnreadableRecord as exc:
+        logger.warning("dial: could not read %s; using %s: %s", state_path(), DEFAULT_LEVEL, exc)
+        return DEFAULT_LEVEL
+    if raw.get("paused") is True:
+        return LEVEL_EXPLAIN
+    base = raw.get("level") if raw.get("level") in LEVELS else DEFAULT_LEVEL
+    raw_scopes = raw.get("scopes")
+    if not isinstance(raw_scopes, dict):
+        return base
+    normalized = {
+        str(k).strip().lower(): v for k, v in raw_scopes.items() if isinstance(k, str) and isinstance(v, dict)
+    }
+    matched: list[str] = []
+    for cand in _scope_candidates(scope=scope, environment=environment, repo=repo):
+        entry = normalized.get(cand)
+        if entry is None:
+            continue
+        if entry.get("paused") is True:
+            return LEVEL_EXPLAIN
+        entry_level = entry.get("level")
+        if entry_level in LEVELS:
+            matched.append(entry_level)
+    if not matched:
+        return base
+    return min(matched, key=LEVELS.index)
 
 
 def _write(change: Callable[[dict], None]) -> dict:
@@ -213,7 +282,15 @@ def _write(change: Callable[[dict], None]) -> dict:
 
 
 def write_level(level: str, user: str) -> dict:
-    return _write(lambda state: state.update(level=level, set_by=user, set_at=int(time.time())))
+    def change(state: dict) -> None:
+        state.update(level=level, set_by=user, set_at=int(time.time()))
+        if level != LEVEL_EXPLAIN and state.get("paused"):
+            state["paused"] = False
+            state["paused_by"] = ""
+            state["paused_at"] = ""
+            state["pause_reason"] = ""
+
+    return _write(change)
 
 
 def write_repo(kind: str, key: str, entry: dict) -> dict:
@@ -587,6 +664,8 @@ def report_recorded() -> bool:
     except UnreadableRecord as exc:
         logger.warning("dial: not reporting the level; %s cannot be read: %s", state_path(), exc)
         return False
+    if raw.get("paused") is True:
+        return report_level(LEVEL_EXPLAIN)
     return report_level(raw.get("level") if raw.get("level") in LEVELS else DEFAULT_LEVEL)
 
 
@@ -766,10 +845,11 @@ def _switch(action: str, user: str, payload: dict) -> dict:
         if action == ACTION_STOP:
             return _answer(action, True, STEP_DOWN_STOPPING)
         return _answer(action, False, STEP_DOWN_OPEN)
+    scoped_level = effective_level(environment=environment, repo=key)
     turning_on = action == ACTION_REQUEST
-    if turning_on and state["level"] != LEVEL_AUTOMERGE:
+    if turning_on and scoped_level != LEVEL_AUTOMERGE:
         return _answer(action, False, NEEDS_AUTOMERGE)
-    if state["level"] == LEVEL_EXPLAIN:
+    if scoped_level == LEVEL_EXPLAIN:
         return _answer(action, False, NOT_AT_EXPLAIN)
     with _busy_lock:
         if (kind, key) in _busy:

@@ -60,6 +60,8 @@ class FsgroupOnRootMismatchTest(unittest.TestCase):
     def test_registry_and_valid_edits(self) -> None:
         recipe = registry.recipe(fix.KIND)
         self.assertIsNotNone(recipe)
+        self.assertEqual(recipe.health, "restart_flat")
+        self.assertEqual(recipe.applied, "")
         built = fix.generate(
             {
                 "manifest": BASE,
