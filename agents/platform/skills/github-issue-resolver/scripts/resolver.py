@@ -302,6 +302,10 @@ WALK_STOPPED_BY_TIME = "time"
 WALK_STOPPED_BY_HOLD = "held"
 
 IN_PROGRESS = "status:in-progress"
+CLAIM_NOTICE = (
+    "I’m investigating this issue. I’ll reply here with what I can verify, "
+    "what still needs checking, and the next step."
+)
 ESCALATION_NEEDED = "status:escalation-needed"
 
 # The labels this skill maintains, and what each one means to a human reading
@@ -2268,11 +2272,7 @@ def handle_claim(args):
     ensure_labels_exist(repo)
 
     forge("issue-update", {"number": issue_num, "labelsAdd": [IN_PROGRESS]}, repo)
-    claim_msg = (
-        "**Platform Agent Triaging:** Issue marked `status:in-progress`. "
-        "Beginning root cause investigation and recording worklog..."
-    )
-    forge("issue-comment", {"number": issue_num, "body": claim_msg}, repo)
+    forge("issue-comment", {"number": issue_num, "body": CLAIM_NOTICE}, repo)
 
     print(
         json.dumps(
