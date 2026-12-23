@@ -40,8 +40,8 @@ API_SERVER_STUB = '''class APIServerAdapter:
     def _http_route_table(self):
         return [
             ("POST", "/v1/responses", self._handle_responses),
-            ("POST", "/api/sessions/{id}/chat", self._handle_responses),
-            ("POST", "/api/sessions/{id}/chat/stream", self._handle_responses),
+            ("POST", "/api/sessions/{session_id}/chat", self._handle_responses),
+            ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_responses),
             ("GET", "/health", self._handle_health),
         ]
 
@@ -163,14 +163,20 @@ class BehaviourTest(unittest.TestCase):
 
     def test_web_console_session_chat_turns_count_unless_marked(self):
         for path in (
-            "/api/sessions/{id}/chat",
-            "/api/sessions/{id}/chat/stream",
-            "/p/{profile}/api/sessions/{id}/chat",
-            "/p/{profile}/api/sessions/{id}/chat/stream",
+            "/api/sessions/{session_id}/chat",
+            "/api/sessions/{session_id}/chat/stream",
+            "/p/{profile}/api/sessions/{session_id}/chat",
+            "/p/{profile}/api/sessions/{session_id}/chat/stream",
         ):
-            asyncio.run(self.handler("POST", path)(_Request(200)))
-            asyncio.run(self.handler("POST", path)(_Request(200, {RELAY_HEADER: "session-kv"})))
-        self.assertEqual(["api_server"] * 4, self.calls)
+            with self.subTest(path=path):
+                self.calls.clear()
+                handler = self.handler("POST", path)
+                for header, value in ((RELAY_HEADER, "session-kv"), (WAKE_HEADER, "1"), (EVAL_RUN_HEADER, "run/case/0")):
+                    asyncio.run(handler(_Request(200, {header: value})))
+                asyncio.run(handler(_Request(400)))
+                self.assertEqual([], self.calls)
+                asyncio.run(handler(_Request(200)))
+                self.assertEqual(["api_server"], self.calls)
 
     def test_a_turn_with_any_marker_value_does_not_count(self):
         for header in UNCOUNTED_HEADERS:
@@ -238,6 +244,25 @@ class VerifierTest(unittest.TestCase):
         apply(root)
         rc, failures = run_verifier(root)
         self.assertEqual((0, []), (rc, failures))
+
+    def test_a_changed_session_route_in_hermes_fails(self):
+        # The patched helper still contains the expected paths. Only the real
+        # route table tells us whether Hermes will ever pass them to it.
+        root = stage(API_SERVER_STUB.replace("{session_id}/chat/stream", "{id}/chat/stream"))
+        apply(root)
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("/api/sessions/{session_id}/chat/stream" in f for f in failures), failures)
+
+    def test_a_helper_that_misses_the_web_console_routes_fails(self):
+        root = stage()
+        apply(root)
+        path = root / API_SERVER_RELATIVE
+        table, separator, helper = path.read_text().partition(verify.HELPER_START)
+        path.write_text(table + separator + helper.replace("{session_id}", "{id}"))
+        rc, failures = run_verifier(root)
+        self.assertEqual(1, rc)
+        self.assertTrue(any("/api/sessions/{session_id}/chat 200: recorded []" in f for f in failures), failures)
 
     def test_the_unpatched_stub_fails(self):
         with self.assertRaises(SystemExit):
