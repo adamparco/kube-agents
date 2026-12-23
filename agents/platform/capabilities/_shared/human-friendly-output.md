@@ -4,7 +4,7 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 
 ## Core Writing Rules
 
-1. **Bottom line first.** Open with 1-2 plain-English sentences stating what happened or changed, why it matters, whether anything is broken today, and what action is needed. Never open with a metadata table, a list of internal pack names, or raw JSON.
+1. **Bottom line first.** In 1-2 short sentences state the measured impact, target and decision. Lead with the earliest deadline. If impact was not measured, say so instead of claiming everything works. Put the owner's first unchecked action within 120 visible words, before background, counts or tables.
 2. **Plain English first, exact token in parentheses.** On first mention of any Kubernetes/GKE term, acronym, or status code, explain it briefly in plain English and keep the exact identifier in parentheses so engineers can search and run commands (for example, `a rule limiting how many copies of an app can stop at once (PodDisruptionBudget)`).
 3. **Never narrate internal harness mechanics.** Do not write phrases like `Simulated unattended run`, `This Pull Request was generated automatically by the Platform Agent control plane`, `Ran capability pack X in pre-pr mode`, `Normalized external signal`, or `kube-agents.verify/v1` in visible prose or headings.
 4. **No raw `SCREAMING_SNAKE_CASE` enums or internal pack slugs above the fold.** Translate risk codes, pricing sources, and invariant names into plain English. Keep exact enum codes, pack slugs, `run_id`, `snapshot_id`, `automerge_eligible`, `criteria_revision`, and SHA-256 hashes inside a collapsed `<details>` block on GitHub/GitLab.
@@ -68,6 +68,33 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 | `in-place` / `drain` / `node-recreate` / `forces-new` | runtime disruption: `in-place` (no pod restarts), `drain` (pods moved to other nodes), `node-recreate` (node VMs rebuilt; local temp storage wiped), `forces-new` (resource destroyed and recreated) |
 | `modeled` vs `verified` savings                       | `modeled_monthly_usd` = estimate before merge; `verified_monthly_usd` = actual savings confirmed after merge (`$0.00` until verified)                                                                |
 
+### Count targets before grouping
+
+Derive titles, tables and deferrals from the same ungrouped findings. Count distinct cluster identities (including project and location when needed), namespace instances within each cluster, and distinct targets per finding type. One table row can cover many clusters; one target can have multiple findings. Separate scanned, unscanned, excluded and report-only targets. Check sums only for disjoint sets.
+
+Use `agentic.fleet_query analyze` on the full inventory before truncating. Example `--code` for `targets` (one row per cluster, optional namespace and object, and finding `type`) and `ceilings` (per-resource `[used, hard]` pairs in matching units for one namespace). Include the pod count. Report missing or zero denominators as unknown; never infer total headroom from CPU alone.
+
+```python
+rows = data["targets"]
+counts = {}
+for row in rows:
+    key = (row["cluster"], row.get("namespace"), row.get("object"))
+    counts.setdefault(row["type"], set()).add(key)
+result = {
+    "clusters": len({r["cluster"] for r in rows}),
+    "namespaces": len({(r["cluster"], r["namespace"]) for r in rows if r.get("namespace")}),
+    "by_type": {kind: len(keys) for kind, keys in counts.items()},
+    "percent": {k: round(100 * used / hard, 2) if used is not None and hard and hard > 0 else None for k, (used, hard) in data.get("ceilings", {}).items()},
+}
+```
+
+### Publish only reviewable findings
+
+- Keep the line-1 marker. Check the body before submission: `python3 -m agentic.formatting lint --surface issue <body-file>` (use `pr` before attaching evidence). Correct errors and retry with the same marker. If evidence is missing, name the gap instead of inventing a result or removing the marker.
+- Check the target's declared intent, including deliberate test fixtures. Link related open issues and PRs. When recommendations overlap, name one decision owner, reconcile competing plans and link the existing work instead of repeating it. Link an existing rollup from the PR; if the rollup comes later, link back on the next authorized update.
+- Use read-only checks with an explicit cluster context per command and expected output for each target. Separate workload and management clusters. Distinguish observed status from rollout success. Do not offer commands for live changes, deletion approvals, forced cleanup or upgrades. For pruning, have the owner recheck the entire pending set, revision and deletion behavior; stop on any mismatch. Hand off external resources to their owners.
+- Explain what reverting Git actually restores, whether that path syncs and prunes, and what remains changed. Mention repeat outages, already admitted objects, non-shrinkable disks, released addresses or external actions when relevant. A snapshot is not a tested rollback.
+
 ## Surface Templates
 
 ### Template A: Pull Request (`submit_suggestion.py submit --body-file`)
@@ -80,7 +107,14 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 ```markdown
 <!-- kube-agents-finding:<pack>:<fingerprint> -->
 
-<1-2 plain-English sentences: what this PR changes, on which resource/cluster, and what problem it solves.>
+<Target, concrete change and impact. Link the parent issue if available.>
+
+## Before you merge
+
+- [ ] <Owner: confirm scope, prerequisites and acceptable interruption before marking ready.>
+- [ ] <Check repository rules: marking ready may trigger automatic merge.>
+
+<Proposal checks only: state actual result, missing checks and what has not been tested live.>
 
 ## Why this matters
 
@@ -95,22 +129,16 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 
 ## Risk, blast radius, and rollback
 
-- **Risk:** <Low / Medium / High> - <1-line reason>
+- **Risk:** <Match the actual risk label including Critical or Unknown. Explain the reason.>
 - **Runtime impact:** <No pod restarts (`in-place`) / Rolling pod restart (`drain`) / Node VM rebuild (`node-recreate`) / Resource recreated (`forces-new`)>
 - **Estimated savings:** <Omit unless cost change; show `~$X.XX/mo` modeled (`modeled_monthly_usd`), `$0.00/mo` verified (`verified_monthly_usd`) until confirmed after merge>
-- **How to undo:** Revert this PR and let GitOps sync (or `git revert <merge-sha>`). <Note any extra step, or "No data loss; fully reversible.">
-
-## Before you merge
-
-- [ ] Confirm the target and proposed value match expectations for `<service/namespace>`
-- [ ] <Any prerequisite or human decision>
-- [ ] After merging, run the read-only check under **Evidence -> Verify after merge** below
+- **How to undo:** <Concrete rollback, remaining effects and how to confirm recovery.>
 
 <details>
-<summary>Automated verification checks (<N>/<N> passed)</summary>
+<summary>Proposal checks (<passed>/<total> passed, not rollout verification)</summary>
 
 - **Verdict:** `<pass|fail|unknown>` (`risk.level`: `<level>`, `disruption`: `<disruption>`)
-- **Auto-merge:** Off (human review required)
+- **Agent eligibility:** <Recorded value or unknown. This does not control repository automation.>
 - **Checks:** <1-line bullets with plain label + invariant token in parentheses>
 - **Capability pack:** `<pack>` (`<criteria_revision>`)
 
@@ -127,19 +155,19 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 ```markdown
 <!-- kube-agents-finding:<pack>:<fingerprint> -->
 
-<1-2 plain-English sentences: what was found, where, whether anything is broken today, and what action is needed.>
+<One observed fact and immediate decision, in 1-2 sentences.>
 
-**Status:** <Needs review / Action needed by YYYY-MM-DD / Informational> | **Severity:** <Critical / Warning / Info> | **Owner:** <@team or Unassigned (platform triage)> | **PR opened:** No (<1-line reason>)
+## What to do next
+
+- [ ] **<Owner/Team>:** <first decision, target and deadline if known>
+- [ ] **<Owner/Team>:** <next step and stop condition>
+
+**Status:** <Needs review / Action needed by YYYY-MM-DD / Informational> | **Severity:** <Critical / Warning / Info> | **Owner:** <@team or Unassigned (platform triage)> | **PR opened:** <Link the actual draft or state why none was opened>
 
 ## Why this matters
 
 - **What we found:** <plain-English description with exact numbers/dates>
 - **If left unfixed:** <concrete consequence>
-
-## What to do next
-
-- [ ] **<Owner/Team>:** <step 1, concrete and plain English>
-- [ ] **<Owner/Team>:** <step 2, with copy-pasteable command if helpful>
 
 ## Affected items
 
@@ -151,8 +179,8 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 
 ## Risk and rollback
 
-- **Is anything changed right now?** No. This is a read-only report.
-- **When you fix it:** <brief blast radius and rollback note>
+- **Current state:** <Separate read-only observations, draft proposals and deployed changes.>
+- **When you fix it:** <Scope, rollback prerequisites and irreversible steps.>
 
 ## How to verify after fixing
 
@@ -163,7 +191,7 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 
 - **Check:** `<Pack Title>` (`<pack>`, revision `<rev>`)
 - **Run ID:** `<run_id>` | **Data source:** <live cluster / workspace file>
-- **Commands run:** `<command>` (exit `0`, sha256 `<12-char>`)
+- **Commands run:** <Actual command and recorded result. Omit unavailable metadata; identify gaps.>
 
 </details>
 ```

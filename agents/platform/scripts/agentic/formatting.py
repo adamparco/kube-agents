@@ -38,6 +38,7 @@ __all__ = (
     "format_risk_reason",
     "friendly_capability_name",
     "lint_markdown",
+    "require_reviewable_finding",
     "main",
     "render_details",
     "strip_code_fences",
@@ -412,7 +413,8 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
         ),
         "rollback": (
             "Revert this PR and let GitOps sync to restore the previous "
-            "PodDisruptionBudget values. No pod restart or data loss occurs."
+            "PodDisruptionBudget values. Recheck allowed disruptions; a "
+            "revert cannot undo an eviction."
         ),
     },
     "fsgroup-on-root-mismatch": {
@@ -422,14 +424,14 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
             "only when the top folder differs."
         ),
         "if_ignored": (
-            "Every pod restart recursively walks and changes permissions on "
-            "every file in the volume, slowing startups to minutes on large "
-            "disks or shared Filestore volumes."
+            "Where Kubernetes manages volume permissions, scanning large "
+            "directory trees at mount time can delay startup. Check timings "
+            "before claiming a slowdown."
         ),
         "rollback": (
-            "Revert this PR and let GitOps sync. Existing pods keep running "
-            "and the next rolling restart restores the prior securityContext "
-            "with no data loss."
+            "Revert the pod template and verify the previous settings after "
+            "sync. This can restart pods again; a single-replica Recreate "
+            "rollout interrupts service. Check nested file ownership separately."
         ),
     },
     "hpa-floors-at-one": {
@@ -444,7 +446,7 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
         ),
         "rollback": (
             "Revert this PR and let GitOps sync to return minReplicas to its "
-            "previous value. Fully reversible with no data loss."
+            "previous value. Check replica availability after scaling down."
         ),
     },
     "unbound-sa-automount": {
@@ -459,7 +461,7 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
         ),
         "rollback": (
             "Revert this PR, let GitOps sync, and restart affected pods so "
-            "Kubernetes mounts the token again. No data loss."
+            "Kubernetes mounts the token again. Verify workload readiness."
         ),
     },
     "workload-rightsizing": {
@@ -473,8 +475,8 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
             "restarts."
         ),
         "rollback": (
-            "Revert this PR and let GitOps sync to trigger a rolling update "
-            "back to the prior CPU and memory values. No data loss."
+            "Revert the sizing change and check rollout readiness after sync. "
+            "Restoring the prior values can trigger another restart."
         ),
     },
     "no-pdb": {
@@ -489,7 +491,8 @@ RECIPE_SUMMARIES: dict[str, dict[str, str]] = {
         ),
         "rollback": (
             "Revert this PR and let GitOps sync to remove the "
-            "PodDisruptionBudget. No pods are restarted and no data is lost."
+            "PodDisruptionBudget if pruning is enabled. Verify removal and "
+            "confirm eviction protection is no longer required."
         ),
     },
 }
@@ -537,6 +540,48 @@ CAPABILITY_TITLES: dict[str, str] = {
 }
 
 _VALID_SURFACES = frozenset({"pr", "issue", "pr_comment", "chat"})
+_FINDING_PREFIX = "<!-- kube-agents-finding:"
+_FIRST_ACTION_WORDS = 120
+_CHECKBOX = re.compile(r"^[ \t]*[-*+][ \t]+\[ \][ \t]+\S", re.MULTILINE)
+_PRE_MERGE = re.compile(r"^##\s+Before (?:you )?merge\b", re.IGNORECASE)
+_POST_STEP = re.compile(r"\bafter merg(?:e|ing)\b|\bpost-merge\b", re.IGNORECASE)
+# Match copyable instructions, not discussion of changes or audit status codes.
+_COMMAND_START = r"(?:^|`|&&|;|\|)[ \t]*(?:\$ )?"
+_WRITE_EXAMPLE = re.compile(
+    _COMMAND_START + r"(?:kubectl[ \t]+"
+    r"(?:(?:--context|--kubeconfig|--namespace|-n)(?:=|[ \t]+)[^\s`]+[ \t]+)*"
+    r"(?:delete|apply|patch|annotate|replace|edit|scale|drain)"
+    r"(?![ \t]+--dry-run=(?:server|client)\b)"
+    r"|gcloud[ \t]+container[ \t]+(?:clusters|node-pools)[ \t]+(?:upgrade|delete|update)"
+    r"|argocd[ \t]+app[ \t]+confirm-deletion)[ \t]+[^\s`]",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PLACEHOLDER = re.compile(r"(?<![\w.])\.{3}(?![\w.])|\u2026|<[\w.-]+>")
+_KUBECTL = re.compile(_COMMAND_START + r"kubectl[ \t]+([^;|&`\n]+)", re.MULTILINE)
+_ISSUE_VERIFY = re.compile(r"^##\s+How to verify after fixing\b", re.IGNORECASE | re.MULTILINE)
+_NEXT_SECTION = re.compile(r"^##\s", re.MULTILINE)
+_CONTEXT = re.compile(r"(?:^|\s)--(?:context|kubeconfig)(?:=|\s+)[^\s-]")
+_FINDING_COPY_RULES = (
+    (re.compile(r"automated verification checks", re.I),
+     "Label these proposal checks, not verification of a deployed change."),
+    (re.compile(r"\bauto-merge:\s*\*{0,2}\s*off\b", re.I),
+     "State agent eligibility separately; repository automation can run when marked ready."),
+    (re.compile(r"\bfully reversible\b|\bno data loss[.;]", re.I),
+     "Describe rollback limits, external steps and any second restart instead of guarantees."),
+)
+_ACTION_ERROR = f"Put the owner's first visible checklist item within {_FIRST_ACTION_WORDS} words."
+_POST_STEP_ERROR = "Move checks run after merge out of the pre-merge checklist."
+_WRITE_ERROR = "Give read-only checks. Leave changes and prune approvals to owner review."
+_CHECKS = "checks"
+_VERIFY = "verify"
+_COMMAND = "command"
+_EXPECT = "expect"
+_PLACEHOLDER_ERROR = "Use complete evidence commands without placeholder arguments."
+_CLIPPED_ERROR = "Shorten the command so it is not clipped in the proposal."
+_EXPECT_ERROR = "Give an expected result for each after-merge command."
+_CONTEXT_ERROR = "Set explicit --context or --kubeconfig on each kubectl verification check."
+_REFUSAL = "Finding not published. Correct the draft and retry: "
+_SEPARATOR = " "
 _VALID_VERDICTS = frozenset({"PASS", "FAIL", "UNKNOWN"})
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{12,64}$")
 _CODE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
@@ -866,6 +911,67 @@ def _find_screaming_snake(lines: list[str]) -> list[str]:
     return found
 
 
+def _verification_errors(text: str) -> list[str]:
+    errors = []
+    for match in _KUBECTL.finditer(text):
+        arguments = match.group(1)
+        if not _CONTEXT.search(arguments):
+            errors.append(_CONTEXT_ERROR)
+        if _PLACEHOLDER.search(arguments):
+            errors.append(_PLACEHOLDER_ERROR)
+    return errors
+
+
+def _finding_errors(text: str, prose: str, visible: str) -> list[str]:
+    """Reject stale template advice, including claims hidden inside details."""
+    errors = [hint for rule, hint in _FINDING_COPY_RULES if rule.search(prose)]
+    action = _CHECKBOX.search(visible)
+    if not action or len(visible[:action.start()].split()) > _FIRST_ACTION_WORDS:
+        errors.append(_ACTION_ERROR)
+    before = False
+    for line in visible.splitlines():
+        if _HEADING_RE.match(line):
+            before = bool(_PRE_MERGE.match(line))
+        elif before and _CHECKBOX.match(line) and _POST_STEP.search(line):
+            errors.append(_POST_STEP_ERROR)
+            break
+    if _WRITE_EXAMPLE.search(text):
+        errors.append(_WRITE_ERROR)
+    # In issue reports inspect the verification section, not historical receipts.
+    checks = _ISSUE_VERIFY.search(text)
+    if checks:
+        section = _NEXT_SECTION.split(text[checks.end():], maxsplit=1)[0]
+        errors.extend(_verification_errors(strip_details_blocks(section)))
+    return list(dict.fromkeys(errors))
+
+
+def require_reviewable_finding(
+    body: str, *, surface: str, evidence: dict | None = None, command_limit: int | None = None,
+) -> None:
+    """Check marked findings before publication. Ordinary descriptions remain advisory."""
+    if not body.lstrip().startswith(_FINDING_PREFIX):
+        return
+    errors = lint_markdown(body, surface=surface)["errors"]
+    if evidence is not None:
+        # The submitter already validated the shape. Check the raw commands before
+        # rendering clips them, and don't echo their contents into an error.
+        for group in (_CHECKS, _VERIFY):
+            for item in evidence[group]:
+                command = item[_COMMAND]
+                if command_limit is not None and len(command) > command_limit:
+                    errors.append(_CLIPPED_ERROR)
+                if _PLACEHOLDER.search(command):
+                    errors.append(_PLACEHOLDER_ERROR)
+                if _WRITE_EXAMPLE.search(command):
+                    errors.append(_WRITE_ERROR)
+                if group == _VERIFY:
+                    if not item.get(_EXPECT):
+                        errors.append(_EXPECT_ERROR)
+                    errors.extend(_verification_errors(command))
+    if errors:
+        raise ValueError(_REFUSAL + _SEPARATOR.join(dict.fromkeys(errors)))
+
+
 def lint_markdown(
     text: str,
     *,
@@ -972,6 +1078,8 @@ def lint_markdown(
             )
 
     elif surface in ("pr", "issue"):
+        if normalized.lstrip().startswith(_FINDING_PREFIX):
+            errors.extend(_finding_errors(normalized, no_fences_no_comments, visible))
         nf_lines = no_fences_no_comments.split("\n")
         if any(
             (m := _HEADING_RE.match(line)) is not None and len(m.group(1)) == 1

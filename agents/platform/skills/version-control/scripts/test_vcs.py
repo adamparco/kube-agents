@@ -1643,6 +1643,29 @@ class PaginationJobAndBodyFileTest(VcsTestCase):
         self.assertEqual(recorded[1][1]["page"], 4)
         self.assertEqual(recorded[1][2], "pr-risk-gate")
 
+    def test_finding_issue_preflight_precedes_all_issue_writes(self):
+        marker = "<!-- kube-agents-finding:sample:fleet -->\n\n"
+        bad = "- [ ] Run `kubectl delete statefulset demo` to recover."
+        good = marker + "- [ ] Confirm the storage target with the owner."
+        for argv in (("create", "--title", "Check"), ("update", "2"), ("comment", "2")):
+            with self.subTest(argv=argv):
+                self.broker.calls.clear()
+                code, response = self.run_vcs("issue", *argv, "--body", marker + bad)
+                self.assertEqual(1, code, response)
+                self.assertIn("read-only", response["error"])
+                self.assertEqual([], self.broker.calls)
+        for body in (good, bad):
+            code, response = self.run_vcs("issue", "create", "--title", "Review", "--body", body)
+            self.assertEqual(0, code, response)
+            self.assertEqual(body, self.broker.payload("issue-create")["body"])
+
+    def test_profile_worker_does_not_require_platform_formatting_package(self):
+        body = "<!-- kube-agents-finding:sample:fleet -->\n- [ ] Review the target."
+        with mock.patch.dict(sys.modules, {"agentic": None, "agentic.formatting": None}):
+            code, response = self.run_vcs("issue", "create", "--title", "Review", "--body", body)
+        self.assertEqual(0, code, response)
+        self.assertEqual(body, self.broker.payload("issue-create")["body"])
+
     def test_body_file_works_and_enforces_scratch_confinement(self):
         scratch = Path(self.tmp.name) / "scratch"
         scratch.mkdir()

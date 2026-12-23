@@ -134,7 +134,7 @@ Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D).
   - **Pre-cutover prerequisites:** out-of-band cloud resources, DNS TTL lowering, Secret Manager entries.
   - **Pre-cutover verification:** copy-pasteable read-only `kubectl` status checks, backend health checks, and synthetic traffic probes (such as `curl --resolve`).
   - **Cutover:** weighted/canary traffic or workload shift with SLO guardrails.
-  - **Rollback:** immediate revert to the untouched legacy resource (DNS weight shift, selector revert, or `git revert`) with no destructive re-provisioning.
+  - **Rollback:** Only shift traffic back to a confirmed healthy legacy endpoint. For repository-only routes, separate retirement from migration, identify how the path is reconciled and require a tested fallback before cutover. A Git revert cannot recreate a released address or restore an inactive endpoint. Verify address disposition separately.
   - **Phase 2 cleanup (separate PR after soak):** exact legacy resources to remove only after soak.
 - **Progressive disclosure:** On **GitHub/GitLab only**, collapse detected repo conventions, overlays read, silent-trap details, `CODEOWNERS` notes, and `agentic.verify` commands/per-assertion status inside `<details><summary>...</summary>` (blank line after `</summary>` and before `</details>`).
 - **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner, and link to the opened PR or issue.
