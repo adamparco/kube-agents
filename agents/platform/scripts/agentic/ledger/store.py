@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import evidence, schema
+from . import evidence, proposals, schema
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
 SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 134217728
@@ -38,7 +38,6 @@ DEFAULT_EVIDENCE_PER_CAP_LIMIT = 10
 DEFAULT_EVIDENCE_MAX_RUNS = 50
 MAX_ROLLUP_INT = 1 << 62
 PERCENTILE_95 = 0.95
-LEGACY_POSTMERGE_PREFIX = "legacy-postmerge-"
 ALLOWED_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
 SHARED_DB_ENV = "AGENTIC_SHARED_DB"
 ISOLATE_DBS_ENV = "AGENTIC_ISOLATE_DBS"
@@ -49,7 +48,7 @@ DEFAULT_JOURNAL_MODE = "WAL"
 ALLOWED_JOURNAL_MODES = frozenset({"WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"})
 META_KEY_LEGACY_MIGRATED = "legacy_ledger_migrated"
 META_KEY_PRUNED_CUTOFF = "pruned_cutoff_iso"
-META_KEY_REFS_BACKFILLED = "run_refs_backfilled_v1"
+META_KEY_REFS_BACKFILLED = "run_refs_backfilled_v2"
 MIN_TIMESTAMP_SENTINEL = "0000-01-01T00:00:00Z"
 LEGACY_NO_FORGE_REPO = "no_forge/local"
 LEGACY_INTERNAL_DIRS = frozenset({"_declared", "_state", "_report", "run-starts"})
@@ -540,6 +539,9 @@ FROM outcome_runs
 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
 """
 
+COUNT_WINDOW_RUNS_SQL = "SELECT COUNT(*) FROM outcome_runs WHERE timestamp BETWEEN ? AND ?"
+COUNT_WINDOW_ROLLUPS_SQL = "SELECT SUM(runs_count) FROM outcome_daily_rollups WHERE day BETWEEN ? AND ?"
+
 SELECT_AGGREGATE_RUNS_SQL = """
 SELECT
     capability,
@@ -756,10 +758,6 @@ def resolve_journal_mode() -> str:
     return raw
 
 
-def _is_pr_review(trigger_kind: str, run_id: str) -> bool:
-    return trigger_kind == schema.TRIGGER_PR and not run_id.startswith(LEGACY_POSTMERGE_PREFIX)
-
-
 def _rollup_parts(
     rec: dict[str, Any],
 ) -> tuple[tuple[Any, ...], tuple[int | float, ...]]:
@@ -770,7 +768,7 @@ def _rollup_parts(
     pr = rec["pr"]
     impact = rec["impact"]
     usage = rec["token_usage"]
-    is_pr_review = 1 if _is_pr_review(trigger_kind, run_id) else 0
+    is_pr_review = 1 if schema.is_pr_review(trigger_kind, run_id) else 0
     incidents_triaged = (
         1
         if (
@@ -952,14 +950,16 @@ def _apply_rollup_update(
 def _sync_run_refs(conn: sqlite3.Connection, normalized: dict[str, Any]) -> None:
     run_id = str(normalized["run_id"])
     conn.execute(DELETE_RUN_PR_SQL, (run_id,))
+    conn.execute(proposals.DELETE_REFS_SQL, (run_id,))
     pr = normalized["pr"]
     if (
         pr["repo"]
         and pr["number"] is not None
         and pr["state"] != schema.PR_STATE_NONE
-        and not _is_pr_review(str(normalized["trigger_kind"]), run_id)
+        and not schema.is_pr_review(str(normalized["trigger_kind"]), run_id)
     ):
         conn.execute(UPSERT_RUN_PR_SQL, (run_id, str(pr["repo"]), int(pr["number"])))
+        proposals.index_refs(conn, run_id, normalized)
     conn.execute(DELETE_RUN_SESSION_SQL, (run_id,))
     session_id = str(normalized.get("session_id") or "").strip()
     if session_id:
@@ -1100,6 +1100,7 @@ class OutcomeStore:
                 conn.execute(CREATE_PRUNED_TOMBSTONES_SQL)
                 conn.execute(CREATE_MIGRATION_META_SQL)
                 conn.execute(CREATE_OUTCOME_RUN_PRS_SQL)
+                conn.execute(proposals.CREATE_REFS_SQL)
                 conn.execute(CREATE_OUTCOME_RUN_SESSIONS_SQL)
                 for stmt in CREATE_INDEX_STATEMENTS:
                     conn.execute(stmt)
@@ -1457,6 +1458,15 @@ class OutcomeStore:
                         triage_by_cap[cap] = _query_triage_percentiles(
                             conn, cnt, SELECT_CAP_TRIAGE_AT_OFFSET_SQL, (cap, start_iso, end_iso)
                         )
+                # Read the denominator and distinct PR identities from this same snapshot.
+                window_runs = sum(g["runs_count"] for g in groups)
+                if capability is not None:
+                    if use_rollups:
+                        row = conn.execute(COUNT_WINDOW_ROLLUPS_SQL, (start_iso[:10], end_iso[:10])).fetchone()
+                    else:
+                        row = conn.execute(COUNT_WINDOW_RUNS_SQL, (start_iso, end_iso)).fetchone()
+                    window_runs = int(row[0] or 0)
+                prs = proposals.summarize(conn, start_iso, end_iso, capability, use_rollups)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -1465,6 +1475,8 @@ class OutcomeStore:
 
             return {
                 "source": source,
+                "window_runs": window_runs,
+                "proposals": prs,
                 "groups": groups,
                 "triage_percentiles": triage_percentiles,
                 "triage_percentiles_by_capability": triage_by_cap,
@@ -1482,7 +1494,7 @@ class OutcomeStore:
         """Collect bounded, deterministic SHA-256 content and receipt digests via index scans."""
         cap_limit = max(1, int(per_capability_limit))
         run_limit = max(1, int(max_runs))
-        by_cap: dict[str, dict[str, list[str]]] = {}
+        by_cap: dict[str, dict[str, Any]] = {}
         collected_runs: list[dict[str, Any]] = []
         truncated = False
         with self._lock:
@@ -1497,6 +1509,8 @@ class OutcomeStore:
                     rows = rows[:cap_limit]
                 run_digests: list[str] = []
                 receipt_set: set[str] = set()
+                counts = evidence.receipt_counts([])
+                sampled = 0
                 for row in rows:
                     run_id = str(row["run_id"])
                     rec_row = conn.execute(SELECT_BY_RUN_ID_SQL, (run_id,)).fetchone()
@@ -1515,13 +1529,14 @@ class OutcomeStore:
                                 rec_obj, generated_at=str(row["timestamp"])
                             )
                             content_sha = str(packet[evidence.CONTENT_DIGEST_KEY])
-                            receipt_digests = sorted(
-                                {
-                                    str(item.get("stdout_sha256") or "").strip().lower()
-                                    for item in packet.get("command_receipts", ())
-                                    if str(item.get("stdout_sha256") or "").strip()
-                                }
-                            )
+                            receipts = packet["command_receipts"]
+                            receipt_digests = sorted({
+                                item["stdout_sha256"] for item in receipts
+                                if schema.SHA256_HEX_RE.fullmatch(item["stdout_sha256"])
+                            })
+                            sampled += 1
+                            for key, count in packet["receipt_coverage"].items():
+                                counts[key] += count
                         except (ValueError, TypeError, KeyError):
                             content_sha = schema.sha256_hex(raw_json)
                             receipt_digests = []
@@ -1538,6 +1553,8 @@ class OutcomeStore:
                         }
                     )
                 by_cap[cap] = {
+                    "receipt_runs_sampled": sampled,
+                    **counts,
                     "run_digests": sorted(run_digests),
                     "receipt_sha256s": sorted(receipt_set),
                 }
@@ -2262,7 +2279,7 @@ def _write_live_run(
 def _backfill_run_refs(conn: sqlite3.Connection) -> None:
     rows = conn.execute(
         "SELECT run_id, trigger_kind, pr_state, record_json FROM outcome_runs WHERE record_json != '{}'"
-    ).fetchall()
+    )
     for row in rows:
         try:
             obj = json.loads(str(row["record_json"]))
@@ -2279,9 +2296,11 @@ def _backfill_run_refs(conn: sqlite3.Connection) -> None:
             and isinstance(number, int)
             and not isinstance(number, bool)
             and str(row["pr_state"]) != schema.PR_STATE_NONE
-            and not _is_pr_review(str(row["trigger_kind"]), run_id)
+            and not schema.is_pr_review(str(row["trigger_kind"]), run_id)
         ):
             conn.execute(UPSERT_RUN_PR_SQL, (run_id, repo, number))
+            conn.execute(proposals.DELETE_REFS_SQL, (run_id,))
+            proposals.index_refs(conn, run_id, obj)
         session_id = str(obj.get("session_id") or "").strip()
         if session_id:
             conn.execute(UPSERT_RUN_SESSION_SQL, (run_id, session_id))
@@ -2365,6 +2384,7 @@ def migrate_legacy_ledger(
                 finding_cols, finding_rows = _read_table("run_findings")
                 rollup_cols, rollup_rows = _read_table("outcome_daily_rollups")
                 tomb_cols, tomb_rows = _read_table("pruned_run_tombstones")
+                ref_cols, ref_rows = _read_table("outcome_proposal_refs")
                 src_raw_buckets: dict[tuple[Any, ...], tuple[int | float, ...]] = {}
                 if src_has_runs:
                     for b in src.execute(
@@ -2439,6 +2459,15 @@ def migrate_legacy_ledger(
                 dst.executemany(
                     f"INSERT OR IGNORE INTO pruned_run_tombstones ({col_sql}) VALUES ({placeholders})",
                     tomb_rows,
+                )
+
+            # No record_json remains to reconstruct pruned companion identities.
+            if ref_cols and ref_rows:
+                col_sql = ", ".join(ref_cols)
+                placeholders = ", ".join("?" for _ in ref_cols)
+                dst.executemany(
+                    f"INSERT OR IGNORE INTO outcome_proposal_refs ({col_sql}) VALUES ({placeholders})",
+                    ref_rows,
                 )
 
             if dst_was_empty:

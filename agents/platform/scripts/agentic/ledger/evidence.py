@@ -56,6 +56,28 @@ def markdown_code_fence(text: str, lang: str = "") -> str:
     return f"{fence}{lang}\n{safe_body}\n{fence}"
 
 
+def receipt_counts(receipts: list[dict[str, Any]]) -> dict[str, int]:
+    """Count supplied fields, not unique hashes or inferred command outcomes."""
+    return {
+        "receipts_total": len(receipts),
+        "receipts_with_sha256": sum(bool(schema.SHA256_HEX_RE.fullmatch(r["stdout_sha256"])) for r in receipts),
+        "receipts_with_timestamp": sum(bool(r["timestamp"]) for r in receipts),
+        "receipts_with_excerpt": sum(bool(r["excerpt"].strip()) for r in receipts),
+    }
+
+
+def receipt_note(counts: dict[str, Any]) -> str:
+    total = counts["receipts_total"]
+    if not total:
+        return "No command receipts recorded in this sample."
+    return (
+        f"{counts['receipts_with_sha256']}/{total} with stdout SHA-256, "
+        f"{counts['receipts_with_timestamp']}/{total} with timestamps, "
+        f"{counts['receipts_with_excerpt']}/{total} with excerpts. "
+        "Record hashes do not verify command output."
+    )
+
+
 def build_evidence_packet(
     record: dict[str, Any],
     *,
@@ -80,6 +102,8 @@ def build_evidence_packet(
         for idx, item in enumerate(normalized["command_receipts"])
     ]
     impact = normalized["impact"]
+    review = schema.is_pr_review(normalized["trigger_kind"], normalized["run_id"])
+    verified = schema.is_verified(normalized["status"], normalized["pr"]["state"], review)
     scope_out: dict[str, Any] = {
         "clusters": list(normalized["scope"]["clusters"]),
         "namespaces": list(normalized["scope"]["namespaces"]),
@@ -117,6 +141,7 @@ def build_evidence_packet(
             "summary": normalized["verdict_summary"],
         },
         "command_receipts": receipts,
+        "receipt_coverage": receipt_counts(receipts),
         "evidence_refs": list(normalized["evidence_refs"]),
         "pull_request": dict(normalized["pr"]),
         "impact": {
@@ -129,7 +154,10 @@ def build_evidence_packet(
                 "note": VERIFIED_NOTE,
             },
             "findings_count": impact["findings_count"],
+            # Keep the submitted value separate from its reporting classification.
             "findings_fixed": impact["findings_fixed"],
+            "verified_findings_fixed": impact["findings_fixed"] if verified else 0,
+            "findings_cleared_on_review": impact["findings_fixed"] if review else 0,
             "incidents_avoided": impact["incidents_avoided"],
             "unit_notes": impact["unit_notes"],
         },
@@ -220,6 +248,11 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
     elif pr["state"] and pr["state"] != schema.PR_STATE_NONE:
         pr_line = f"state `{pr['state']}` ({pr['repo'] or 'unspecified repo'})"
 
+    reported = impact["findings_fixed"]
+    if schema.is_pr_review(trigger["kind"], meta["run_id"]):
+        resolution = f"{reported} cleared on PR review (not deployment verification)"
+    else:
+        resolution = f"{reported} reported fixed"
     summary_lines = [
         f"# Evidence Packet: {friendly_cap} (`{meta['run_id']}`)",
         "",
@@ -228,8 +261,9 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
         f"{verdict['summary'] or 'No verdict summary recorded.'}",
         "",
         f"- **Status:** `{verdict['status']}`",
-        f"- **Findings:** {impact['findings_fixed']} fixed / {impact['findings_count']} total",
-        f"- **Incidents avoided:** {impact['incidents_avoided']}",
+        f"- **Findings:** {impact['findings_count']} observed, {resolution}",
+        f"- **Receipt coverage:** {receipt_note(receipt_counts(receipts))}",
+        f"- **Reported incidents avoided:** {impact['incidents_avoided']}",
         f"- **Modeled monthly savings (estimate):** ${impact['modeled']['monthly_usd']:,.2f}/mo",
         f"- **Verified monthly savings (realized):** ${impact['verified']['monthly_usd']:,.2f}/mo",
         f"- **Pull request:** {pr_line}",
