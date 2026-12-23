@@ -157,6 +157,13 @@ _TEAM_BINDING = [
 # Each entry is one render. The name appears in the failure message.
 _VALUE_SETS = {
     "defaults": [],
+    "callout health and managed status scope": [
+        *_GITHUB_MINTER_GHES,
+        "--set",
+        "operator.calloutStatusNetworkPolicy=true",
+        "--set",
+        "githubMinter.commitStatuses=write",
+    ],
     "a team binding with a named principal": _TEAM_BINDING,
     "web console with environment": _WEB_CONSOLE_ENVIRONMENT,
     "web console with environment and both profiles": [

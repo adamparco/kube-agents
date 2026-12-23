@@ -95,6 +95,31 @@ class MinterReadScopeTest(unittest.TestCase):
             with self.subTest(key=key):
                 self.assert_three_scopes(policy, key)
 
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_commit_statuses_are_opt_in_and_managed_only(self):
+        for level in (None, "none", "read", "write", "admin", "true"):
+            with self.subTest(level=level):
+                args = [] if level is None else ["--set", f"githubMinter.commitStatuses={level}"]
+                proc = subprocess.run(
+                    ["helm", "template", "rel", str(_CHART), *_HELM_ARGS, *args],
+                    capture_output=True, text=True,
+                )
+                if level in ("admin", "true"):
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("commitStatuses", proc.stderr)
+                    continue
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                data = _minter_configmap(proc.stdout)["data"]
+                self.assertEqual(set(data), {"default.yaml", f"{_REPO}.yaml"})
+                for key, text in data.items():
+                    self.assert_three_scopes(text, key)
+                    write = _scopes(text)[_WRITE_SCOPE]
+                    self.assertEqual(write["repositories"], [_REPO])
+                    expected = {"contents": "write", "pull_requests": "write", "issues": "write"}
+                    if level in ("read", "write"):
+                        expected["statuses"] = level
+                    self.assertEqual(write["permissions"], expected)
+
     def test_the_kustomize_template_carries_the_same_scopes(self):
         # The dev path renders the same ConfigMap through envsubst; a scope the
         # chart has and the template lacks would make the operator render

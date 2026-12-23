@@ -12,8 +12,9 @@ acceptance (A3) is satisfied end to end.
   `CODEOWNERS` and substitute real teams when forking this repo — GitHub only activates a file named
   `CODEOWNERS`). Guarded globs: `**/provisioning/**`, `**/agents/**`, `**/namespaces/**`,
   `**/policy/**`, `knowledge/**`, `.kube-agents/**`, and agent config / `SOUL.md`.
-- **Require status checks to pass** — the actuation pipeline's validation and the **security review
-  gate** (`review-gate.yml`, added Phase 5): any unmitigated high/critical finding blocks merge.
+- **Require status checks to pass**: select `kube-agents-preflight` from GitHub Actions
+  alongside the actuation pipeline's validation. [Configure and test the workflow](workflows/README.md#require-the-pr-check)
+  first. A comment or advisory job is not a required check.
 - **Dismiss stale approvals on new commits**; **require branches up to date**; **no bypass** for the
   guarded paths (admins included).
 
@@ -24,8 +25,10 @@ Defense in depth: human review + CI here catch a bad change **before** merge; th
 rejects it **at apply time even if merged anyway** (03 §11). Phase 0 acceptance A3 requires both
 halves — and the admission half does not cover everything review does, so neither is optional.
 
-## Enabling (reference)
+## Enabling
 
-```bash
-gh api -X PUT repos/<owner>/<repo>/rulesets ...   # or configure in Settings → Rules → Rulesets
-```
+In Settings → Rules → Rulesets, create or edit the active default branch ruleset and
+select the required check from the expected App. Verify enforcement on a new head
+without merging it. For a private organization repository, check that the plan
+supports protected branches and Actions has available capacity. Do not remove
+existing requirements when adding this check.
