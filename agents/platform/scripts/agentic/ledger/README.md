@@ -36,6 +36,21 @@ refinement proposals, and a bounded-concurrency HTTP server.
   companions. Companion-only states are unknown, never copied from the primary.
   Rates are unavailable if PR states or identities are missing. Pre-upgrade
   tombstones retain only primary repo and number, not companion links or forge.
+- **Confirmed GitHub openings**: The unfiltered in-cluster report also
+  shows `proposal_activity` from the installation's confirmed proposal hooks.
+  These known-origin openings overlap tracked proposals. Do not sum them.
+  An opening does not imply an outcome, a merge, or a deployed fix. Unknown
+  means no reliable state was observed, not that the PR is still open.
+- **Lifecycle observation**: A scheduled `post-merge-check` can be present
+  and return success while the feature is off. To observe lifecycle state
+  without posting reports, configure `KUBEAGENTS_POST_MERGE_CHECK=silent`
+  in the [deployment environment](../../../../../docs/site/src/content/docs/deploy/autonomy-pilot.md).
+  This does not turn on auto-merge. The watcher shares its read budget between
+  the fix queue and confirmed GitHub proposals outside that queue. Scoped
+  repository and author checks still apply. A missing read permission, a
+  missing source branch identity or an absent record can leave a state
+  unknown. Check the PR itself before acting. A status update alone cannot
+  establish measured savings.
 - **Receipt coverage**: Counts apply to `receipt_runs_sampled` (at most 10 per
   capability). Only full stdout SHA-256 values count. Packet and report hashes
   attest to recorded content, not to command output that wasn't captured.
