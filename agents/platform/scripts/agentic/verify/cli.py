@@ -359,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="via_broker",
         action="store_true",
         default=None,
-        help="Route `clear-automerge-marks` through the credential broker (default when CREDENTIAL_PROXY_URL is set).",
+        help="Route `revoke-auto-marks` through the credential broker (default when CREDENTIAL_PROXY_URL is set).",
     )
     p_kill.add_argument("--no-via-broker", dest="via_broker", action="store_false", help="Call the forge API directly instead of the broker.")
     p_kill.add_argument("--scope", default=autonomy.SCOPE_GLOBAL, help="Scope to pause.")
