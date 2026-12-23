@@ -5,20 +5,25 @@
 # so fast GitHub auto-merge cannot bypass review between 10-minute pr_risk_gate
 # polling ticks.
 #
-# Required for real-time webhook + verdict enforcement:
+# Required for real-time webhook + fail-closed verdict enforcement:
 #   vars.KUBE_AGENTS_API_URL            (e.g. https://kube-agents-api.example.com)
 #   secrets.KUBE_AGENTS_API_KEY         (Bearer API_SERVER_KEY)
+#   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker,
+#                                        e.g. kube-agents[bot]; required when FAIL_OPEN=false so
+#                                        arbitrary Bot comments are never trusted)
 # Optional tuning:
-#   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker;
-#                                        when unset, any user.type == "Bot" comment is accepted)
 #   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 360; 0 = fire-and-forget)
-#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if the review times out, returns UNKNOWN,
-#                                        or has an unparseable verdict; default false)
+#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if API_URL/API_KEY/BOT_LOGIN is unset, the review
+#                                        times out, returns UNKNOWN, or has an unparseable verdict; default false)
 name: kube-agents PR risk gate
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: kube-agents-pr-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -28,17 +33,22 @@ permissions:
 jobs:
   kube-agents-preflight:
     runs-on: ubuntu-latest
-    # Skip same-repo PRs opened by kube-agents itself (never skip fork PRs that mimic the branch prefix).
+    timeout-minutes: 15
+    # Skip only same-repo PRs authored and triggered by the configured bot login on an agent branch prefix.
+    # Never skip fork PRs, collaborator PRs reusing the prefix, or PRs when KUBE_AGENTS_BOT_LOGIN is unset.
     if: >-
       github.event.pull_request.head.repo.full_name != github.repository ||
+      vars.KUBE_AGENTS_BOT_LOGIN == '' ||
+      github.actor != vars.KUBE_AGENTS_BOT_LOGIN ||
+      github.event.pull_request.user.login != vars.KUBE_AGENTS_BOT_LOGIN ||
       (!startsWith(github.head_ref, 'platform-agent/') &&
        !startsWith(github.head_ref, 'kube-agents/'))
     steps:
       - name: Push PR event to kube-agents gateway and wait for verdict
-        if: ${{ vars.KUBE_AGENTS_API_URL != '' }}
         env:
           API_URL: ${{ vars.KUBE_AGENTS_API_URL }}
           API_KEY: ${{ secrets.KUBE_AGENTS_API_KEY }}
+          GITHUB_API_URL: ${{ github.api_url }}
           EVENT_PATH: ${{ github.event_path }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -49,30 +59,103 @@ jobs:
           FAIL_OPEN: ${{ vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false' }}
         run: |
           set -euo pipefail
-          if [ -z "${API_KEY}" ]; then
-            echo "KUBE_AGENTS_API_KEY secret is unset; skipping push webhook."
-            exit 0
+          FAIL_OPEN_LC="$(printf '%s' "${FAIL_OPEN}" | tr '[:upper:]' '[:lower:]')"
+          if [ -z "${API_URL}" ]; then
+            if [ "${FAIL_OPEN_LC}" = "true" ]; then
+              echo "::warning::vars.KUBE_AGENTS_API_URL is unset; skipping PR risk gate (fail-open enabled)."
+              exit 0
+            fi
+            echo "::error::vars.KUBE_AGENTS_API_URL is unset (fail-closed); configure it or set KUBE_AGENTS_PR_GATE_FAIL_OPEN=true."
+            exit 1
           fi
+          if [ -z "${API_KEY}" ]; then
+            if [ "${FAIL_OPEN_LC}" = "true" ]; then
+              echo "::warning::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR); skipping PR risk gate (fail-open enabled)."
+              exit 0
+            fi
+            echo "::error::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR; fail-closed)."
+            exit 1
+          fi
+          TMP_EVENT="$(mktemp "${RUNNER_TEMP:-/tmp}/kube-agents-pr-event.XXXXXX.json")"
+          trap 'rm -f "${TMP_EVENT}"' EXIT
           PAYLOAD_FILE="${EVENT_PATH}"
-          if python3 - "${EVENT_PATH}" "/tmp/kube-agents-pr-event.json" <<'PY'
-          import json, os, sys, urllib.request
-          ev = json.load(open(sys.argv[1], encoding="utf-8"))
+          if python3 - "${EVENT_PATH}" "${TMP_EVENT}" <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+
+          MAX_RESP_BYTES = 16 * 1024 * 1024
+          MAX_PAGES = 30
+          api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip().rstrip("/")
+          parsed_api = urllib.parse.urlparse(api_base)
+          expected_host = parsed_api.netloc
+
+          def fetch_page(page_url, headers):
+              for attempt in range(4):
+                  req = urllib.request.Request(page_url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=10) as r:
+                          raw = r.read(MAX_RESP_BYTES + 1)
+                          if len(raw) > MAX_RESP_BYTES:
+                              raise ValueError("response exceeded size cap")
+                          return json.loads(raw.decode("utf-8")), (r.headers.get("Link") or "")
+                  except urllib.error.HTTPError as exc:
+                      if exc.code not in (429,) and not (500 <= exc.code < 600):
+                          raise
+                      if attempt == 3:
+                          raise
+                      ra = exc.headers.get("Retry-After") if exc.headers else None
+                      delay = min(15.0, float(ra)) if ra and ra.strip().isdigit() else min(15.0, float(1 << attempt))
+                      time.sleep(delay)
+                  except (urllib.error.URLError, TimeoutError, OSError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(min(15.0, float(1 << attempt)))
+              raise RuntimeError("unreachable")
+
+          def collect_changed_files():
+              token = os.environ.get("GH_TOKEN") or ""
+              if not token or parsed_api.scheme != "https" or not expected_host:
+                  return None
+              headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+              next_url = f"{api_base}/repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files?per_page=100"
+              collected = []
+              seen = set()
+              for _ in range(MAX_PAGES):
+                  files, link = fetch_page(next_url, headers)
+                  if not isinstance(files, list):
+                      return None
+                  for item in files:
+                      if isinstance(item, dict) and isinstance(item.get("filename"), str) and item["filename"]:
+                          fn = item["filename"]
+                          if fn not in seen:
+                              seen.add(fn)
+                              collected.append(fn)
+                  m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+                  if not m:
+                      return collected
+                  cand = m.group(1)
+                  pc = urllib.parse.urlparse(cand)
+                  if pc.scheme != "https" or pc.netloc != expected_host:
+                      return None
+                  next_url = cand
+              return None
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              ev = json.load(fh)
           if "changed_files" not in ev and os.environ.get("GH_TOKEN"):
-              url = f"https://api.github.com/repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files?per_page=100"
-              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"})
               try:
-                  with urllib.request.urlopen(req, timeout=10) as r:
-                      files = json.loads(r.read().decode("utf-8"))
-                  if isinstance(files, list) and len(files) < 100:
-                      ev["changed_files"] = [f["filename"] for f in files if isinstance(f, dict) and f.get("filename")]
+                  changed = collect_changed_files()
+                  if changed is not None:
+                      ev["changed_files"] = changed
               except Exception:
                   pass
-          json.dump(ev, open(sys.argv[2], "w", encoding="utf-8"))
+          with open(sys.argv[2], "w", encoding="utf-8") as out_fh:
+              json.dump(ev, out_fh)
           PY
           then
-            PAYLOAD_FILE="/tmp/kube-agents-pr-event.json"
+            PAYLOAD_FILE="${TMP_EVENT}"
           fi
           curl --fail-with-body --silent --show-error --max-time 15 \
+            --retry 3 --retry-delay 2 --retry-max-time 30 \
             -X POST "${API_URL%/}/v1/signals/github-pr" \
             -H "Authorization: Bearer ${API_KEY}" \
             -H "Content-Type: application/json" \
@@ -83,8 +166,9 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import json, os, re, sys, time, urllib.parse, urllib.request
+          import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
+          MAX_RESP_BYTES = 16 * 1024 * 1024
           repo = os.environ["REPO"]
           pr = os.environ["PR_NUMBER"]
           sha12 = os.environ["HEAD_SHA"][:12]
@@ -93,15 +177,69 @@ jobs:
           want_login = os.environ.get("BOT_LOGIN", "").strip().lower().removesuffix("[bot]")
           wait_sec = max(0, int(os.environ.get("WAIT_SEC", "360")))
           fail_open = os.environ.get("FAIL_OPEN", "false").strip().lower() == "true"
+          api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip().rstrip("/")
+          parsed_api = urllib.parse.urlparse(api_base)
+          expected_host = parsed_api.netloc or "api.github.com"
           deadline = time.time() + wait_sec
-          url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments?per_page=100"
+          url = f"{api_base}/repos/{repo}/issues/{pr}/comments?per_page=100"
           headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
+          _SINGLE_LINE_COMMENT_RE = re.compile(r"^<!--(?:(?!-->).)*-->[ \t]*$")
+          _VERDICT_MARKER_RE = re.compile(
+              r"^<!--\s*kube-agents-pr-verdict\s*:\s*(PASS|FAIL|BLOCK|UNKNOWN)\s*-->[ \t]*$",
+              re.I,
+          )
+
+          def _top_level_header_lines(text):
+              """Return leading lines 1-2 only while unindented and free of unclosed comments/fences/quotes."""
+              accepted = []
+              for raw_line in text.lstrip("\ufeff").splitlines()[:2]:
+                  line = raw_line.rstrip("\r")
+                  if not line.strip():
+                      accepted.append(line)
+                      continue
+                  if line[0] in (" ", "\t", ">", "`", "~"):
+                      break
+                  if _SINGLE_LINE_COMMENT_RE.fullmatch(line):
+                      accepted.append(line)
+                      continue
+                  if "<!--" in line:
+                      break
+                  accepted.append(line)
+              return accepted
+
+          def has_gate_marker(body):
+              for line in _top_level_header_lines(body):
+                  if line.rstrip(" \t") == marker:
+                      return True
+              return False
+
+          def is_trusted_bot(user):
+              if not want_login or not isinstance(user, dict):
+                  return False
+              if user.get("type") != "Bot":
+                  return False
+              login = str(user.get("login") or "").strip().lower().removesuffix("[bot]")
+              return bool(login) and login == want_login
+
           def strip_code_fences(text):
+              """Return top-level lines excluding fences, 4-space/tab code blocks, blockquotes, and HTML comments."""
               out = []
               fence = None
-              for line in text.splitlines():
-                  m = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+              in_comment = False
+              for raw_line in text.lstrip("\ufeff").splitlines():
+                  line = raw_line.rstrip("\r")
+                  if in_comment:
+                      end_idx = line.find("-->")
+                      if end_idx < 0:
+                          continue
+                      line = line[end_idx + 3 :]
+                      in_comment = False
+                      if not line.strip():
+                          continue
+                  if fence is None and (line.startswith("    ") or line.startswith("\t")):
+                      continue
+                  m = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
                   if m:
                       ch, length, rest = m.group(1)[0], len(m.group(1)), m.group(2)
                       if fence is None and (ch == "~" or "`" not in rest):
@@ -110,22 +248,31 @@ jobs:
                       if fence is not None and ch == fence[0] and length >= fence[1] and not rest.strip():
                           fence = None
                           continue
-                  if fence is None:
-                      out.append(line)
+                  if fence is not None:
+                      continue
+                  if line.lstrip(" ").startswith(">"):
+                      continue
+                  cleaned = re.sub(r"<!--(?:(?!-->).)*-->", "", line)
+                  open_idx = cleaned.find("<!--")
+                  if open_idx >= 0:
+                      cleaned = cleaned[:open_idx]
+                      in_comment = True
+                  if cleaned.strip():
+                      out.append(cleaned)
               return out
 
           def classify_verdict(body):
-              lines = strip_code_fences(body)
-              for line in lines:
-                  m = re.match(
-                      r"^\s*<!--\s*kube-agents-pr-verdict\s*:\s*(PASS|FAIL|BLOCK|UNKNOWN)\s*-->\s*$",
-                      line,
-                      re.I,
-                  )
+              header_verdicts = set()
+              for line in _top_level_header_lines(body):
+                  m = _VERDICT_MARKER_RE.fullmatch(line)
                   if m:
                       tok = m.group(1).upper()
-                      return "FAIL" if tok == "BLOCK" else tok
+                      header_verdicts.add("FAIL" if tok == "BLOCK" else tok)
+              for verdict in ("FAIL", "UNKNOWN", "PASS"):
+                  if verdict in header_verdicts:
+                      return verdict
 
+              lines = strip_code_fences(body)
               label_re = (
                   r"(?:PR\s+Risk\s+Gate"
                   r"|(?:Gate\s+|Overall\s+|Final\s+)?(?:Verdict|Status|Result|Decision|Outcome))"
@@ -150,7 +297,7 @@ jobs:
 
               found = set()
               for raw in lines:
-                  stripped = re.sub(r"<!--.*?-->", "", raw).strip()
+                  stripped = raw.strip()
                   if not stripped:
                       continue
                   if stripped.startswith("|") and stripped.endswith("|"):
@@ -160,7 +307,7 @@ jobs:
                           if v:
                               found.add(v)
                       continue
-                  norm = re.sub(r"^\s*(?:>+\s*|#+\s*|[-*+]\s+|\d+[.)]\s+)+", "", stripped)
+                  norm = re.sub(r"^\s*(?:#+\s*|[-*+]\s+|\d+[.)]\s+)+", "", stripped)
                   norm = re.sub(r"[`*_]", "", norm)
                   norm = re.sub(r"\s+", " ", norm).strip()
                   m = re.match(rf"^{label_re}\s*:\s*(.+)$", norm, re.I)
@@ -179,35 +326,106 @@ jobs:
                       return verdict
               return "UNPARSED"
 
+          def _is_transient_http(code):
+              return code == 429 or 500 <= code < 600
+
+          def _request_json(req_url, max_attempts=4):
+              for attempt in range(max_attempts):
+                  req = urllib.request.Request(req_url, headers=headers)
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          raw = resp.read(MAX_RESP_BYTES + 1)
+                          if len(raw) > MAX_RESP_BYTES:
+                              raise ValueError("GitHub API response exceeded size cap")
+                          return json.loads(raw.decode("utf-8")), (resp.headers.get("Link") or "")
+                  except urllib.error.HTTPError as exc:
+                      if not _is_transient_http(exc.code) or attempt + 1 >= max_attempts:
+                          raise
+                      ra = exc.headers.get("Retry-After") if exc.headers else None
+                      delay = min(15.0, float(ra.strip())) if ra and ra.strip().isdigit() else min(15.0, float(1 << attempt))
+                      remaining = deadline - time.time()
+                      if remaining <= 0 and wait_sec > 0:
+                          raise
+                      time.sleep(min(delay, remaining) if wait_sec > 0 else delay)
+                  except (urllib.error.URLError, TimeoutError, OSError):
+                      if attempt + 1 >= max_attempts:
+                          raise
+                      delay = min(15.0, float(1 << attempt))
+                      remaining = deadline - time.time()
+                      if remaining <= 0 and wait_sec > 0:
+                          raise
+                      time.sleep(min(delay, remaining) if wait_sec > 0 else delay)
+              raise RuntimeError("unreachable")
+
           def fetch_comments():
+              if parsed_api.scheme != "https" or not expected_host:
+                  raise ValueError(f"refusing non-HTTPS GitHub API URL: {api_base!r}")
               items = []
               next_url = url
               for _ in range(20):
-                  req = urllib.request.Request(next_url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      items.extend(json.loads(resp.read().decode("utf-8")))
-                      link = resp.headers.get("Link") or ""
+                  page_items, link = _request_json(next_url)
+                  if isinstance(page_items, list):
+                      items.extend(page_items)
                   m = re.search(r'<([^>]+)>;\s*rel="next"', link)
                   if not m:
                       break
                   cand = m.group(1)
-                  if urllib.parse.urlparse(cand).netloc != "api.github.com":
+                  pc = urllib.parse.urlparse(cand)
+                  if pc.scheme != "https" or pc.netloc != expected_host:
                       break
                   next_url = cand
               return items
 
+          def _latest_first(comments):
+              return [
+                  cm
+                  for _, cm in sorted(
+                      enumerate(comments),
+                      key=lambda pair: (pair[1].get("id") if isinstance(pair[1], dict) and isinstance(pair[1].get("id"), int) else -1, pair[0]),
+                      reverse=True,
+                  )
+              ]
+
           while True:
-              comments = fetch_comments()
-              for cm in reversed(comments):
-                  body = cm.get("body") or ""
-                  if marker not in body:
+              if not want_login:
+                  msg = "vars.KUBE_AGENTS_BOT_LOGIN is unset; configure the expected bot login so arbitrary bot comments are not trusted."
+                  if fail_open:
+                      print(f"::warning::{msg} (fail-open enabled)")
+                      sys.exit(0)
+                  print(f"::error::{msg} (fail-closed)")
+                  sys.exit(1)
+              try:
+                  comments = fetch_comments()
+              except urllib.error.HTTPError as exc:
+                  if _is_transient_http(exc.code) and time.time() < deadline:
+                      print(f"::warning::Transient GitHub API HTTP {exc.code} while polling comments; retrying.")
+                      time.sleep(min(10.0, max(0.0, deadline - time.time())))
+                      continue
+                  msg = f"GitHub API HTTP {exc.code} while polling comments."
+                  if fail_open:
+                      print(f"::warning::{msg} (fail-open enabled)")
+                      sys.exit(0)
+                  print(f"::error::{msg} (fail-closed)")
+                  sys.exit(1)
+              except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                  if time.time() < deadline:
+                      print(f"::warning::Transient GitHub API error ({exc}) while polling comments; retrying.")
+                      time.sleep(min(10.0, max(0.0, deadline - time.time())))
+                      continue
+                  msg = f"GitHub API error while polling comments: {exc}"
+                  if fail_open:
+                      print(f"::warning::{msg} (fail-open enabled)")
+                      sys.exit(0)
+                  print(f"::error::{msg} (fail-closed)")
+                  sys.exit(1)
+              for cm in _latest_first(comments):
+                  if not isinstance(cm, dict):
                       continue
                   user = cm.get("user") or {}
-                  login = str(user.get("login") or "").lower().removesuffix("[bot]")
-                  if want_login:
-                      if login != want_login:
-                          continue
-                  elif user.get("type") != "Bot":
+                  if not is_trusted_bot(user):
+                      continue
+                  body = cm.get("body") or ""
+                  if not has_gate_marker(body):
                       continue
                   print(f"Found kube-agents gate comment by {user.get('login')} for {sha12}.")
                   verdict = classify_verdict(body)
@@ -230,10 +448,5 @@ jobs:
                       sys.exit(0)
                   print(f"::error::{msg}")
                   sys.exit(1)
-              time.sleep(10)
+              time.sleep(min(10.0, max(0.0, deadline - time.time())))
           PY
-
-      - name: Warn when gateway URL is not configured
-        if: ${{ vars.KUBE_AGENTS_API_URL == '' }}
-        run: |
-          echo "::warning::vars.KUBE_AGENTS_API_URL is unset; PR risk gate ran in no-op mode (relying on 10-minute pr_risk_gate poll)."

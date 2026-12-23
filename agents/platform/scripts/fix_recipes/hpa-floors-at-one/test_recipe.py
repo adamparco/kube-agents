@@ -60,6 +60,8 @@ class HpaFloorsAtOneTest(unittest.TestCase):
     def test_registry_and_valid_edit(self) -> None:
         recipe = registry.recipe(fix.KIND)
         self.assertIsNotNone(recipe)
+        self.assertEqual(recipe.health, "none")
+        self.assertEqual(recipe.applied, "")
         built = fix.generate({"manifest": BASE, "edits": {"spec.minReplicas": 2}}, "f-1")
         self.assertIsNotNone(built)
         name, head = built

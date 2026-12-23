@@ -661,5 +661,48 @@ class MergeBlockerTest(DialCase):
         self.assertEqual(row["note"], blocker)
 
 
+class ScopeAndPauseTest(DialCase):
+    def test_paused_flag_is_honored_and_cleared_by_write_level(self):
+        from agentic.verify import autonomy
+
+        sf = dial_state.state_path()
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": ADMIN}):
+            autonomy.set_level(level="automerge", actor=ADMIN, state_file=sf)
+            autonomy.pause(actor=ADMIN, reason="freeze", state_file=sf)
+        self.assertEqual(dial_state.read_state()["level"], "explain")
+        self.assertEqual(dial_state.effective_level(), "explain")
+        self.assertTrue(dial_state.report_recorded())
+        self.assertEqual(self.reported[-1], "explain")
+
+        dial_state.write_level("propose", ADMIN)
+        status = autonomy.get_status(state_file=sf)
+        self.assertFalse(status["paused"])
+        self.assertEqual(status["effective_level"], "propose")
+        self.assertEqual(dial_state.read_state()["level"], "propose")
+
+    def test_effective_level_and_switch_honor_repo_and_env_scopes(self):
+        from agentic.verify import autonomy
+
+        sf = dial_state.state_path()
+        dial_state.write_level("automerge", ADMIN)
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": ADMIN}):
+            autonomy.pause(actor=ADMIN, reason="repo freeze", scope="org/infra", state_file=sf)
+        self.assertEqual(dial_state.effective_level(), "automerge")
+        self.assertEqual(dial_state.effective_level(scope="org/infra"), "explain")
+        self.assertEqual(dial_state.effective_level(repo=KEY), "explain")
+        self.assertEqual(dial_state.effective_level(repo="github.com/org/other"), "automerge")
+        res = self.request(dial_state.ACTION_REQUEST)
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.runs, [])
+
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": ADMIN}):
+            autonomy.resume(actor=ADMIN, scope="org/infra", level="automerge", state_file=sf)
+            autonomy.set_level(level="propose", actor=ADMIN, scope="dev", state_file=sf)
+        self.assertEqual(dial_state.effective_level(environment="dev", repo=KEY), "propose")
+        res2 = self.request(dial_state.ACTION_REQUEST)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(self.runs, [])
+
+
 if __name__ == "__main__":
     unittest.main()

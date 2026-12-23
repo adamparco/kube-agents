@@ -820,18 +820,63 @@ def _expand_with_verify_render(
         for entry in (rendered.get("rendered_files") or [])
         if isinstance(entry, dict) and entry.get("format") in ("helm", "kustomize")
     ]
-    if not rendered_entries or rendered.get("errors"):
+    if not rendered_entries or rendered.get("errors") or rendered.get("has_unknown"):
         return changes
-    covered_roots = [str(entry.get("root") or "").strip("/") for entry in rendered_entries]
+    explicit_covered = {
+        _normalize_path(str(p))[0]
+        for entry in rendered_entries
+        for p in (entry.get("covered_files") or ())
+        if isinstance(p, str) and p
+    }
+    has_explicit_covered = all("covered_files" in entry for entry in rendered_entries)
+    helm_roots = [str(entry.get("root") or "").strip("/") for entry in rendered_entries if entry.get("format") == "helm"]
+    kust_roots = [str(entry.get("root") or "").strip("/") for entry in rendered_entries if entry.get("format") == "kustomize"]
+    helm_root_basenames = frozenset({"chart.yaml", "chart.yml", "chart.lock", "values.schema.json", ".helmignore"})
 
-    def _is_covered(path: str) -> bool:
-        norm = path.strip("/")
-        for root in covered_roots:
-            if not root or norm == root or norm.startswith(f"{root}/"):
+    def _is_covered(fc: FileChange) -> bool:
+        if (
+            fc.is_binary
+            or fc.oversized
+            or fc.after_mode in (_MODE_EXEC, _MODE_SYMLINK, _MODE_GITLINK)
+            or fc.before_mode in (_MODE_SYMLINK, _MODE_GITLINK)
+        ):
+            return False
+        norm, _ = _normalize_path(fc.path)
+        if not norm:
+            return False
+        if _is_critical_governance_path(norm) or _is_terraform_path(norm):
+            return False
+        low = norm.lower()
+        parts = [p for p in low.split("/") if p]
+        base = parts[-1]
+        if base in _SUPPLY_CHAIN_BASENAMES:
+            return False
+        if has_explicit_covered and norm not in explicit_covered:
+            return False
+        _, ext = posixpath.splitext(base)
+        is_dot = any(p.startswith(".") for p in parts)
+        for root in helm_roots:
+            root_low = root.lower()
+            if root_low and low != root_low and not low.startswith(f"{root_low}/"):
+                continue
+            sub = low[len(root_low) + 1 :] if root_low and low.startswith(f"{root_low}/") else low
+            if is_dot:
+                return sub == ".helmignore"
+            if base in helm_root_basenames or ext in _MANIFEST_EXTENSIONS or ext in _UNRENDERED_PACKAGE_EXTENSIONS:
+                return True
+            if any(seg in ("templates", "charts", "crds") for seg in sub.split("/")[:-1]) and ext == ".txt":
+                return True
+        if is_dot:
+            return False
+        for root in kust_roots:
+            root_low = root.lower()
+            if root_low and low != root_low and not low.startswith(f"{root_low}/"):
+                continue
+            if base in _KUSTOMIZATION_BASENAMES_LOWER or ext in _MANIFEST_EXTENSIONS:
                 return True
         return False
 
-    kept = [fc for fc in changes if fc.rendered or not _is_covered(fc.path)]
+    kept = [fc for fc in changes if fc.rendered or not _is_covered(fc)]
     for entry in rendered_entries:
         before_text = str(entry.get("before") or "")
         after_text = str(entry.get("after") or "")

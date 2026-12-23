@@ -112,6 +112,16 @@ DECISIONS = (
     ),
     Decision("agents/platform/plugins/pr_opened/__init__.py", "<module>._SESSION_KV_OPENER", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
     # The platform profile's scripts.
+    Decision(
+        SCRIPTS + "agentic/verify/killswitch.py", "<module>._LOOPBACK_OPENER", BUILD_OPENER, REFUSES, REFUSE,
+        "a loopback forge API endpoint (127.0.0.1, localhost, ::1)",
+        "a loopback call carrying a forge auth token; a proxy must not receive it and cannot reach loopback",
+    ),
+    Decision(
+        SCRIPTS + "agentic/verify/killswitch.py", "<module>._FORGE_OPENER", BUILD_OPENER, TAKES, KEEP,
+        "a remote HTTPS forge API host",
+        "a remote GitHub, GitLab, Bitbucket, Gitea, or Azure DevOps host; installs behind an egress proxy need HTTPS_PROXY",
+    ),
     Decision(SCRIPTS + "agent_common_server.py", "<module>._AGENT_OPENER", BUILD_OPENER, REFUSES, REFUSE, "the platform agent Service", "an in-cluster https call with the prompt; a proxy must not be in its path"),
     Decision(SCRIPTS + "audit_report_store.py", "_http_get_json", BUILD_OPENER, REFUSES, REFUSE, API_SERVER, API_SERVER_BEARER),
     Decision(SCRIPTS + "broker_admission.py", "<module>._OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, BROKER_BEARER),
@@ -211,6 +221,7 @@ AUDITED_FILES = (
     "agents/platform/plugins/incident_context/__init__.py",
     "agents/platform/plugins/model_identity/__init__.py",
     "agents/platform/plugins/pr_opened/__init__.py",
+    SCRIPTS + "agentic/verify/killswitch.py",
     SCRIPTS + "agent_common_server.py",
     SCRIPTS + "audit_report_store.py",
     SCRIPTS + "broker_admission.py",
