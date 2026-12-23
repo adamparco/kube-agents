@@ -306,6 +306,12 @@ CLAIM_NOTICE = (
     "I’m investigating this issue. I’ll reply here with what I can verify, "
     "what still needs checking, and the next step."
 )
+ESCALATION_STATE = "escalation-needed"
+ESCALATION_HELP = (
+    "\n\n**After the fix:** A comment alone will not trigger another investigation. "
+    "To request a recheck, add the new evidence here and have a maintainer remove "
+    "`status:escalation-needed` so the next issue scan can pick it up."
+)
 ESCALATION_NEEDED = "status:escalation-needed"
 
 # The labels this skill maintains, and what each one means to a human reading
@@ -2319,6 +2325,8 @@ def handle_transition(args):
     # from the broker, which shares none of it.
     with open(real_report_path, "r", encoding="utf-8") as handle:
         report_text = handle.read()
+    if state == ESCALATION_STATE and ESCALATION_HELP.strip() not in report_text:
+        report_text = report_text.rstrip() + ESCALATION_HELP
     forge("issue-comment", {"number": issue_num, "body": report_text}, repo)
 
     # Then the labels, then the close. The report goes first and the file is

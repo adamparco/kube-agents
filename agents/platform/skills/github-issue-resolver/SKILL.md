@@ -174,6 +174,9 @@ of the issue:
   `<details>` block (with blank lines around inner Markdown). Do not use `#`
   (H1) headings or narrate internal harness mechanics.
 
+- Put the first owner decision immediately after the diagnosis. Give a named cluster context for verification and compare new observations against a timestamp, not just the presence of historical Warning events. A Service with no endpoints and a pod that cannot start may have separate causes. Verify both, including a request from an allowed client.
+- Do not recommend recreating the outage as rollback. If the previous state was broken, say so. Identify the last known healthy revision or a forward repair, and list observable recovery criteria. Never advise removing a required dependency or restoring a selector that matches no ready pods. Do not infer production severity from a staging-only failure.
+
 ### Step 4: Report Findings & Transition State
 
 Once your investigation is complete:
