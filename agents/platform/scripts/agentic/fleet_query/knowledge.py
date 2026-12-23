@@ -9,8 +9,8 @@ import re
 import shlex
 import threading
 import time
-import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from html.parser import HTMLParser
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -76,7 +76,8 @@ KUBECTL_OUTPUT_JSON = "json"
 JSON_OBJECT_PREFIX = "{"
 JSON_ARRAY_PREFIX = "["
 XML_UNSAFE_MARKERS = ("<!doctype", "<!entity")
-ATOM_NS = "{http://www.w3.org/2005/Atom}"
+MAX_FEED_DEPTH = 64
+MAX_FEED_ELEMENTS = 100_000
 CVE_PATTERN = re.compile(r"\bCVE-\d{4}-\d{4,7}\b")
 GCP_BULLETIN_ID_PATTERN = re.compile(r"\bGCP-\d{4}-\d{3,4}\b")
 SEVERITY_PATTERN = re.compile(r"\b(Critical|High|Medium|Low)\b")
@@ -222,6 +223,149 @@ def _extract_severity(text: str) -> str:
     return match.group(1).lower() if match else ""
 
 
+class _FeedParseError(ValueError):
+    """Raised when Atom/RSS feed markup exceeds bounds or cannot be parsed."""
+
+
+class _SafeFeedParser(HTMLParser):
+    """Entity-safe, stdlib-only Atom/RSS parser avoiding Python's `xml` package.
+
+    Python's `HTMLParser` does not fetch external DTDs or expand custom XML
+    entities, eliminating XXE and entity-expansion risks without third-party
+    dependencies.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root_tag: str = ""
+        self.stack: list[str] = []
+        self.entries: list[dict[str, str]] = []
+        self._current: dict[str, str] | None = None
+        self._capture_key: str = ""
+        self._capture_buf: list[str] = []
+        self._element_count: int = 0
+        self.unsafe_decl: bool = False
+
+    @staticmethod
+    def _local_name(tag: str) -> str:
+        return tag.rsplit(":", 1)[-1].lower()
+
+    def handle_decl(self, decl: str) -> None:
+        lowered = decl.strip().lower()
+        if lowered.startswith("doctype") or lowered.startswith("entity"):
+            self.unsafe_decl = True
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._element_count += 1
+        if self._element_count > MAX_FEED_ELEMENTS or len(self.stack) >= MAX_FEED_DEPTH:
+            raise _FeedParseError("feed exceeds parser limits")
+        local = self._local_name(tag)
+        if not self.root_tag and not self.stack:
+            self.root_tag = local
+        parent = self.stack[-1] if self.stack else ""
+        self.stack.append(local)
+
+        if self.root_tag == "feed" and local == "entry" and parent == "feed":
+            self._current = {}
+            self._capture_key = ""
+            self._capture_buf = []
+        elif self.root_tag in ("rss", "rdf") and local == "item" and parent in ("channel", "rdf"):
+            self._current = {}
+            self._capture_key = ""
+            self._capture_buf = []
+        elif self._current is not None and parent in ("entry", "item") and not self._capture_key:
+            if self.root_tag == "feed" and local == "link":
+                if "link" not in self._current:
+                    attr_map = {k.lower(): (v or "") for k, v in attrs}
+                    href = attr_map.get("href", "").strip()
+                    if href:
+                        self._current["link"] = href
+            elif local in ("id", "title", "updated", "published", "content", "summary", "link", "guid", "pubdate", "description"):
+                self._capture_key = local
+                self._capture_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        local = self._local_name(tag)
+        if not self.stack or self.stack[-1] != local:
+            return
+        self.stack.pop()
+        if self._current is not None and self._capture_key == local and self.stack and self.stack[-1] in ("entry", "item"):
+            if local not in self._current:
+                self._current[local] = "".join(self._capture_buf)
+            self._capture_key = ""
+            self._capture_buf = []
+        elif self._current is not None and (
+            (self.root_tag == "feed" and local == "entry" and self.stack == ["feed"])
+            or (self.root_tag in ("rss", "rdf") and local == "item" and self.stack in (["rss", "channel"], ["rdf"]))
+        ):
+            self.entries.append(self._current)
+            self._current = None
+
+    def handle_data(self, data: str) -> None:
+        if self._capture_key:
+            self._capture_buf.append(data)
+
+    def unknown_decl(self, data: str) -> None:
+        if data.startswith("CDATA[") and self._capture_key:
+            self._capture_buf.append(data[6:])
+
+
+def _parse_feed_xml(text: str) -> list[dict[str, Any]]:
+    parser = _SafeFeedParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except _FeedParseError:
+        return []
+    if parser.unsafe_decl or not parser.entries:
+        return []
+    entries: list[dict[str, Any]] = []
+    if parser.root_tag == "feed":
+        for entry in parser.entries:
+            entry_id = entry.get("id", "").strip()
+            title = _strip_html(entry.get("title", ""))
+            updated = (entry.get("updated") or entry.get("published") or "").strip()
+            link = entry.get("link", "").strip()
+            content = entry.get("content") or entry.get("summary") or ""
+            plain = _strip_html(content)
+            combined = f"{title} {plain}"
+            entries.append(
+                {
+                    "id": entry_id,
+                    "title": title,
+                    "updated": updated,
+                    "link": link,
+                    "cves": _extract_cves(combined),
+                    "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
+                    "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
+                    "severity": _extract_severity(combined),
+                    "summary": truncate_text(plain, SUMMARY_EXCERPT_CHARS),
+                }
+            )
+    elif parser.root_tag in ("rss", "rdf"):
+        for item in parser.entries:
+            title = _strip_html(item.get("title", ""))
+            link = item.get("link", "").strip()
+            guid = (item.get("guid") or link or title).strip()
+            pub_date = item.get("pubdate", "").strip()
+            desc = _strip_html(item.get("description", ""))
+            combined = f"{title} {desc}"
+            entries.append(
+                {
+                    "id": guid,
+                    "title": title,
+                    "updated": pub_date,
+                    "link": link,
+                    "cves": _extract_cves(combined),
+                    "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
+                    "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
+                    "severity": _extract_severity(combined),
+                    "summary": truncate_text(desc, SUMMARY_EXCERPT_CHARS),
+                }
+            )
+    return entries
+
+
 def parse_bulletins(raw_bytes: bytes) -> list[dict[str, Any]]:
     """Parse GKE Security Bulletins from JSON, Atom/RSS XML, or HTML."""
     text = raw_bytes.decode(UTF8_ENCODING, errors="replace").strip()
@@ -242,61 +386,9 @@ def parse_bulletins(raw_bytes: bytes) -> list[dict[str, Any]]:
 
     lowered_head = text[:SUMMARY_EXCERPT_CHARS].lower()
     if text.startswith("<") and not any(marker in text.lower() for marker in XML_UNSAFE_MARKERS):
-        try:
-            root = ET.fromstring(text)
-            entries: list[dict[str, Any]] = []
-            # Atom feed
-            atom_entries = root.findall(f"{ATOM_NS}entry")
-            if atom_entries:
-                for entry in atom_entries:
-                    entry_id = (entry.findtext(f"{ATOM_NS}id") or "").strip()
-                    title = _strip_html(entry.findtext(f"{ATOM_NS}title") or "")
-                    updated = (entry.findtext(f"{ATOM_NS}updated") or entry.findtext(f"{ATOM_NS}published") or "").strip()
-                    link_el = entry.find(f"{ATOM_NS}link")
-                    link = link_el.attrib.get("href", "").strip() if link_el is not None else ""
-                    content = entry.findtext(f"{ATOM_NS}content") or entry.findtext(f"{ATOM_NS}summary") or ""
-                    plain = _strip_html(content)
-                    combined = f"{title} {plain}"
-                    entries.append(
-                        {
-                            "id": entry_id,
-                            "title": title,
-                            "updated": updated,
-                            "link": link,
-                            "cves": _extract_cves(combined),
-                            "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
-                            "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
-                            "severity": _extract_severity(combined),
-                            "summary": truncate_text(plain, SUMMARY_EXCERPT_CHARS),
-                        }
-                    )
-                return entries
-            # RSS feed
-            rss_items = root.findall("./channel/item")
-            if rss_items:
-                for item in rss_items:
-                    title = _strip_html(item.findtext("title") or "")
-                    link = (item.findtext("link") or "").strip()
-                    guid = (item.findtext("guid") or link or title).strip()
-                    pub_date = (item.findtext("pubDate") or "").strip()
-                    desc = _strip_html(item.findtext("description") or "")
-                    combined = f"{title} {desc}"
-                    entries.append(
-                        {
-                            "id": guid,
-                            "title": title,
-                            "updated": pub_date,
-                            "link": link,
-                            "cves": _extract_cves(combined),
-                            "bulletin_ids": sorted(set(GCP_BULLETIN_ID_PATTERN.findall(combined))),
-                            "versions": sorted(set(GKE_VERSION_PATTERN.findall(combined))),
-                            "severity": _extract_severity(combined),
-                            "summary": truncate_text(desc, SUMMARY_EXCERPT_CHARS),
-                        }
-                    )
-                return entries
-        except ET.ParseError:
-            pass
+        feed_entries = _parse_feed_xml(text)
+        if feed_entries:
+            return feed_entries
 
     # HTML fallback
     if "<" in lowered_head:

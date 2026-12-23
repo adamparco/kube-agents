@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -15,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlencode, urlsplit
 
 from . import (
     DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
@@ -33,6 +34,7 @@ from . import (
 )
 from .cache import DEFAULT_CACHE_TTL_SECONDS, FileTTLCache
 from .discovery import (
+    CURSOR_INCLUSIVE_PREFIX,
     ClusterTarget,
     CommandRunner,
     KUBECTL_BIN,
@@ -61,6 +63,12 @@ CACHE_NAMESPACE_K8S_CLUSTER = "k8s-cluster"
 CACHE_NAMESPACE_API_RESOURCE = "k8s-api-resource"
 API_RESOURCE_CACHE_TTL_SECONDS = 3600.0
 BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
+BROKER_EXEC_URL_ENV = "CREDENTIAL_PROXY_EXEC_URL"
+KUBECTL_CHUNK_SIZE_FLAG = "--chunk-size"
+KUBECTL_ALL_NAMESPACES_FLAG = "-A"
+KUBECTL_NAMESPACE_FLAG = "-n"
+KUBECTL_OUTPUT_FLAG = "-o"
+KUBECTL_OUTPUT_JSON = "json"
 
 DEFAULT_PAGE_SIZE = 200
 MIN_PAGE_SIZE = 1
@@ -93,6 +101,24 @@ NOT_FOUND_ERROR_RE = re.compile(
     r"\b404\b|NotFound|the server could not find the requested resource",
     re.IGNORECASE,
 )
+RAW_PATH_REFUSED_ERROR_RE = re.compile(
+    r"kubernetes\.raw-path|not a collection a raw read may page",
+    re.IGNORECASE,
+)
+ALLOWED_RAW_QUERY_KEYS = frozenset({
+    "limit",
+    "continue",
+    "labelSelector",
+    "fieldSelector",
+    "resourceVersion",
+    "resourceVersionMatch",
+})
+_RAW_COLLECTION_PATH_RE = re.compile(
+    r"^(?:/api/v1|/apis/[a-z0-9][a-z0-9.-]*/v[0-9]+(?:(?:alpha|beta)[0-9]+)?)"
+    r"(?:/namespaces/[a-z0-9][a-z0-9-]*)?/[a-z0-9][a-z0-9-]*\Z"
+)
+_RAW_QUERY_VALUE_RE = re.compile(r"^[A-Za-z0-9 _.,=:!/+()*-]*\Z")
+_MAX_PERCENT_DECODE_ROUNDS = 5
 
 RULE_RESOURCE_REFUSED = "fleet-query.resource-refused"
 RULE_PATH_REFUSED = "fleet-query.raw-path-refused"
@@ -143,6 +169,7 @@ class ResourceSpec:
     group: str
     version: str
     namespaced: bool
+    kind: str = ""
 
 
 # Standard Kubernetes resource coordinates to avoid an extra discovery call on common reads.
@@ -322,12 +349,33 @@ def _refused_envelope(resource: str, message: str, rule_id: str) -> dict[str, An
     }
 
 
+def _is_blocked_resource_spec(spec: ResourceSpec) -> bool:
+    return _is_blocked_resource_token(spec.plural) or spec.kind.strip().lower() in BLOCKED_KIND_NAMES
+
+
+def _iteratively_unquote(value: str) -> tuple[str, bool]:
+    """Percent-decode *value* until stable; returns `(decoded, stabilized)`."""
+    current = value
+    for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
+        nxt = unquote(current)
+        if nxt == current:
+            return current, True
+        current = nxt
+    return current, False
+
+
 def _validate_raw_path(raw_path: str) -> tuple[str, list[tuple[str, str]]]:
     if any(ch.isspace() or ord(ch) < ASCII_CONTROL_LIMIT for ch in raw_path):
         raise InvalidQueryError(f"Raw Kubernetes path contains whitespace or control characters: {raw_path!r}")
     parts = urlsplit(raw_path)
     if parts.scheme or parts.netloc:
         raise InvalidQueryError(f"Raw Kubernetes path must be relative (no scheme or host): {raw_path!r}")
+    if parts.fragment:
+        raise PolicyRefusedError(
+            f"Raw Kubernetes path must not contain a fragment: {raw_path!r}",
+            rule_id=RULE_PATH_REFUSED,
+            payload=_refused_envelope(raw_path, "raw path fragment refused", RULE_PATH_REFUSED),
+        )
     path_only = parts.path
     if not (path_only.startswith(RAW_API_CORE_PREFIX) or path_only.startswith(RAW_API_GROUP_PREFIX)):
         raise PolicyRefusedError(
@@ -335,23 +383,82 @@ def _validate_raw_path(raw_path: str) -> tuple[str, list[tuple[str, str]]]:
             rule_id=RULE_PATH_REFUSED,
             payload=_refused_envelope(raw_path, "raw path outside /api/ or /apis/", RULE_PATH_REFUSED),
         )
-    decoded_segments = [unquote(seg) for seg in path_only.split("/") if seg]
-    for seg in decoded_segments:
-        if seg == DOT_SEGMENT or "/" in seg:
+    raw_segments = [seg for seg in path_only.split("/") if seg]
+    for raw_seg in raw_segments:
+        decoded_seg, stabilized = _iteratively_unquote(raw_seg)
+        if not stabilized or "%" in decoded_seg or "\\" in decoded_seg:
             raise PolicyRefusedError(
-                f"Raw Kubernetes path traversal segment refused: {raw_path!r}",
+                f"Raw Kubernetes path contains disallowed percent-encoding or backslash: {raw_path!r}",
                 rule_id=RULE_PATH_REFUSED,
-                payload=_refused_envelope(raw_path, "raw path traversal refused", RULE_PATH_REFUSED),
+                payload=_refused_envelope(raw_path, "raw path encoding refused", RULE_PATH_REFUSED),
             )
-        if _is_blocked_resource_token(seg):
+        base_seg = decoded_seg.split(";", 1)[0]
+        if _is_blocked_resource_token(base_seg):
             msg = "Reading Kubernetes secrets via fleet_query is refused by policy."
-            raise PolicyRefusedError(msg, rule_id=RULE_RESOURCE_REFUSED, payload=_refused_envelope(raw_path, msg, RULE_RESOURCE_REFUSED))
-    extra_query = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if k not in (LIMIT_QUERY_KEY, CONTINUE_QUERY_KEY)
-    ]
-    return path_only.rstrip("/"), extra_query
+            raise PolicyRefusedError(
+                msg,
+                rule_id=RULE_RESOURCE_REFUSED,
+                payload=_refused_envelope(raw_path, msg, RULE_RESOURCE_REFUSED),
+            )
+        if any(_is_blocked_resource_token(sub.split(";", 1)[0]) for sub in decoded_seg.split("/") if sub):
+            msg = "Reading Kubernetes secrets via fleet_query is refused by policy."
+            raise PolicyRefusedError(
+                msg,
+                rule_id=RULE_RESOURCE_REFUSED,
+                payload=_refused_envelope(raw_path, msg, RULE_RESOURCE_REFUSED),
+            )
+        if decoded_seg in (".", DOT_SEGMENT) or "/" in decoded_seg or ";" in decoded_seg or ";" in raw_seg:
+            raise PolicyRefusedError(
+                f"Raw Kubernetes path traversal or parameter segment refused: {raw_path!r}",
+                rule_id=RULE_PATH_REFUSED,
+                payload=_refused_envelope(raw_path, "raw path traversal or parameter refused", RULE_PATH_REFUSED),
+            )
+        if decoded_seg != unquote(raw_seg):
+            raise PolicyRefusedError(
+                f"Raw Kubernetes path double percent-encoding refused: {raw_path!r}",
+                rule_id=RULE_PATH_REFUSED,
+                payload=_refused_envelope(raw_path, "raw path double-encoding refused", RULE_PATH_REFUSED),
+            )
+
+    decoded_path = unquote(path_only).rstrip("/")
+    if not _RAW_COLLECTION_PATH_RE.fullmatch(decoded_path):
+        raise PolicyRefusedError(
+            f"Raw Kubernetes path must be a collection path (no subresources or single objects): {raw_path!r}",
+            rule_id=RULE_PATH_REFUSED,
+            payload=_refused_envelope(raw_path, "raw path is not an allowed collection path", RULE_PATH_REFUSED),
+        )
+
+    extra_query: list[tuple[str, str]] = []
+    if parts.query:
+        seen_keys: set[str] = set()
+        for piece in re.split(r"[&;]", parts.query):
+            if not piece:
+                continue
+            raw_k, _sep, raw_v = piece.partition("=")
+            key, k_stable = _iteratively_unquote(raw_k.replace("+", " "))
+            val = unquote_plus(raw_v)
+            if not k_stable or key != unquote_plus(raw_k) or key not in ALLOWED_RAW_QUERY_KEYS:
+                raise PolicyRefusedError(
+                    f"Raw Kubernetes query key {key!r} is refused; allowed keys: {sorted(ALLOWED_RAW_QUERY_KEYS)}",
+                    rule_id=RULE_PATH_REFUSED,
+                    payload=_refused_envelope(raw_path, f"raw query key {key!r} refused", RULE_PATH_REFUSED),
+                )
+            if key in seen_keys:
+                raise PolicyRefusedError(
+                    f"Raw Kubernetes query key {key!r} must not be repeated",
+                    rule_id=RULE_PATH_REFUSED,
+                    payload=_refused_envelope(raw_path, f"repeated raw query key {key!r}", RULE_PATH_REFUSED),
+                )
+            seen_keys.add(key)
+            if not _RAW_QUERY_VALUE_RE.fullmatch(val):
+                raise PolicyRefusedError(
+                    f"Raw Kubernetes query value for {key!r} contains disallowed characters",
+                    rule_id=RULE_PATH_REFUSED,
+                    payload=_refused_envelope(raw_path, f"invalid raw query value for {key!r}", RULE_PATH_REFUSED),
+                )
+            if key not in (LIMIT_QUERY_KEY, CONTINUE_QUERY_KEY):
+                extra_query.append((key, val))
+    return decoded_path, extra_query
 
 
 def _validate_resource_name(resource: str, group: str | None, version: str | None, namespace: str | None) -> None:
@@ -850,7 +957,7 @@ def _discover_resource_via_kubectl(
                 group, version = "", api_version
             if wanted_qual and wanted_qual not in (group.lower(), f"{version}.{group}".lower()):
                 continue
-            return ResourceSpec(plural=plural, group=group, version=version, namespaced=namespaced), receipt, ""
+            return ResourceSpec(plural=plural, group=group, version=version, namespaced=namespaced, kind=kind), receipt, ""
     return None, receipt, f"Resource {resource!r} not found via kubectl api-resources"
 
 
@@ -862,6 +969,50 @@ def _build_collection_path(spec: ResourceSpec, namespace: str | None) -> str:
     if namespace and spec.namespaced:
         return f"{prefix}/{NAMESPACES_SEGMENT}/{quote(namespace, safe='')}/{spec.plural}"
     return f"{prefix}/{spec.plural}"
+
+
+def _build_chunked_get_argv(
+    context: str,
+    request_timeout: int,
+    spec: ResourceSpec,
+    namespace: str | None,
+    label_selector: str | None,
+    field_selector: str | None,
+    resource_version: str,
+    page_size: int,
+) -> list[str]:
+    """Build a chunked `kubectl get -o json` command for kinds blocked from `--raw`."""
+    resource_arg = f"{spec.plural}.{spec.group}" if spec.group else spec.plural
+    argv = [
+        KUBECTL_BIN,
+        f"--context={context}",
+        f"--request-timeout={request_timeout}s",
+        KUBECTL_GET,
+        resource_arg,
+    ]
+    if spec.namespaced:
+        if namespace:
+            argv.extend([KUBECTL_NAMESPACE_FLAG, namespace])
+        else:
+            argv.append(KUBECTL_ALL_NAMESPACES_FLAG)
+    if label_selector:
+        argv.append(f"--selector={label_selector}")
+    if field_selector:
+        argv.append(f"--field-selector={field_selector}")
+    if resource_version:
+        argv.append(f"--resource-version={resource_version}")
+    argv.extend([f"{KUBECTL_CHUNK_SIZE_FLAG}={page_size}", KUBECTL_OUTPUT_FLAG, KUBECTL_OUTPUT_JSON])
+    return argv
+
+
+def _raw_path_allowed_by_policy(raw_url: str) -> bool:
+    """Return True when `command_policy` is absent or admits `kubectl get --raw <raw_url>`."""
+    try:
+        import command_policy
+    except ImportError:
+        return True
+    decision = command_policy.evaluate([KUBECTL_BIN, KUBECTL_GET, KUBECTL_RAW, raw_url])
+    return bool(decision.allowed)
 
 
 def _group_label(value: Any) -> str:
@@ -961,14 +1112,15 @@ class _SharedResourceDiscovery:
                             group=str(raw.get("group") or ""),
                             version=version,
                             namespaced=bool(raw.get("namespaced", False)),
+                            kind=str(raw.get("kind") or ""),
                         )
-                        if not _is_blocked_resource_token(spec.plural):
+                        if not _is_blocked_resource_spec(spec):
                             with self._guard:
                                 self._mem[resource] = spec
                             return spec, None, "", True
 
             discovered, receipt, err = _discover_resource_via_kubectl(target, resource, timeout_seconds, runner)
-            if discovered is not None and not _is_blocked_resource_token(discovered.plural):
+            if discovered is not None and not _is_blocked_resource_spec(discovered):
                 with self._guard:
                     self._mem[resource] = discovered
                 if self._cache is not None and self._cache.enabled:
@@ -980,6 +1132,7 @@ class _SharedResourceDiscovery:
                             "group": discovered.group,
                             "version": discovered.version,
                             "namespaced": discovered.namespaced,
+                            "kind": discovered.kind,
                         },
                         ttl_seconds=API_RESOURCE_CACHE_TTL_SECONDS,
                     )
@@ -1036,6 +1189,7 @@ def _query_one_cluster(
     deadline: float | None = None,
     circuit: _CircuitBreaker | None = None,
     resource_discovery: _SharedResourceDiscovery | None = None,
+    prefer_broker_policy: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> _ClusterOutcome:
@@ -1095,7 +1249,7 @@ def _query_one_cluster(
             if discovered is None:
                 return _ClusterOutcome(target, False, 0, 0, False, [], {}, receipts, disc_err)
             spec = discovered
-        if _is_blocked_resource_token(spec.plural):
+        if _is_blocked_resource_spec(spec):
             return _ClusterOutcome(
                 target,
                 False,
@@ -1124,6 +1278,12 @@ def _query_one_cluster(
     effective_row_cap = 0 if not collect_rows else (row_cap if row_cap is not None else limit)
     gone_restarts = 0
     retried_local_discovery = False
+    use_chunked_get = (
+        prefer_broker_policy
+        and not resource.startswith("/")
+        and resolved_spec is not None
+        and not _raw_path_allowed_by_policy(f"{base_path}?limit={page_size}")
+    )
 
     while True:
         cont_token = ""
@@ -1149,21 +1309,33 @@ def _query_one_cluster(
                 )
 
             request_timeout = max(MIN_REQUEST_TIMEOUT_SECONDS, int(eff_to))
-            page_params = list(extra_params)
-            if cont_token:
-                page_params.append((CONTINUE_QUERY_KEY, cont_token))
-            elif cleaned_rv:
-                page_params.append((RESOURCE_VERSION_QUERY_KEY, cleaned_rv))
-            encoded_tail = urlencode(page_params)
-            raw_url = f"{base_path}?limit={page_size}" + (f"&{encoded_tail}" if encoded_tail else "")
-            argv = [
-                KUBECTL_BIN,
-                f"--context={target.context}",
-                f"--request-timeout={request_timeout}s",
-                KUBECTL_GET,
-                KUBECTL_RAW,
-                raw_url,
-            ]
+            if use_chunked_get and resolved_spec is not None:
+                argv = _build_chunked_get_argv(
+                    target.context,
+                    request_timeout,
+                    resolved_spec,
+                    namespace,
+                    label_selector,
+                    field_selector,
+                    cleaned_rv,
+                    page_size,
+                )
+            else:
+                page_params = list(extra_params)
+                if cont_token:
+                    page_params.append((CONTINUE_QUERY_KEY, cont_token))
+                elif cleaned_rv:
+                    page_params.append((RESOURCE_VERSION_QUERY_KEY, cleaned_rv))
+                encoded_tail = urlencode(page_params)
+                raw_url = f"{base_path}?limit={page_size}" + (f"&{encoded_tail}" if encoded_tail else "")
+                argv = [
+                    KUBECTL_BIN,
+                    f"--context={target.context}",
+                    f"--request-timeout={request_timeout}s",
+                    KUBECTL_GET,
+                    KUBECTL_RAW,
+                    raw_url,
+                ]
 
             exit_code = 1
             stdout = b""
@@ -1228,6 +1400,20 @@ def _query_one_cluster(
                 if (
                     page_index == 0
                     and not cont_token
+                    and not use_chunked_get
+                    and not resource.startswith("/")
+                    and resolved_spec is not None
+                    and not _is_blocked_resource_spec(resolved_spec)
+                    and RAW_PATH_REFUSED_ERROR_RE.search(err_text)
+                ):
+                    # Broker refused `--raw` for this collection (kubernetes.raw-path);
+                    # fall back once to chunked `kubectl get -o json` (secrets stay blocked).
+                    use_chunked_get = True
+                    restart_loop = True
+                    break
+                if (
+                    page_index == 0
+                    and not cont_token
                     and spec_from_shared_cache
                     and not retried_local_discovery
                     and not resource.startswith("/")
@@ -1241,13 +1427,25 @@ def _query_one_cluster(
                         receipts.append(local_rec)
                         retried_local_discovery = True
                         spec_from_shared_cache = False
-                        if (
-                            local_spec is not None
-                            and not _is_blocked_resource_token(local_spec.plural)
-                            and local_spec != resolved_spec
-                        ):
+                        if local_spec is not None and _is_blocked_resource_spec(local_spec):
+                            return _ClusterOutcome(
+                                target,
+                                False,
+                                0,
+                                0,
+                                False,
+                                [],
+                                {},
+                                receipts,
+                                "Reading Kubernetes secrets via fleet_query is refused by policy.",
+                            )
+                        if local_spec is not None and local_spec != resolved_spec:
                             resolved_spec = local_spec
                             base_path = _build_collection_path(local_spec, namespace)
+                            use_chunked_get = (
+                                prefer_broker_policy
+                                and not _raw_path_allowed_by_policy(f"{base_path}?limit={page_size}")
+                            )
                             restart_loop = True
                             break
                 err_msg = truncate_text(err_text) or f"kubectl exited {exit_code}"
@@ -1304,6 +1502,21 @@ def _query_one_cluster(
                 default_kind = payload_kind
                 page_items = [payload]
                 cont_token = ""
+
+            for raw_item in page_items:
+                if isinstance(raw_item, dict) and str(raw_item.get("kind", "")).strip().lower() in BLOCKED_KIND_NAMES:
+                    return _ClusterOutcome(
+                        target,
+                        False,
+                        0,
+                        0,
+                        api_truncated,
+                        [],
+                        {},
+                        receipts,
+                        "Reading Kubernetes secrets via fleet_query is refused by policy.",
+                        row_limit_reached=False,
+                    )
 
             for raw_item in page_items:
                 if not isinstance(raw_item, dict):
@@ -1506,9 +1719,9 @@ def query_k8s(
         raise InvalidQueryError("--sample must be >= 0")
     if top is not None and top < 0:
         raise InvalidQueryError("--top must be >= 0")
-    if timeout_seconds <= 0:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise InvalidQueryError("--timeout must be > 0")
-    if total_timeout_seconds is not None and total_timeout_seconds < 0:
+    if total_timeout_seconds is not None and (not math.isfinite(total_timeout_seconds) or total_timeout_seconds < 0):
         raise InvalidQueryError("--total-timeout must be >= 0")
     if max_retries < 0:
         raise InvalidQueryError("--max-retries must be >= 0")
@@ -1626,6 +1839,12 @@ def query_k8s(
                 continue
         uncached_targets.append(target)
 
+    effective_env = os.environ if environ is None else environ
+    prefer_broker_policy = bool(
+        effective_env.get(BROKER_URL_ENV, "").strip()
+        or effective_env.get(BROKER_EXEC_URL_ENV, "").strip()
+    )
+
     deadline_exceeded = False
     if uncached_targets:
         ordered_uncached = sorted(uncached_targets, key=lambda t: t.context)
@@ -1656,6 +1875,7 @@ def query_k8s(
                 deadline=deadline,
                 circuit=circuit,
                 resource_discovery=resource_discovery,
+                prefer_broker_policy=prefer_broker_policy,
                 sleep_fn=sleep_fn,
                 clock=clock,
             )
@@ -1720,28 +1940,34 @@ def query_k8s(
     failed = 0
     scanned_total = 0
     matched_total = 0
+    partial_scanned_total = 0
+    partial_matched_total = 0
     api_truncated = False
     row_limit_reached = False
 
     for target in targets:
         outcome = outcomes[target.context]
         ordered_receipts.extend(r.to_dict() for r in outcome.receipts)
-        scanned_total += outcome.scanned
-        matched_total += outcome.matched
         api_truncated = api_truncated or outcome.truncated
         row_limit_reached = row_limit_reached or outcome.row_limit_reached
         if outcome.succeeded:
             succeeded += 1
+            scanned_total += outcome.scanned
+            matched_total += outcome.matched
             by_cluster[target.context] = outcome.matched
             if collect_rows and sample is None:
                 all_rows.extend(outcome.rows)
             for label, grp_count in outcome.group_counts.items():
                 by_group[label] = by_group.get(label, 0) + grp_count
         elif outcome.deferred:
+            partial_scanned_total += outcome.scanned
+            partial_matched_total += outcome.matched
             deferred_contexts.append(target.context)
             if "timeout" in outcome.error:
                 deadline_exceeded = True
         else:
+            partial_scanned_total += outcome.scanned
+            partial_matched_total += outcome.matched
             failed += 1
             errors.append({"cluster": target.context, "error": outcome.error})
 
@@ -1756,13 +1982,24 @@ def query_k8s(
             row_limit_reached = True
 
     next_cursor = page_next_cursor
+    next_cursor_inclusive = False
+    resume_from_context = ""
+    incoming_cursor = (cursor or "").strip()
     if deferred_contexts:
         deferred_set = set(deferred_contexts)
         sorted_all = sorted(targets, key=lambda t: t.context)
-        prev_context = (cursor or "").strip()
+        prev_context = ""
         for target in sorted_all:
             if target.context in deferred_set:
-                next_cursor = prev_context
+                resume_from_context = target.context
+                if prev_context:
+                    next_cursor = prev_context
+                else:
+                    # First target in the slice was deferred: emit an explicit inclusive
+                    # cursor so callers neither stop silently (empty cursor) nor echo the
+                    # prior exclusive cursor unchanged.
+                    next_cursor = f"{CURSOR_INCLUSIVE_PREFIX}{target.context}"
+                    next_cursor_inclusive = True
                 break
             prev_context = target.context
 
@@ -1843,8 +2080,17 @@ def query_k8s(
         sorted_deferred = sorted(deferred_contexts)
         response["circuit_breaker_tripped"] = circuit.is_tripped()
         response["deadline_exceeded"] = deadline_exceeded
+        response["resume_required"] = True
+        response["resume_from_context"] = resume_from_context
+        response["cursor_advanced"] = next_cursor != incoming_cursor
+        if next_cursor_inclusive:
+            response["next_cursor_inclusive"] = True
         cap = effective_top if effective_top is not None else DEFERRED_SAMPLE_CAP
         response["deferred_clusters"] = sorted_deferred[:cap]
         if len(sorted_deferred) > cap:
             response["deferred_clusters_truncated"] = True
+    if partial_scanned_total > 0:
+        response["partial_items_scanned"] = partial_scanned_total
+    if partial_matched_total > 0:
+        response["partial_items_matched"] = partial_matched_total
     return response

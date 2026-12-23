@@ -70,7 +70,7 @@ FACT_LABELS_KEY = "labels"
 FACT_RESOURCE_LABELS_KEY = "resourceLabels"
 FACT_AUTOPILOT_ENABLED_PATH = "autopilot.enabled"
 ENV_LABEL_PRECEDENCE = ("environment", "env", "stage", "tier")
-GCP_ZONE_RE = re.compile(r"^([a-z]+-[a-z0-9]+)-[a-z]$")
+GCP_ZONE_RE = re.compile(r"^((?:u-)?[a-z]+-[a-z0-9]+)-[a-z]\Z")
 
 SOURCE_DEFAULTS = "defaults"
 END_OF_DAY_HOUR = 23

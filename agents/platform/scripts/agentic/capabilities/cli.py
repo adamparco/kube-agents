@@ -493,14 +493,17 @@ def _cmd_plan_waves(args: argparse.Namespace) -> int:
 
     kwargs: dict[str, Any] = {}
     if delivery is not None:
+        overrides: dict[str, Any] = {}
         if args.group_by is not None:
-            delivery[schema.KEY_GROUP_BY] = args.group_by
+            overrides[schema.KEY_GROUP_BY] = args.group_by
         if args.waves is not None:
-            delivery[schema.KEY_WAVES] = list(_parse_waves_arg(args.waves))
+            overrides[schema.KEY_WAVES] = list(_parse_waves_arg(args.waves))
         if args.max_clusters_per_pr is not None:
-            delivery[schema.KEY_MAX_CLUSTERS_PER_PR] = args.max_clusters_per_pr
+            overrides[schema.KEY_MAX_CLUSTERS_PER_PR] = args.max_clusters_per_pr
         if args.max_prs_per_run is not None:
-            delivery[schema.KEY_MAX_PRS_PER_RUN] = args.max_prs_per_run
+            overrides[schema.KEY_MAX_PRS_PER_RUN] = args.max_prs_per_run
+        if overrides:
+            delivery = loader.merge_delivery(args.pack, delivery, overrides)
         kwargs["delivery"] = delivery
     else:
         if args.group_by is not None:

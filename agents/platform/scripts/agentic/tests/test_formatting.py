@@ -143,12 +143,48 @@ class TestFormattingHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             formatting.format_pr_gate_markers("deadbeef1234", "BLOCK")
 
+    def test_render_details_neutralizes_breakout_and_unclosed_fences(self):
+        broken = formatting.render_details("Info", "before\n</details>\nafter")
+        self.assertIn("&lt;/details>", broken)
+        self.assertEqual(broken.count("</details>"), 1)
+        self.assertEqual(formatting.strip_details_blocks(broken), "")
+
+        unclosed_bt = formatting.render_details("Code", "```yaml\nkey: val")
+        self.assertEqual(
+            unclosed_bt,
+            "<details>\n<summary>Code</summary>\n\n```yaml\nkey: val\n```\n\n</details>",
+        )
+
+        unclosed_tilde = formatting.render_details("Tilde", "~~~text\nhi")
+        self.assertTrue(unclosed_tilde.endswith("\n~~~\n\n</details>"))
+
+        unclosed_inner = formatting.render_details("Nested", "<details><summary>in</summary>x")
+        self.assertEqual(unclosed_inner.count("<details>"), unclosed_inner.count("</details>"))
+
+        # Commented <details> tags must not hide prose from lint_markdown visible checks.
+        hidden = (
+            "Short summary. Revert PR to undo.\n\n"
+            "<!-- <details> -->\nautomerge_eligible\n<!-- </details> -->\n"
+        )
+        res = formatting.lint_markdown(hidden, surface="pr")
+        self.assertTrue(any("automerge_eligible" in w for w in res["warnings"]))
+
     def test_format_finding_marker(self):
         self.assertEqual(
             formatting.format_finding_marker("storage-csi-guard", "fp-123"),
             "<!-- kube-agents-finding:storage-csi-guard:fp-123 -->",
         )
-        for bad in (("", "fp"), ("pack", ""), ("a b", "fp"), ("pack", "x-->y")):
+        for bad in (
+            ("", "fp"),
+            ("pack", ""),
+            ("a b", "fp"),
+            ("pack", "x-->y"),
+            ("a:b", "fp"),
+            ("pack", "c:d"),
+            ("pack", "c--!>"),
+            ("pack", "a--b"),
+            ("pack", "<!--x"),
+        ):
             with self.assertRaises(ValueError):
                 formatting.format_finding_marker(*bad)
 

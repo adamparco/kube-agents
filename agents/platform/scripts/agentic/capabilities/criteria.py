@@ -115,7 +115,7 @@ def _assert_no_forbidden_keys(mapping: Any, source_label: str) -> None:
 
 def repo_overlay_path(repo_dir: Path, pack_name: str) -> Path:
     """Return `<repo_dir>/.kube-agents/criteria/<pack_name>.yaml` after name checks."""
-    if not schema.NAME_RE.match(pack_name):
+    if not schema.NAME_RE.fullmatch(pack_name):
         raise schema.SchemaValidationError(f"invalid pack name '{pack_name}'")
     return repo_dir / schema.REPO_CONFIG_DIR / schema.CRITERIA_SUBDIR / f"{pack_name}{YAML_SUFFIX}"
 
@@ -203,7 +203,11 @@ def _validate_value_against_bound(
             )
     if schema.KEY_BOUND_MIN in bound:
         min_val = bound[schema.KEY_BOUND_MIN]
-        if not schema.is_strict_number(value) or not math.isfinite(float(value)):
+        if not schema.is_strict_number(min_val):
+            raise schema.PolicyViolationError(
+                f"{source_label}: criteria key '{key}' has non-finite min bound {min_val!r}"
+            )
+        if not schema.is_strict_number(value):
             raise schema.PolicyViolationError(
                 f"{source_label}: criteria key '{key}' must be a finite number >= {min_val}"
             )
@@ -213,7 +217,11 @@ def _validate_value_against_bound(
             )
     if schema.KEY_BOUND_MAX in bound:
         max_val = bound[schema.KEY_BOUND_MAX]
-        if not schema.is_strict_number(value) or not math.isfinite(float(value)):
+        if not schema.is_strict_number(max_val):
+            raise schema.PolicyViolationError(
+                f"{source_label}: criteria key '{key}' has non-finite max bound {max_val!r}"
+            )
+        if not schema.is_strict_number(value):
             raise schema.PolicyViolationError(
                 f"{source_label}: criteria key '{key}' must be a finite number <= {max_val}"
             )
@@ -291,6 +299,104 @@ def _get_nested_value(target: Mapping[str, Any], path: str) -> tuple[bool, Any]:
     return True, current
 
 
+def _locked_descendants(
+    prefix: str,
+    bounds: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    needle = f"{prefix}{schema.DOT_SEP}"
+    return [
+        bound_key
+        for bound_key, bound_spec in bounds.items()
+        if bound_key.startswith(needle) and bound_spec.get(schema.KEY_BOUND_LOCKED) is True
+    ]
+
+
+def _locked_ancestors(
+    path: str,
+    bounds: Mapping[str, Mapping[str, Any]],
+) -> list[str]:
+    parts = path.split(schema.DOT_SEP)
+    hits: list[str] = []
+    for idx in range(1, len(parts)):
+        anc = schema.DOT_SEP.join(parts[:idx])
+        spec = bounds.get(anc)
+        if spec is not None and spec.get(schema.KEY_BOUND_LOCKED) is True:
+            hits.append(anc)
+    return hits
+
+
+def _validate_and_merge_value(
+    path: str,
+    existing: Any,
+    has_existing: bool,
+    value: Any,
+    *,
+    defaults: Mapping[str, Any],
+    bounds: Mapping[str, Mapping[str, Any]],
+    strict: bool,
+    source_label: str,
+    errors: list[str],
+) -> tuple[bool, Any]:
+    """Recursively validate and deep-merge `value` at `path` into `existing`."""
+    if strict and not _dot_path_exists(defaults, path) and path not in bounds:
+        errors.append(
+            f"{source_label}: unknown criteria key '{path}' (strict mode enabled)"
+        )
+        return False, existing
+
+    for anc in _locked_ancestors(path, bounds):
+        errors.append(
+            f"{source_label}: criteria key '{path}' cannot override locked ancestor '{anc}'"
+        )
+        return False, existing
+
+    if path in bounds:
+        try:
+            _validate_value_against_bound(path, value, bounds[path], source_label)
+        except schema.PolicyViolationError as exc:
+            errors.append(str(exc))
+            return False, existing
+
+    if isinstance(value, Mapping):
+        merged_sub = copy.deepcopy(existing) if (has_existing and isinstance(existing, dict)) else {}
+        for raw_sub_k, raw_sub_v in value.items():
+            sub_k = str(raw_sub_k)
+            if not sub_k or sub_k in schema.FORBIDDEN_CRITERIA_KEYS:
+                errors.append(f"{source_label}: invalid or forbidden key '{path}{schema.DOT_SEP}{sub_k}'")
+                continue
+            sub_path = f"{path}{schema.DOT_SEP}{sub_k}"
+            ok, updated_child = _validate_and_merge_value(
+                sub_path,
+                merged_sub.get(sub_k),
+                sub_k in merged_sub,
+                raw_sub_v,
+                defaults=defaults,
+                bounds=bounds,
+                strict=strict,
+                source_label=source_label,
+                errors=errors,
+            )
+            if ok:
+                merged_sub[sub_k] = updated_child
+        if path in bounds and has_existing and isinstance(existing, dict):
+            try:
+                _validate_value_against_bound(path, merged_sub, bounds[path], source_label)
+            except schema.PolicyViolationError as exc:
+                errors.append(str(exc))
+                return False, existing
+        return True, merged_sub
+
+    locked_children = _locked_descendants(path, bounds)
+    if locked_children:
+        for bound_key in locked_children:
+            errors.append(
+                f"{source_label}: cannot replace '{path}' because nested key "
+                f"'{bound_key}' is locked"
+            )
+        return False, existing
+    return True, copy.deepcopy(value)
+
+
 def apply_overlay_to_criteria(
     base: dict[str, Any],
     overlay: Mapping[str, Any],
@@ -319,55 +425,28 @@ def apply_overlay_to_criteria(
             if any(not seg or seg in schema.FORBIDDEN_CRITERIA_KEYS for seg in segments):
                 errors.append(f"{source_label}: invalid or forbidden key '{key}'")
                 continue
-        if strict and not _dot_path_exists(defaults, key) and key not in bounds:
-            if not (use_dot_path and any(b == key for b in bounds)):
-                errors.append(
-                    f"{source_label}: unknown criteria key '{key}' (strict mode enabled)"
-                )
-                continue
-
-        if key in bounds:
-            try:
-                _validate_value_against_bound(key, value, bounds[key], source_label)
-            except schema.PolicyViolationError as exc:
-                errors.append(str(exc))
-                continue
-
-        # Also validate nested bounds when a nested dict is supplied, and block replacing
-        # a mapping with a non-mapping when any descendant key is locked.
-        if isinstance(value, Mapping):
-            for nested_path, nested_val in _flatten_dot_paths(value, key):
-                if nested_path in bounds:
-                    try:
-                        _validate_value_against_bound(
-                            nested_path, nested_val, bounds[nested_path], source_label
-                        )
-                    except schema.PolicyViolationError as exc:
-                        errors.append(str(exc))
+            has_existing, existing_val = _get_nested_value(result, key)
         else:
-            for bound_key, bound_spec in bounds.items():
-                if bound_key.startswith(f"{key}{schema.DOT_SEP}") and bound_spec.get(
-                    schema.KEY_BOUND_LOCKED
-                ):
-                    errors.append(
-                        f"{source_label}: cannot replace '{key}' because nested key "
-                        f"'{bound_key}' is locked"
-                    )
+            has_existing = key in result
+            existing_val = result.get(key)
 
+        ok, merged_val = _validate_and_merge_value(
+            key,
+            existing_val,
+            has_existing,
+            value,
+            defaults=defaults,
+            bounds=bounds,
+            strict=strict,
+            source_label=source_label,
+            errors=errors,
+        )
+        if not ok:
+            continue
         if use_dot_path:
-            _set_nested_value(result, key, value)
-        elif isinstance(value, Mapping) and isinstance(result.get(key), dict) and key not in bounds:
-            merged_sub = copy.deepcopy(result[key])
-            for sub_k, sub_v in value.items():
-                if strict and sub_k not in merged_sub and f"{key}{schema.DOT_SEP}{sub_k}" not in bounds:
-                    errors.append(
-                        f"{source_label}: unknown criteria key '{key}{schema.DOT_SEP}{sub_k}' (strict mode enabled)"
-                    )
-                else:
-                    merged_sub[sub_k] = copy.deepcopy(sub_v)
-            result[key] = merged_sub
+            _set_nested_value(result, key, merged_val)
         else:
-            result[key] = value
+            result[key] = merged_val
 
     if errors:
         raise schema.PolicyViolationError("; ".join(errors), errors=errors)
