@@ -22,6 +22,23 @@ refinement proposals, and a bounded-concurrency HTTP server.
   `(verified_monthly_usd * (days / 30.0)) / (llm_cost_usd + host_monthly_usd * (days / 30.0))`.
   It returns `null` whenever `total_agent_cost_usd == 0` or
   `verified_monthly_usd == 0`. Modeled savings are excluded from ROI.
+  Pack filters retain the pack's share of host cost based on the unfiltered
+  run count, including historical daily rollups.
+- **Outcomes vs reviews**: `findings_total` counts observations, not unique
+  issues. Summary `findings_fixed` counts only verified non-review outcomes
+  under the same state rule as savings. PR-gate clearances are separate in
+  `findings_cleared_on_review`. Packets retain the original reported count and
+  add its classification. Triage counts are runs, not unique incidents.
+- **Tracked proposals**: `prs_opened` counts distinct forge/repo/number
+  identities in the reporting window, not the number of runs referencing a PR
+  or proof of its creation date. A GitHub proposal with the primary PR and
+  other canonical same-repository PR URLs in `evidence_refs` also tracks those
+  companions. Companion-only states are unknown, never copied from the primary.
+  Rates are unavailable if PR states or identities are missing. Pre-upgrade
+  tombstones retain only primary repo and number, not companion links or forge.
+- **Receipt coverage**: Counts apply to `receipt_runs_sampled` (at most 10 per
+  capability). Only full stdout SHA-256 values count. Packet and report hashes
+  attest to recorded content, not to command output that wasn't captured.
 - **Indexed queries only**: Covering indexes on `timestamp`, `capability`,
   `status`, and `pr_state` plus an indexed `run_findings` table prevent full
   table scans on core queries.

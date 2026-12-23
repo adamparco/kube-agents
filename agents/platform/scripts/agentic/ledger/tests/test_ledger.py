@@ -66,6 +66,7 @@ def make_outcome(
     trigger_kind: str = "schedule",
     status: str = "clean",
     pr_state: str = "none",
+    pr_number: int = 42,
     edited_by_human: bool = False,
     modeled: float = 0.0,
     verified: float = 0.0,
@@ -105,8 +106,8 @@ def make_outcome(
         "pr": {
             "forge": "github" if pr_state != "none" else "",
             "repo": "acme/gitops" if pr_state != "none" else "",
-            "number": 42 if pr_state != "none" else None,
-            "url": f"https://github.com/acme/gitops/pull/{run_id}" if pr_state != "none" else "",
+            "number": pr_number if pr_state != "none" else None,
+            "url": f"https://github.com/acme/gitops/pull/{pr_number}" if pr_state != "none" else "",
             "state": pr_state,
             "edited_by_human": edited_by_human,
             "risk_level": "low" if pr_state != "none" else "",
@@ -377,6 +378,7 @@ class StoreAndIndexTests(unittest.TestCase):
         self.store.record(
             make_outcome(
                 "legacy-postmerge-keep",
+                pr_number=43,
                 timestamp=new_ts,
                 capability="cap-a",
                 trigger_kind="pr",
@@ -570,6 +572,156 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.store = OutcomeStore(Path(self.tmp.name) / "ledger.db")
         self.addCleanup(self.store.close)
 
+    def test_report_repeated_pr_and_linked_proposals(self) -> None:
+        self.store.record(make_outcome("first", capability="backup", status="proposed", pr_state="open"))
+        self.store.record(make_outcome("repeat", capability="backup", status="findings", pr_state="open"))
+        self.store.record(make_outcome(
+            "two-proposals", capability="policy", status="proposed", pr_state="open", pr_number=43,
+            evidence_refs=[
+                "https://github.com/acme/gitops/pull/43",
+                "https://github.com/acme/gitops/pull/44",
+                "https://github.com/acme/gitops/pull/44",
+                "https://github.com/acme/gitops/issues/45",
+                "https://github.com/acme/other/pull/46",
+            ],
+        ))
+        # Rebuild the index as on upgrade from a pre-projection database.
+        self.store.close()
+        with closing(sqlite3.connect(self.store.db_path)) as conn:
+            conn.execute("DROP TABLE IF EXISTS outcome_proposal_refs")
+            conn.execute("DELETE FROM migration_meta WHERE key LIKE 'run_refs_backfilled_%'")
+            conn.commit()
+        self.store = OutcomeStore(self.store.db_path)
+        self.addCleanup(self.store.close)
+        summary = summarize_outcomes(self.store, now=FIXED_NOW)
+        self.assertEqual(summary["by_capability"]["backup"]["prs_opened"], 1)
+        self.assertEqual(summary["by_capability"]["policy"]["prs_opened"], 2)
+        self.assertEqual(summary["totals"]["prs_opened"], 3)
+        self.assertEqual(summary["totals"]["prs_state_unknown"], 1)
+        self.assertIsNone(summary["totals"]["pr_merge_rate"])
+        self.assertIn("1 linked PR", format_markdown(summary))
+        self.store.sync_pr_outcome("acme/gitops", 42, "merged", edited_by_human=True)
+        self.store.record(make_outcome("confirmation", capability="policy", status="verified",
+                                       pr_state="merged", pr_number=44))
+        for days in (7, 180):
+            totals = summarize_outcomes(self.store, days=days, now=FIXED_NOW)["totals"]
+            self.assertEqual(totals["prs_opened"], 3)
+            self.assertEqual(totals["prs_merged_edited"], 1)
+            self.assertEqual(totals["prs_state_unknown"], 0)
+            self.assertAlmostEqual(totals["pr_merge_rate"], 2 / 3, places=4)
+
+    def test_report_pr_identity_is_global_but_not_inferred_from_unrelated_links(self) -> None:
+        refs = ["https://github.com/acme/gitops/pull/42", "https://github.com/acme/gitops/pull/43"]
+        self.store.record(make_outcome("audit", capability="alpha", status="findings",
+                                       pr_state="open", evidence_refs=refs))
+        self.store.record(make_outcome("other", capability="beta", status="proposed", pr_state="open"))
+        self.store.record(make_outcome("review", capability="beta", trigger_kind="pr",
+                                       status="clean", pr_state="open", evidence_refs=refs))
+        report = summarize_outcomes(self.store, now=FIXED_NOW)
+        self.assertEqual(report["totals"]["prs_opened"], 1)
+        self.assertEqual(report["by_capability"]["alpha"]["prs_opened"], 1)
+        self.assertEqual(report["by_capability"]["beta"]["prs_opened"], 1)
+        missing = make_outcome("missing", capability="alpha", status="proposed", pr_state="open")
+        missing["pr"]["number"] = None
+        self.store.record(missing)
+        totals = summarize_outcomes(self.store, now=FIXED_NOW)["totals"]
+        self.assertEqual(totals["pr_runs_unidentified"], 1)
+        self.assertIsNone(totals["pr_merge_rate"])
+
+    def test_report_older_terminal_pr_is_not_reopened_by_a_stale_repeat(self) -> None:
+        self.store.record(make_outcome("merged", status="verified", pr_state="merged",
+                                       timestamp="2026-12-18T10:00:00Z"))
+        self.store.record(make_outcome("repeat", status="findings", pr_state="open"))
+        totals = summarize_outcomes(self.store, now=FIXED_NOW)["totals"]
+        self.assertEqual(totals["prs_opened"], 1)
+        self.assertEqual(totals["prs_merged_unedited"], 1)
+
+    def test_report_multi_pr_survives_pruning_and_sync(self) -> None:
+        old = (FIXED_NOW - timedelta(days=100)).strftime(schema.UTC_ISO_FORMAT)
+        self.store.record(make_outcome(
+            "old", timestamp=old, status="proposed", pr_state="open",
+            evidence_refs=["https://github.com/acme/gitops/pull/42", "https://github.com/acme/gitops/pull/43"],
+        ))
+        self.store.prune_old_runs(retention_days=90, now_iso=FIXED_NOW.strftime(schema.UTC_ISO_FORMAT))
+        self.assertIsNone(self.store.get_run("old"))
+        self.store.sync_pr_outcome("acme/gitops", 42, "closed")
+        totals = summarize_outcomes(self.store, days=180, now=FIXED_NOW)["totals"]
+        self.assertEqual(totals["prs_opened"], 2)
+        self.assertEqual(totals["prs_closed"], 1)
+        self.assertEqual(totals["prs_state_unknown"], 1)
+        target = Path(self.tmp.name) / "target.db"
+        with closing(OutcomeStore(target)) as migrated:
+            migrate_legacy_ledger(self.store.db_path, target, migrated)
+            moved = summarize_outcomes(migrated, days=180, now=FIXED_NOW)["totals"]
+            self.assertEqual(moved["prs_opened"], 2)
+
+    def test_report_missing_pr_state_does_not_trigger_a_close_rate_recommendation(self) -> None:
+        self.store.record(make_outcome(
+            "proposal", status="proposed", pr_state="closed",
+            evidence_refs=["https://github.com/acme/gitops/pull/42", "https://github.com/acme/gitops/pull/43"],
+        ))
+        refinements = detect_refinements(self.store, min_runs=1, max_close_rate=0.2, now=FIXED_NOW)
+        self.assertEqual(len(refinements["proposals"]), 0)
+
+    def test_report_gate_recheck_is_not_a_verified_fix(self) -> None:
+        self.store.record(make_outcome("fail", trigger_kind="pr", status="findings", findings_count=4))
+        check = make_outcome("recheck", trigger_kind="pr", status="clean", findings_fixed=4)
+        self.store.record(check)
+        self.store.record(make_outcome("verified", status="verified", pr_state="merged",
+                                       findings_count=1, findings_fixed=1))
+        for days in (7, 180):
+            report = summarize_outcomes(self.store, days=days, now=FIXED_NOW)
+            self.assertEqual(report["totals"]["findings_fixed"], 1)
+            self.assertEqual(report["totals"]["findings_cleared_on_review"], 4)
+            self.assertIn("Cleared on PR review | 4", format_markdown(report))
+            row = list(csv.DictReader(io.StringIO(format_csv(report))))[-1]
+            self.assertEqual(row["findings_cleared_on_review"], "4")
+        packet = build_evidence_packet(check)
+        self.assertIn("4 cleared on PR review", format_evidence_markdown(packet))
+        self.assertEqual(packet["impact"].get("findings_cleared_on_review"), 4)
+        self.assertEqual(packet["impact"].get("verified_findings_fixed"), 0)
+
+    def test_report_filter_preserves_host_share_and_roi(self) -> None:
+        self.store.record(make_outcome("one", capability="a", status="verified", verified=60, cost_usd=10))
+        self.store.record(make_outcome("two", capability="b"))
+        self.store.record(make_outcome("three", capability="b"))
+        for days in (30, 180):
+            opts = dict(days=days, now=FIXED_NOW, host_monthly_usd=60)
+            unfiltered = summarize_outcomes(self.store, **opts)
+            filtered = summarize_outcomes(self.store, pack="a", **opts)
+            expected = unfiltered["by_capability"]["a"]
+            self.assertEqual(filtered["totals"]["estimated_host_cost_usd"], 20 * days / 30)
+            self.assertEqual(filtered["totals"]["verified_roi_ratio"], expected["verified_roi_ratio"])
+            self.assertEqual(filtered["by_capability"]["a"], expected)
+            empty = summarize_outcomes(self.store, pack="missing", **opts)
+            self.assertEqual(empty["totals"]["estimated_host_cost_usd"], 0)
+
+    def test_report_receipt_gaps_are_explicit(self) -> None:
+        record = make_outcome("partial", receipts=[
+            {"command": "first", "exit_code": 0},
+            {"command": "second", "stdout_sha256": "123456789abc"},
+            {"command": "third", "stdout_sha256": "a" * 64,
+             "timestamp": "2026-12-19T12:00:00Z", "excerpt": "done"},
+        ])
+        self.store.record(record)
+        summary = summarize_outcomes(self.store, now=FIXED_NOW)
+        self.assertEqual(summary["totals"]["receipt_sha256s"], ["a" * 64])
+        self.assertIn("1/3 with stdout SHA-256", format_markdown(summary))
+        packet = build_evidence_packet(record)
+        self.assertIn("1/3 with stdout SHA-256", format_evidence_markdown(packet))
+        self.assertEqual(packet.get("receipt_coverage"), {
+            "receipts_total": 3, "receipts_with_sha256": 1,
+            "receipts_with_timestamp": 1, "receipts_with_excerpt": 1,
+        })
+        row = list(csv.DictReader(io.StringIO(format_csv(summary))))[-1]
+        self.assertEqual(row["receipts_with_sha256"], "1")
+        self.assertEqual(row["receipts_total"], "3")
+        for idx in range(12):
+            self.store.record(make_outcome(f"r{idx}", receipts=[{"command": "test"}]))
+        limited = summarize_outcomes(self.store, now=FIXED_NOW)
+        self.assertIn("10/13 runs sampled", format_markdown(limited))
+        self.assertTrue(limited["evidence"]["truncated"])
+
     def test_summary_metrics_roi_and_formatters(self) -> None:
         # Outside 15-day window (should be ignored).
         self.store.record(
@@ -598,6 +750,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.store.record(
             make_outcome(
                 "r-2",
+                pr_number=43,
                 capability="rightsize",
                 status="reverted",
                 pr_state="merged",
@@ -610,6 +763,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.store.record(
             make_outcome(
                 "r-3",
+                pr_number=44,
                 capability="triage",
                 capability_kind="responder",
                 trigger_kind="event",
@@ -622,6 +776,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.store.record(
             make_outcome(
                 "r-4",
+                pr_number=45,
                 capability="triage",
                 capability_kind="responder",
                 trigger_kind="event",
@@ -726,6 +881,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
         self.store.record(
             make_outcome(
                 "sched-1",
+                pr_number=43,
                 capability="gitops-policy-health",
                 trigger_kind="schedule",
                 status="proposed",
@@ -810,6 +966,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
                 make_outcome(
                     f"noisy-{idx}",
                     capability="noisy-pack",
+                    pr_number=100 + idx,
                     status="error" if idx < 2 else "findings",
                     pr_state="closed" if idx in (0, 1, 2) else ("merged" if idx == 3 else "none"),
                     edited_by_human=(idx == 3),
@@ -823,6 +980,7 @@ class AggregatorEvidenceRefinementTests(unittest.TestCase):
                 make_outcome(
                     f"ok-{idx}",
                     capability="healthy-pack",
+                    pr_number=200 + idx,
                     status="verified",
                     pr_state="merged" if idx < 2 else "none",
                 )

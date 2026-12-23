@@ -56,13 +56,18 @@ VALUE_METHODOLOGY = (
     "(llm_cost_usd + host_monthly_usd * (days / 30.0)). "
     "Returns null when total_agent_cost_usd == 0 or verified_monthly_usd == 0. "
     "modeled_monthly_usd is never merged into verified_monthly_usd or ROI. "
-    "Only runs with status=verified (excluding reverted, open, and closed PRs) "
+    "Only non-review runs with status=verified (excluding reverted, open, and closed PRs) "
     "count toward verified_monthly_usd. "
     "Non-mutating PR-gate reviews (trigger_kind=pr) are excluded from prs_opened and PR merge rates. "
     "pr_merge_rate = prs_merged / prs_opened; pr_unedited_rate = prs_merged_unedited / prs_merged. "
-    "Per-capability host cost is prorated by run share."
+    "Rates are unavailable for incomplete PR coverage. prs_opened counts distinct tracked "
+    "PR identities, including same-repository proposals linked alongside the primary PR. "
+    "Linked-only states are unknown. Findings are observations, not unique issues. "
+    "Only verified non-review outcomes without open or closed PRs count as fixes. "
+    "PR review clearances do not establish deployment. Host share uses all runs before filtering."
 )
 
+RECEIPT_COLUMNS = ("receipt_runs_sampled", *evidence.receipt_counts([]))
 CSV_COLUMNS = (
     "capability",
     "runs_total",
@@ -91,6 +96,10 @@ CSV_COLUMNS = (
     "evidence_sha256",
     "receipt_sha256s",
     "report_sha256",
+    "findings_cleared_on_review",
+    "prs_state_unknown",
+    "pr_runs_unidentified",
+    *RECEIPT_COLUMNS,
 )
 
 
@@ -123,6 +132,7 @@ def _aggregate_groups(
     *,
     days: int,
     estimated_host_cost_usd: float,
+    proposals: dict[str, int],
     triage_percentiles: dict[str, float | None] | None = None,
 ) -> dict[str, Any]:
     runs_by_status = {status: 0 for status in schema.SORTED_STATUSES}
@@ -131,10 +141,13 @@ def _aggregate_groups(
     findings_fixed = 0
     incidents_triaged = 0
     incidents_avoided = 0
-    prs_opened = 0
-    prs_merged_unedited = 0
-    prs_merged_edited = 0
-    prs_closed = 0
+    findings_cleared_on_review = 0
+    pr_runs = 0
+    prs_opened = proposals.get("prs_opened", 0)
+    prs_merged_unedited = proposals.get("prs_merged_unedited", 0)
+    prs_merged_edited = proposals.get("prs_merged_edited", 0)
+    prs_closed = proposals.get("prs_closed", 0)
+    prs_state_unknown = proposals.get("prs_state_unknown", 0)
     modeled_monthly_usd = 0.0
     verified_monthly_usd = 0.0
     llm_cost_usd = 0.0
@@ -149,30 +162,22 @@ def _aggregate_groups(
         if status in runs_by_status:
             runs_by_status[status] += count
         findings_total += int(grp["findings_total"])
-        findings_fixed += int(grp["findings_fixed"])
         incidents_triaged += int(grp["incidents_triaged"])
         incidents_avoided += int(grp["incidents_avoided"])
         pr_state = str(grp["pr_state"])
         is_pr_review = bool(grp["is_pr_review"])
-        if pr_state != schema.PR_STATE_NONE and not is_pr_review:
-            prs_opened += count
-            if pr_state == schema.PR_STATE_MERGED:
-                if int(grp["pr_edited_by_human"]):
-                    prs_merged_edited += count
-                else:
-                    prs_merged_unedited += count
-            elif pr_state == schema.PR_STATE_CLOSED:
-                prs_closed += count
+        if is_pr_review:
+            findings_cleared_on_review += int(grp["findings_fixed"])
+        elif pr_state != schema.PR_STATE_NONE:
+            pr_runs += count
         modeled_val = float(grp["modeled_monthly_usd"])
         verified_val = float(grp["verified_monthly_usd"])
         cost_val = float(grp["token_cost_usd"])
         if not (math.isfinite(modeled_val) and math.isfinite(verified_val) and math.isfinite(cost_val)):
             raise schema.ValidationError("ledger contains non-finite USD totals")
         modeled_monthly_usd += modeled_val
-        if status == schema.STATUS_VERIFIED and pr_state not in (
-            schema.PR_STATE_CLOSED,
-            schema.PR_STATE_OPEN,
-        ):
+        if schema.is_verified(status, pr_state, is_pr_review):
+            findings_fixed += int(grp["findings_fixed"])
             verified_monthly_usd += verified_val
         llm_cost_usd += cost_val
         runs_with_cost += int(grp.get("runs_with_cost", 0))
@@ -189,12 +194,14 @@ def _aggregate_groups(
     ):
         raise schema.ValidationError("aggregated USD totals are not finite")
 
+    pr_runs_unidentified = max(0, pr_runs - proposals.get("primary_runs", 0))
+    coverage_gap = pr_runs_unidentified or prs_state_unknown
     prs_merged = prs_merged_unedited + prs_merged_edited
     pr_merge_rate = (
-        round(prs_merged / prs_opened, schema.RATE_ROUND_DIGITS) if prs_opened > 0 else None
+        round(prs_merged / prs_opened, schema.RATE_ROUND_DIGITS) if prs_opened > 0 and not coverage_gap else None
     )
     pr_unedited_rate = (
-        round(prs_merged_unedited / prs_merged, schema.RATE_ROUND_DIGITS) if prs_merged > 0 else None
+        round(prs_merged_unedited / prs_merged, schema.RATE_ROUND_DIGITS) if prs_merged > 0 and not coverage_gap else None
     )
     pct = triage_percentiles or {}
     med_raw = pct.get("median")
@@ -232,6 +239,9 @@ def _aggregate_groups(
         "runs_by_status": runs_by_status,
         "findings_total": findings_total,
         "findings_fixed": findings_fixed,
+        "findings_cleared_on_review": findings_cleared_on_review,
+        "prs_state_unknown": prs_state_unknown,
+        "pr_runs_unidentified": pr_runs_unidentified,
         "incidents_triaged": incidents_triaged,
         "incidents_avoided": incidents_avoided,
         "median_time_to_triage_s": median_triage,
@@ -281,10 +291,15 @@ def summarize_outcomes(
     agg = store.aggregate_window(start_iso, end_iso, capability=pack_filter)
     groups = agg["groups"]
     prorated_host_total = host_monthly_usd * (days / schema.DAYS_PER_MONTH)
+    window_runs = agg["window_runs"]
+    if pack_filter is not None:
+        selected = sum(group["runs_count"] for group in groups)
+        prorated_host_total *= selected / window_runs if window_runs else 0.0
     totals = _aggregate_groups(
         groups,
         days=days,
         estimated_host_cost_usd=prorated_host_total,
+        proposals=agg["proposals"].get(None, {}),
         triage_percentiles=agg.get("triage_percentiles"),
     )
 
@@ -313,15 +328,19 @@ def summarize_outcomes(
             grouped[capability],
             days=days,
             estimated_host_cost_usd=prorated_host_total * share,
+            proposals=agg["proposals"].get(capability, {}),
             triage_percentiles=triage_by_cap.get(capability),
         )
         ev_cap = cap_evidence.get(capability) or {"run_digests": [], "receipt_sha256s": []}
+        bucket.update({key: ev_cap.get(key, 0) for key in RECEIPT_COLUMNS})
         bucket["evidence_sha256"] = evidence.compute_evidence_digest(
             [capability, bucket, ev_cap["run_digests"], ev_cap["receipt_sha256s"]]
         )
         bucket["receipt_sha256s"] = list(ev_cap["receipt_sha256s"])
         by_capability[capability] = bucket
 
+    for key in RECEIPT_COLUMNS:
+        totals[key] = sum(bucket[key] for bucket in by_capability.values())
     totals["evidence_sha256"] = evidence.compute_evidence_digest(
         [
             totals,
@@ -467,9 +486,9 @@ def _plain_english_takeaway(days: int, totals: dict[str, Any]) -> str:
     prs_opened = int(totals["prs_opened"])
     prs_merged = int(totals["prs_merged_unedited"]) + int(totals["prs_merged_edited"])
     pr_phrase = (
-        f"merged {prs_merged} of {prs_opened} pull requests"
+        f"{prs_merged} recorded merges across {prs_opened} tracked pull requests"
         if prs_opened > 0
-        else "opened 0 pull requests"
+        else "no identified pull requests"
     )
     run_word = "run" if runs_total == 1 else "runs"
     if _is_unattributed_cost(totals):
@@ -491,8 +510,8 @@ def _plain_english_takeaway(days: int, totals: dict[str, Any]) -> str:
     else:
         spend_phrase = f"against {_fmt_usd(totals['total_agent_cost_usd'])} in tracked spend"
     return (
-        f"Over the last {days} days, the agent completed {runs_total} {run_word}, fixed "
-        f"{totals['findings_fixed']} of {totals['findings_total']} findings, and {pr_phrase}. "
+        f"Over the last {days} days: {runs_total} {run_word}, {totals['findings_total']} finding observations, "
+        f"{totals['findings_fixed']} verified fixes, and {pr_phrase}. "
         f"Verified savings reached {_fmt_usd(totals['verified_monthly_usd'])}/mo (separate from "
         f"{_fmt_usd(totals['modeled_monthly_usd'])}/mo in modeled estimates), {spend_phrase} "
         f"(verified ROI: {_fmt_roi(totals['verified_roi_ratio'])})."
@@ -551,10 +570,13 @@ def format_markdown(summary: dict[str, Any]) -> str:
         "| Metric | Value |",
         "| --- | --- |",
         f"| Runs total | {totals['runs_total']} |",
-        f"| Findings found / fixed | {totals['findings_total']} / {totals['findings_fixed']} |",
-        f"| Incidents triaged / avoided | {totals['incidents_triaged']} / {totals['incidents_avoided']} |",
+        f"| Finding observations / verified fixes | {totals['findings_total']} / {totals['findings_fixed']} |",
+        f"| Cleared on PR review | {totals['findings_cleared_on_review']} |",
+        f"| Triage runs / reported incidents avoided | {totals['incidents_triaged']} / {totals['incidents_avoided']} |",
         f"| Median / P95 time to triage | {_fmt_seconds(totals['median_time_to_triage_s'])} / {_fmt_seconds(totals['p95_time_to_triage_s'])} |",
-        f"| PRs opened | {totals['prs_opened']} |",
+        f"| PR coverage gaps | {totals['prs_state_unknown']} linked PR(s) without state; "
+        f"{totals['pr_runs_unidentified']} run(s) without PR identity |",
+        f"| Distinct PRs tracked | {totals['prs_opened']} |",
         f"| PRs merged (unedited / edited) | {totals['prs_merged_unedited']} / {totals['prs_merged_edited']} |",
         f"| PRs closed | {totals['prs_closed']} |",
         f"| PR merge rate | {_fmt_rate(totals['pr_merge_rate'])} |",
@@ -569,7 +591,7 @@ def format_markdown(summary: dict[str, Any]) -> str:
         "## By Capability",
         "",
         (
-            "| Capability | Runs | Findings (Fix/Tot) | PRs (Uned/Edit/Closed) | Merge Rate | "
+            "| Capability | Runs | Verified fixes / observations | PRs (Tracked/Uned/Edit/Closed) | Merge Rate | "
             "Modeled $/mo | Verified $/mo | LLM $ | Host $ | Total Cost $ | Verified ROI | "
             "Evidence SHA-256 |"
         ),
@@ -592,6 +614,9 @@ def format_markdown(summary: dict[str, Any]) -> str:
             "",
             "## Evidence and Integrity",
             "",
+            f"Receipt coverage: {totals['receipt_runs_sampled']}/{totals['runs_total']} runs sampled. "
+            f"{evidence.receipt_note(totals)}",
+            "",
             f"- `report_sha256`: `{report_digest}`",
             f"- `evidence_sha256`: `{ev_digest}`",
         ]
@@ -606,7 +631,7 @@ def format_markdown(summary: dict[str, Any]) -> str:
         )
         for item in ev_runs:
             receipts = item.get("receipt_sha256s") or []
-            receipt_text = ", ".join(f"`{r}`" for r in receipts[:MAX_CSV_RECEIPT_DIGESTS]) or "none"
+            receipt_text = ", ".join(f"`{r}`" for r in receipts[:MAX_CSV_RECEIPT_DIGESTS]) or "not recorded"
             lines.append(
                 f"| `{_escape_md_cell(str(item.get('run_id', '')))}` | "
                 f"`{_escape_md_cell(str(item.get('capability', '')))}` | "
@@ -643,7 +668,7 @@ def _md_capability_row(label: str, m: dict[str, Any]) -> str:
     ev_cell = f"`{cap_ev}`" if cap_ev else "N/A"
     return (
         f"| {label} | {m['runs_total']} | {m['findings_fixed']}/{m['findings_total']} | "
-        f"{m['prs_merged_unedited']}/{m['prs_merged_edited']}/{m['prs_closed']} | "
+        f"{m['prs_opened']}/{m['prs_merged_unedited']}/{m['prs_merged_edited']}/{m['prs_closed']} | "
         f"{_fmt_rate(m['pr_merge_rate'])} | {_fmt_usd(m['modeled_monthly_usd'])} | "
         f"{_fmt_usd(m['verified_monthly_usd'])} | {llm_cell} | "
         f"{_fmt_usd(m['estimated_host_cost_usd'])} | "
@@ -693,6 +718,10 @@ def _csv_row(
         "runs_total": m["runs_total"],
         "findings_total": m["findings_total"],
         "findings_fixed": m["findings_fixed"],
+        "findings_cleared_on_review": m["findings_cleared_on_review"],
+        "prs_state_unknown": m["prs_state_unknown"],
+        "pr_runs_unidentified": m["pr_runs_unidentified"],
+        **{key: m[key] for key in RECEIPT_COLUMNS},
         "incidents_triaged": m["incidents_triaged"],
         "incidents_avoided": m["incidents_avoided"],
         "median_time_to_triage_s": "" if m["median_time_to_triage_s"] is None else m["median_time_to_triage_s"],
@@ -772,7 +801,7 @@ def format_card(summary: dict[str, Any]) -> dict[str, Any]:
                     f"host {_fmt_usd(totals['estimated_host_cost_usd'], schema.COST_ROUND_DIGITS)})"
                 ),
                 (
-                    f"PRs: {totals['prs_opened']} opened, "
+                    f"PRs: {totals['prs_opened']} tracked, {totals['prs_state_unknown']} unknown state, "
                     f"{totals['prs_merged_unedited']} merged unedited, "
                     f"{totals['prs_merged_edited']} merged edited, "
                     f"{totals['prs_closed']} closed "
