@@ -5994,8 +5994,9 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// (github_scan_gate.py, agentic/runtime_bridge.py). Boolean switch,
 		// non-negative per-tick cap, and non-negative monthly USD baseline;
 		// none names a path, URL, credential, or image. (SIGNALS_CONFIG_FILE
-		// is intentionally excluded; mount a ConfigMap at the fixed path
-		// /etc/kube-agents-signals/signals.yaml via extraVolumes instead.)
+		// is intentionally excluded; set platformAgent.deployment.signalsConfigMap
+		// in Helm values or mount /etc/kube-agents-signals/signals.yaml via
+		// extraVolumes instead.)
 		"PR_RISK_GATE_ENABLED":          {},
 		"PR_RISK_GATE_MAX_PER_TICK":     {},
 		"VALUE_LEDGER_HOST_MONTHLY_USD": {},

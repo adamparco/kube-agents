@@ -2050,6 +2050,13 @@ platformAgent:
     # existing install the chart fails the upgrade when the installed CRD
     # predates the field; apply crds/ first (upgrade.sh does).
     sizingProfile: ""
+    # Optional ConfigMap name in the release namespace holding a `signals.yaml`
+    # key (external webhook allowlist, per-source auth, storm budgets, and
+    # capture_live settings). When set, the chart projects that single key
+    # read-only at /etc/kube-agents-signals/signals.yaml on the PlatformAgent CR
+    # (alongside redaction-rules when litellm.redaction.enabled is true) so the
+    # mount survives helm upgrade. Empty (the default) omits the mount.
+    signalsConfigMap: ""
   # pre-delete hook that removes the PlatformAgent CR and waits for the operator
   # to clear its finalizer, before Helm deletes the operator itself. Without it,
   # `helm uninstall` and `terraform destroy` strand the CR and hang the namespace

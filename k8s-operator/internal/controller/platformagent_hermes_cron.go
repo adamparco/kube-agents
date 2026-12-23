@@ -137,7 +137,7 @@ var hermesCronGates = map[string]hermesCronGate{
 	"upgrade-retrospective":       {replaced: true},
 	// The helper scripts (#5622) and post-merge-check (#9819).
 	"findings-morning-nudge": {replaced: true},
-	// It moves fully: it leaves the roster once every one of its six sweeps
+	// It moves fully: it leaves the roster once every one of its seven sweeps
 	// (github_scan_gate.py's SWEEPS, held equal by
 	// TestTheRepoWatcherGateNamesEverySweep) has its home. The pull request
 	// that drops it from the roster also requires each memory sweep's live row
@@ -146,6 +146,7 @@ var hermesCronGates = map[string]hermesCronGate{
 	"github-repo-watcher": {sweeps: map[string]string{
 		"issues":           "#5622",
 		"pr_comments":      "#5622",
+		"pr_risk_gate":     "#5622 (no home named yet)",
 		"memory_proposals": "#9951",
 		"repo_memory":      "#9951",
 		"memory_dream":     "#9951",

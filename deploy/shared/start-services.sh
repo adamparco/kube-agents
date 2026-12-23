@@ -608,10 +608,14 @@ normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positi
 # The Event.Reason values the watcher forwards, and the two cluster-autoscaler
 # verdicts it reads for the FailedScheduling gate and never forwards. The
 # list replaces the binary's own default (defaultReasons in filter.go).
-# FailedMount and Unhealthy pass through --settle (WATCHER_SETTLE) and
-# Unhealthy also requires repeated sightings; NodeNotReady is emitted once per
-# transition so it is gated by --dedup-window rather than settle. The second
-# line is Config Connector's reconcile failures, as its monitoring guide lists
+# The first line covers core pod/node/scheduling events plus 18 capability-pack
+# signal reasons (NodeNotReady, FailedMount, FailedAttachVolume,
+# FailedProvisioning, VolumeResizeFailed, FileSystemResizeFailed, Unhealthy,
+# Evicted, FailedCreate, IssuanceFailed, SecretSyncedError,
+# SyncLoadBalancerFailed, FailedSync, SyncFailed, ComparisonError,
+# PolicyViolation, BackupFailed, RestoreFailed); filter.go applies --settle
+# (WATCHER_SETTLE), repeat-count debouncing, or --dedup-window per reason. The
+# second line is Config Connector's reconcile failures, as its monitoring guide
 # them: a managed resource that cannot apply records one of these on the object
 # and nothing else, so without them the event path never hears of it. Its
 # normal states (Updating, UpToDate, Deleting, Deleted) are not on the list.

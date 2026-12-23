@@ -60,7 +60,7 @@ and credential with me. Run install.sh with --dry-run and show me its printed su
 Only run the real install after I say yes.
 ```
 
-The full procedure behind the prompt, including the credential and consent-flag checks, is in [INSTALL.md](INSTALL.md#ai-assisted-installation). The GitOps repository can be on GitHub, on GitLab (gitlab.com or a self-managed instance), or on Bitbucket (Cloud or Data Center); [INSTALL.md](INSTALL.md#non-interactive--ai-agent-execution-mode) gives the flags for each. An assistant working in a checkout of this repository also picks up the [`install-kube-agents`](.agents/skills/install-kube-agents/SKILL.md) skill, which covers the same install.
+The full procedure behind the prompt, including the credential and consent-flag checks, is in [INSTALL.md](INSTALL.md#ai-assisted-installation). The GitOps repository can be on GitHub, GitLab (gitlab.com or a self-managed instance), Bitbucket (Cloud or Data Center), Gitea (self-managed or in-cluster; see [Gitea as the GitOps forge](https://kubeagents.dev/install/gitea/)), or Azure DevOps Repos (`dev.azure.com`; see [Azure DevOps as the GitOps forge](https://kubeagents.dev/install/azure-devops/)); [INSTALL.md](INSTALL.md#non-interactive--ai-agent-execution-mode) gives the installer flags for GitHub, GitLab, and Bitbucket. An assistant working in a checkout of this repository also picks up the [`install-kube-agents`](.agents/skills/install-kube-agents/SKILL.md) skill, which covers the same install.
 
 Prefer to drive the engine by hand? Unpack `kube-agents-<RELEASE_VERSION>.tar.gz` from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (recommended), or clone the repository at an official release tag if a Git checkout is needed:
 
@@ -87,6 +87,7 @@ The harness runs co-located agents in a single operator-deployed pod: the **Plan
 - 📚 **Governance playbooks** — SOPs in [`agents/platform/governance/`](agents/platform/governance/) covering compliance and security audits, fleet consistency drift, cost analysis, stockout prevention, and security patch orchestration.
 - 🛠️ **Skills** — task-focused `SKILL.md` bundles under [`agents/platform/skills/`](agents/platform/skills/): cluster creation, app onboarding, cost analysis, backup & DR, and manifest generation. Single-cluster runtime skills — workload troubleshooting, observability, autoscaling, storage — belong to the Cluster Agent in [`agents/cluster/skills/`](agents/cluster/skills/). See the [skill catalog](https://kubeagents.dev/skills/).
 - ⏰ **Autonomous watchdogs** — cron-driven governance jobs in [`agents/platform/cron/jobs.json`](agents/platform/cron/jobs.json) that keep the fleet honest without human prompting. Ticking belongs to the Planning Agent's gateway, the only running one, so a job on its roster advances the Platform Agent's schedule once a minute. See [proactive autonomy](https://kubeagents.dev/overview/proactive-autonomy/).
+- **Capability packs & verification:** 24 declarative packs under [`agents/platform/capabilities/`](agents/platform/capabilities/) (15 enabled-by-default scheduled sweeps), repository-level `.kube-agents/` overlays (see [`examples/gitops-repo/`](examples/gitops-repo/)), external webhook signal intake (`POST /v1/signals/<source>`, configured via `platformAgent.deployment.signalsConfigMap`), a pre-merge PR risk gate, and a sibling SQLite outcome ledger (`outcome_ledger.db`).
 
 The runtime is built on the Hermes agent framework and wires in MCP servers for platform control and GKE's hosted MCP endpoint, so the agent speaks to your clusters through structured tools rather than raw shell access.
 
@@ -96,7 +97,7 @@ For end-to-end scenarios from trigger to pull request (a post-merge verified dis
 
 ## 🧰 Capabilities
 
-The Platform Agent runs these audits on a schedule and posts each report to chat. Each skill is a procedure that the Platform Agent or a Cluster Agent loads when a request or an audit needs it. The [skill catalog](https://kubeagents.dev/skills/) describes each skill, and the [cron job reference](https://kubeagents.dev/reference/cron-jobs/) lists every scheduled job.
+The Platform Agent runs these audits on a schedule (alongside 15 scheduled capability-pack jobs) and posts each report to chat. Each skill is a procedure that the Platform Agent or a Cluster Agent loads when a request or an audit needs it. The [skill catalog](https://kubeagents.dev/skills/) describes each skill, and the [cron job reference](https://kubeagents.dev/reference/cron-jobs/) lists every scheduled job.
 
 <!-- BEGIN GENERATED: capabilities -->
 <!-- Regenerate with: make docs-generate -- do not edit by hand. -->

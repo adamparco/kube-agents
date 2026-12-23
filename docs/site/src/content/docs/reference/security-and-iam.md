@@ -89,6 +89,8 @@ The default **read-only** set binds read roles, with one qualification under the
 - `roles/compute.viewer` — read-only compute, reservations, machine types, and quota advice. The readiness report's `lb-connection-draining`, `orphan-node-objects`, and `surge-capacity` rules read backend services, instances, and regional quotas with it (saying `unknown` when absent). The `security-patch-orchestrator` surge-quota check reads regional quotas and managed instance group sizes with it (`checks_unevaluated` when absent). Its `serviceusage.quotas.get` also reads the per-family CPU quota limits of N4, C4 and the other machine families `gcloud compute regions describe` doesn't list, through Service Usage. The credential broker holds that read, `gcloud alpha services quota list`, to `--service=compute.googleapis.com` and one `--consumer=projects/<project-id>`, refusing other services and folder or organization consumers. A profile task may run it only with one `projects/<project-id>` naming its task's project; it has no location filter and returns every region's limits.
 - `roles/monitoring.viewer`, `roles/logging.viewer` — read-only metrics and logs.
 - `roles/gkehub.viewer` — read-only fleet membership and rollout sequencing (`gkehub.rolloutSequences.list`), for the readiness report's rollout-sequence precheck, which lists the fleet host project's RolloutSequences.
+- `roles/gkebackup.viewer`: read-only Backup for GKE plans, backups, restore plans, and restores (`gkebackup.googleapis.com`), used by the `backup-dr-readiness` capability pack through the credential broker's relay.
+- `roles/containeranalysis.occurrences.viewer`: read-only Container Analysis vulnerability occurrences (`containeranalysis.googleapis.com`), used by the `cve-advisory-triage` capability pack through the credential broker's relay.
 - `roles/recommender.viewer` — read-only Cloud Recommender recommendations and insights (`recommender.*.list` on `recommender.googleapis.com`), used for corroborating evidence in the cost and upgrade-readiness audits, the standalone upgrade-readiness report, and the cost audit's informational uncovered-recommendations list. The credential broker holds `gcloud recommender recommendations list` to the five cost and GKE diagnosis recommenders (`google.compute.instance.MachineTypeRecommender`, `google.compute.instance.IdleResourceRecommender`, `google.compute.disk.IdleResourceRecommender`, `google.compute.address.IdleResourceRecommender`, and `google.container.DiagnosisRecommender`) and `gcloud recommender insights list` to `google.container.DiagnosisInsight`, refusing every other recommender and insight type. Projects without this grant degrade cleanly into collector `notes` rather than failing or skipping the audit.
 - `roles/cloudtrace.user` — trace reads (`cloudtrace.traces.get` and `.list`), for the observability skill's trace helpers through the credential broker's relay. Google's Trace User role also carries create, delete and update on Trace-console objects, analysis-report tasks and trace scopes, and no predefined Trace role grants the two reads without them, so a narrower grant is a custom role of your own.
   - The sandbox's route to Google is the broker. It forwards a relayed Trace read as a `GET` only, its one relayed `POST` is a Cloud Logging read, and its `gcloud` allowlist carries no `trace` command, so nothing the model's code sends through it uses those permissions.
@@ -471,11 +473,12 @@ A session pod writes its own `state.db` and `agent.log` to an `emptyDir` that li
       --member="serviceAccount:${GSA_EMAIL}" --role="${role}"
   done
 
-  # Add the read-only roles -- all twelve, not just the three removed above.
+  # Add the read-only roles -- all fourteen, not just the three removed above.
   # add-iam-policy-binding is idempotent, so naming one the GSA already holds
   # costs nothing.
   for role in roles/container.clusterViewer roles/container.viewer roles/compute.viewer \
-    roles/monitoring.viewer roles/logging.viewer roles/gkehub.viewer roles/recommender.viewer \
+    roles/monitoring.viewer roles/logging.viewer roles/gkehub.viewer roles/gkebackup.viewer \
+    roles/containeranalysis.occurrences.viewer roles/recommender.viewer \
     roles/cloudtrace.user roles/iam.serviceAccountUser roles/iam.securityReviewer \
     roles/mcp.toolUser roles/serviceusage.serviceUsageConsumer; do
     gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
@@ -483,7 +486,7 @@ A session pod writes its own `state.db` and `agent.log` to an `emptyDir` that li
   done
   ```
 
-  The twelve are `local.read_only_roles` in `terraform/examples/full-install/main.tf`.
+  The fourteen are `local.read_only_roles` in `terraform/examples/full-install/main.tf`.
 
 The Kubernetes RBAC above is already read-only in every mode, so no cluster-side change is needed. Neither is the GitOps path affected: the agent proposes pull requests under every permission set, because what makes it propose rather than apply is Kubernetes RBAC, not the IAM set.
 
