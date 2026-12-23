@@ -8,13 +8,17 @@ integrity digest (``packet_sha256``).
 from __future__ import annotations
 
 import hmac
-from typing import Any
+import re
+from typing import Any, Sequence
 
 from . import schema
 
 PACKET_DIGEST_KEY = "packet_sha256"
 CONTENT_DIGEST_KEY = "run_content_sha256"
+REPORT_DIGEST_KEY = "report_sha256"
+EVIDENCE_DIGEST_KEY = "evidence_sha256"
 GENERATED_AT_KEY = "generated_at"
+BACKTICK_RUN_RE = re.compile(r"`+")
 MODELED_NOTE = "Pre-verification estimate; never merged with verified savings."
 VERIFIED_NOTE = "Post-verification realized impact; never merged with modeled savings."
 
@@ -32,12 +36,32 @@ def compute_content_sha256(packet: dict[str, Any]) -> str:
     return schema.sha256_hex(schema.canonical_json(body))
 
 
+def compute_report_sha256(summary: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a value summary payload."""
+    excluded = {REPORT_DIGEST_KEY, GENERATED_AT_KEY}
+    body = {key: value for key, value in summary.items() if key not in excluded}
+    return schema.sha256_hex(schema.canonical_json(body))
+
+
+def compute_evidence_digest(entries: Sequence[Any]) -> str:
+    """Compute a deterministic SHA-256 digest over ordered evidence items."""
+    return schema.sha256_hex(schema.canonical_json(list(entries)))
+
+
+def markdown_code_fence(text: str, lang: str = "") -> str:
+    """Wrap ``text`` in a backtick fence longer than any run contained in ``text``."""
+    longest = max((len(match.group(0)) for match in BACKTICK_RUN_RE.finditer(text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    safe_body = text.replace("</details>", "<\\/details>").replace("</DETAILS>", "<\\/DETAILS>")
+    return f"{fence}{lang}\n{safe_body}\n{fence}"
+
+
 def build_evidence_packet(
     record: dict[str, Any],
     *,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
-    """Build a signed-by-digest evidence packet from a validated outcome record."""
+    """Build a digest-verified evidence packet from a validated outcome record."""
     normalized = schema.validate_and_normalize_outcome(record)
     stamp = (
         schema.normalize_timestamp(generated_at, "generated_at")
@@ -118,7 +142,7 @@ def build_evidence_packet(
 
 
 def verify_packet_reason(packet: Any) -> tuple[bool, str]:
-    """Verify ``packet_sha256`` and return ``(ok, reason)``."""
+    """Verify ``packet_sha256`` (and ``run_content_sha256`` if present)."""
     if not isinstance(packet, dict):
         return False, "packet must be a JSON object"
     if packet.get("schema") != schema.EVIDENCE_SCHEMA:
@@ -126,9 +150,22 @@ def verify_packet_reason(packet: Any) -> tuple[bool, str]:
     provided = packet.get(PACKET_DIGEST_KEY)
     if not isinstance(provided, str) or not schema.SHA256_HEX_RE.match(provided):
         return False, "packet_sha256 is missing or malformed"
-    expected = compute_packet_sha256(packet)
+    try:
+        expected = compute_packet_sha256(packet)
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        return False, f"packet is not JSON-serializable: {exc}"
     if not hmac.compare_digest(expected.encode("ascii"), provided.encode("ascii")):
         return False, "packet_sha256 mismatch"
+    if CONTENT_DIGEST_KEY in packet:
+        provided_content = packet.get(CONTENT_DIGEST_KEY)
+        if not isinstance(provided_content, str) or not schema.SHA256_HEX_RE.match(provided_content):
+            return False, "run_content_sha256 is malformed"
+        try:
+            expected_content = compute_content_sha256(packet)
+        except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+            return False, f"packet content is not JSON-serializable: {exc}"
+        if not hmac.compare_digest(expected_content.encode("ascii"), provided_content.encode("ascii")):
+            return False, "run_content_sha256 mismatch"
     return True, "ok"
 
 
@@ -252,7 +289,7 @@ def format_evidence_markdown(packet: dict[str, Any]) -> str:
                 ]
             )
             if receipt["excerpt"]:
-                receipt_lines.extend(["", "```text", receipt["excerpt"], "```"])
+                receipt_lines.extend(["", markdown_code_fence(receipt["excerpt"], "text")])
             receipt_lines.append("")
 
     integrity_lines = [f"- `{PACKET_DIGEST_KEY}`: `{packet[PACKET_DIGEST_KEY]}`"]

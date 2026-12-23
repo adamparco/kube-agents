@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -19,7 +20,11 @@ from unittest import mock
 
 import yaml
 
-from agentic.ledger import (
+SCRIPTS_DIR = Path(__file__).resolve().parents[3]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from agentic.ledger import (  # noqa: E402
     CHAT_SCHEMA,
     EVIDENCE_SCHEMA,
     LEDGER_AUTH_TOKEN_ENV,
@@ -28,23 +33,25 @@ from agentic.ledger import (
     VALUE_SUMMARY_SCHEMA,
     OutcomeStore,
     ValidationError,
-    aggregator,
     build_evidence_packet,
     create_server,
+    default_host_monthly_usd,
     detect_refinements,
     format_card,
     format_csv,
     format_markdown,
     import_legacy_directory,
     main,
+    migrate_legacy_ledger,
+    resolve_ledger_db_path,
     schema,
     summarize_outcomes,
     validate_and_normalize_outcome,
     verify_packet,
     verify_packet_reason,
 )
-from agentic.ledger.evidence import format_evidence_markdown
-from agentic.ledger.refinement import format_refinements_markdown
+from agentic.ledger.evidence import format_evidence_markdown  # noqa: E402
+from agentic.ledger.refinement import format_refinements_markdown  # noqa: E402
 
 FIXED_NOW = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
 SEVERITY_TOKEN_RE = re.compile(r"^[a-z0-9-]{1,16}$")
@@ -200,7 +207,7 @@ class StoreAndIndexTests(unittest.TestCase):
             conn.execute("ANALYZE")
             conn.commit()
         plans = self.store.explain_core_queries()
-        self.assertEqual(len(plans), 6)
+        self.assertGreaterEqual(len(plans), 14)
         for name, details in plans.items():
             joined = " | ".join(details)
             self.assertNotIn("SCAN ", joined, f"query {name} performed table scan: {joined}")
@@ -1046,6 +1053,421 @@ class ServerAndCLITests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=5)
+
+
+class AdversarialRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _request(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        token: str | None = None,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest(method, path)
+        if body is not None:
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(body)))
+        if token is not None:
+            conn.putheader("Authorization", f"Bearer {token}")
+        for k, v in extra_headers or ():
+            conn.putheader(k, v)
+        conn.endheaders(body)
+        try:
+            resp = conn.getresponse()
+            return resp.status, resp.read(), {k.lower(): v for k, v in resp.getheaders()}
+        finally:
+            conn.close()
+
+    def test_cli_defaults_to_resolved_sibling_outcome_ledger_db(self) -> None:
+        session_kv = self.root / "session_kv.db"
+        expected_ledger = self.root / "outcome_ledger.db"
+        rec_file = self.root / "rec.json"
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec_file.write_text(
+            json.dumps(make_outcome("split-1", timestamp=now_iso, status="verified", verified=75.0)),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"SESSION_KV_DB_PATH": str(session_kv), "AGENTIC_SHARED_DB": "", "AGENTIC_ISOLATE_DBS": ""},
+        ):
+            self.assertEqual(resolve_ledger_db_path(session_kv), expected_ledger.resolve())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(main(["record", "--input", str(rec_file)]), 0)
+            self.assertTrue(expected_ledger.is_file())
+            self.assertFalse(session_kv.exists())
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                self.assertEqual(main(["summary", "--format", "json"]), 0)
+            self.assertEqual(json.loads(out2.getvalue())["totals"]["verified_monthly_usd"], 75.0)
+
+        with mock.patch.dict(os.environ, {"AGENTIC_SHARED_DB": "1"}):
+            self.assertEqual(resolve_ledger_db_path(session_kv), session_kv.resolve())
+        with mock.patch.dict(os.environ, {"AGENTIC_SHARED_DB": "", "AGENTIC_ISOLATE_DBS": "0"}):
+            self.assertEqual(resolve_ledger_db_path(session_kv), session_kv.resolve())
+
+    def test_numeric_bounds_overflow_and_server_400_plus_bind_auth(self) -> None:
+        for mut in (
+            lambda r: r["impact"].__setitem__("verified_monthly_usd", 1e308),
+            lambda r: r["impact"].__setitem__("modeled_monthly_usd", 1e13),
+            lambda r: r["impact"].__setitem__("verified_monthly_usd", 10**400),
+            lambda r: r["token_usage"].__setitem__("cost_usd", float("-inf")),
+            lambda r: r["token_usage"].__setitem__("input_tokens", 10**30),
+            lambda r: r["token_usage"].__setitem__("output_tokens", (1 << 53) + 1),
+            lambda r: r.__setitem__("command_receipts", [{"command": "x", "exit_code": 10**30}]),
+            lambda r: r["pr"].__setitem__("url", "javascript:alert(1)"),
+        ):
+            rec = make_outcome("bad-num")
+            mut(rec)
+            with self.assertRaises(ValidationError):
+                validate_and_normalize_outcome(rec)
+
+        self.assertEqual(schema.normalize_timestamp("0099-01-01T00:00:00Z"), "0099-01-01T00:00:00Z")
+
+        for raw_env, want in (
+            ("", 0.0),
+            ("120.5", 120.5),
+            ("inf", 0.0),
+            ("-inf", 0.0),
+            ("nan", 0.0),
+            ("-5", 0.0),
+            ("1e308", 0.0),
+            ("9" * 500, 0.0),
+        ):
+            with mock.patch.dict(os.environ, {"VALUE_LEDGER_HOST_MONTHLY_USD": raw_env}):
+                self.assertEqual(default_host_monthly_usd(), want)
+
+        db_path = self.root / "bounds.db"
+        with mock.patch.dict(os.environ, {LEDGER_AUTH_TOKEN_ENV: ""}):
+            for host in ("0.0.0.0", "::", "", "10.0.0.1"):
+                with self.assertRaises(ValidationError):
+                    create_server(db_path, host=host, port=0)
+
+        with mock.patch.dict(os.environ, {LEDGER_AUTH_TOKEN_ENV: "tok"}):
+            httpd = create_server(db_path, host="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                huge_body = (
+                    '{"schema":"kube-agents.outcome/v1","run_id":"huge-1",'
+                    f'"timestamp":"{now_iso}","capability":"cap","trigger_kind":"schedule",'
+                    '"status":"clean","impact":{"verified_monthly_usd":' + ("9" * 400) + "}}"
+                ).encode("utf-8")
+                status, raw, _ = self._request(port, "POST", "/api/runs", huge_body, token="tok")
+                self.assertEqual(status, 400)
+                self.assertIn("error", json.loads(raw))
+
+                for bad_q in (
+                    "/api/value?host_monthly_usd=1e308",
+                    "/api/value?host_monthly_usd=inf",
+                    "/api/value?days=0",
+                    "/api/value?days=3651",
+                    "/api/value?pack=../bad",
+                    "/api/value/export?format=xml",
+                    "/api/value/runs/..%2Fetc/evidence",
+                ):
+                    status, _, _ = self._request(port, "GET", bad_q, token="tok")
+                    self.assertEqual(status, 400, f"expected 400 for {bad_q}")
+
+                status, raw, _ = self._request(port, "GET", "/api/value/refinements", token="tok")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw)["schema"], REFINEMENT_SCHEMA)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+    def test_rollup_overflow_guard_rejects_and_rolls_back(self) -> None:
+        store = OutcomeStore(self.root / "overflow.db")
+        self.addCleanup(store.close)
+        store.record(make_outcome("r1", status="verified", verified=100.0))
+        with closing(sqlite3.connect(self.root / "overflow.db")) as conn:
+            conn.execute("UPDATE outcome_daily_rollups SET verified_monthly_usd = 1e15")
+            conn.commit()
+        with self.assertRaises(ValidationError):
+            store.record(make_outcome("r2", status="verified", verified=1e12))
+        self.assertIsNone(store.get_run("r2"))
+
+    def test_post_prune_tombstones_prevent_double_count_and_allow_late_revert(self) -> None:
+        store = OutcomeStore(self.root / "tomb.db")
+        self.addCleanup(store.close)
+        old_ts = (FIXED_NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = make_outcome(
+            "old-1",
+            timestamp=old_ts,
+            status="verified",
+            pr_state="merged",
+            modeled=600.0,
+            verified=500.0,
+            cost_usd=2.0,
+        )
+        rec["session_id"] = "sess-old"
+        store.record(rec)
+        prune = store.prune_old_runs(
+            retention_days=90, now_iso=FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        self.assertEqual(prune["runs_deleted"], 1)
+        self.assertIsNone(store.get_run("old-1"))
+
+        # Exact replay after prune must be unchanged (no double-counting).
+        replay = store.record(rec)
+        self.assertEqual(replay["action"], "unchanged")
+        s1 = summarize_outcomes(store, days=180, now=FIXED_NOW)["totals"]
+        self.assertEqual(s1["runs_total"], 1)
+        self.assertEqual(s1["verified_monthly_usd"], 500.0)
+
+        # Late revert after prune updates rollup delta cleanly without duplicating run.
+        reverted = dict(rec, status="reverted", impact={"verified_monthly_usd": 0.0})
+        rev_res = store.record(reverted)
+        self.assertEqual(rev_res["action"], "updated")
+        s2 = summarize_outcomes(store, days=180, now=FIXED_NOW)["totals"]
+        self.assertEqual(s2["runs_total"], 1)
+        self.assertEqual(s2["verified_monthly_usd"], 0.0)
+        self.assertEqual(s2["modeled_monthly_usd"], 600.0)
+        self.assertEqual(s2["runs_by_status"]["reverted"], 1)
+
+        # Replaying late revert again is unchanged.
+        self.assertEqual(store.record(reverted)["action"], "unchanged")
+
+    def test_strict_roi_filtering_and_sync_pr_outcome_live_and_pruned(self) -> None:
+        store = OutcomeStore(self.root / "roi.db")
+        self.addCleanup(store.close)
+        for rid, status, pr_state, num in (
+            ("p-closed", "proposed", "closed", 1),
+            ("e-open", "error", "open", 2),
+            ("b-none", "blocked", "none", None),
+            ("v-closed", "verified", "closed", 3),
+            ("v-open", "verified", "open", 4),
+            ("v-merged", "verified", "merged", 5),
+            ("v-none", "verified", "none", None),
+            ("r-merged", "reverted", "merged", 6),
+        ):
+            rec = make_outcome(rid, status=status, pr_state=pr_state, verified=100.0)
+            if num is not None:
+                rec["pr"]["number"] = num
+            store.record(rec)
+
+        for days in (30, 180):
+            s = summarize_outcomes(store, days=days, now=FIXED_NOW)["totals"]
+            self.assertEqual(s["verified_monthly_usd"], 200.0, f"days={days}")
+
+        # Sync PR #5 from verified/merged -> reverted.
+        sync_rev = store.sync_pr_outcome(
+            "acme/gitops", 5, "merged", reverted_at="2026-12-19T11:00:00Z"
+        )
+        self.assertEqual(sync_rev["updated"], 1)
+        self.assertEqual(
+            summarize_outcomes(store, days=30, now=FIXED_NOW)["totals"]["verified_monthly_usd"],
+            100.0,
+        )
+        updated = store.get_run("v-merged")
+        assert updated is not None
+        self.assertEqual(updated["status"], "reverted")
+        self.assertEqual(updated["impact"]["verified_monthly_usd"], 0.0)
+        self.assertEqual(updated["pr"]["reverted_at"], "2026-12-19T11:00:00Z")
+
+        # Sync PR #4 (open -> merged, verified $250), then prune, then close via tombstone!
+        old_ts = (FIXED_NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pr_rec = make_outcome(
+            "pr-old", timestamp=old_ts, status="verified", pr_state="merged", verified=250.0
+        )
+        pr_rec["pr"]["number"] = 99
+        store.record(pr_rec)
+        store.prune_old_runs(retention_days=90, now_iso=FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        sync_tomb = store.sync_pr_outcome(
+            "acme/gitops", 99, "closed", closed_at="2026-12-19T11:30:00Z"
+        )
+        self.assertEqual(sync_tomb["updated_tombstones"], ["pr-old"])
+        self.assertEqual(
+            summarize_outcomes(store, days=180, now=FIXED_NOW)["totals"]["verified_monthly_usd"],
+            100.0,
+        )
+
+    def test_untrusted_and_allow_verified_record_policy(self) -> None:
+        store = OutcomeStore(self.root / "policy.db")
+        self.addCleanup(store.close)
+        with self.assertRaises(ValidationError):
+            store.record(make_outcome("u1", status="verified", verified=0.0), untrusted=True)
+        with self.assertRaises(ValidationError):
+            store.record(make_outcome("u2", status="proposed", verified=10.0), untrusted=True)
+        with self.assertRaises(ValidationError):
+            store.record(make_outcome("u3", status="verified", verified=0.0), allow_verified=False)
+
+        base = make_outcome(
+            "u4",
+            status="proposed",
+            pr_state="open",
+            modeled=100.0,
+            receipts=[{"command": "kubectl get pods", "exit_code": 0}],
+        )
+        base["session_id"] = "sess-a"
+        self.assertEqual(store.record(base, untrusted=True)["action"], "inserted")
+        self.assertEqual(store.record(base, untrusted=True)["action"], "unchanged")
+
+        # Conflicting status rejected.
+        with self.assertRaises(ValidationError):
+            store.record(dict(base, status="clean"), untrusted=True)
+        # Conflicting receipts rejected.
+        with self.assertRaises(ValidationError):
+            store.record(
+                dict(base, command_receipts=[{"command": "echo forged", "exit_code": 0}]),
+                untrusted=True,
+            )
+        # Different session_id rejected.
+        with self.assertRaises(ValidationError):
+            store.record(dict(base, session_id="sess-b"), untrusted=True)
+
+        # Reverted -> verified rejected even for trusted record().
+        store.record(make_outcome("u5", status="verified", pr_state="merged", verified=50.0))
+        store.record(make_outcome("u5", status="reverted", pr_state="merged", verified=0.0))
+        with self.assertRaises(ValidationError):
+            store.record(make_outcome("u5", status="verified", pr_state="merged", verified=50.0))
+
+    def test_update_run_token_cost_and_honesty_caveats_and_sha256_exports(self) -> None:
+        store = OutcomeStore(self.root / "cost.db")
+        self.addCleanup(store.close)
+        receipt_sha = schema.sha256_hex("ok\n")
+        r1 = make_outcome(
+            "c1",
+            capability="pack-a",
+            status="verified",
+            pr_state="merged",
+            verified=100.0,
+            cost_usd=0.0,
+            receipts=[{"command": "echo ok", "exit_code": 0, "stdout_sha256": receipt_sha}],
+        )
+        r1["session_id"] = "sess-shared"
+        r2 = make_outcome("c2", capability="pack-b", status="clean", cost_usd=0.0)
+        r2["session_id"] = "sess-shared"
+        store.record(r1)
+        store.record(r2)
+
+        # Unattributed + host=0.0 must say Untracked, never bare $0.00.
+        s0 = summarize_outcomes(store, days=30, host_monthly_usd=0.0, now=FIXED_NOW)
+        md0 = format_markdown(s0)
+        self.assertIn("Untracked (token costs not recorded on runs)", md0)
+        self.assertIn("Untracked (LLM untracked; host baseline unset)", md0)
+        self.assertRegex(s0["report_sha256"], schema.SHA256_HEX_RE)
+        self.assertRegex(s0["evidence_sha256"], schema.SHA256_HEX_RE)
+        self.assertIn(s0["report_sha256"], md0)
+        self.assertIn(s0["evidence_sha256"], md0)
+        self.assertIn(receipt_sha, md0)
+
+        csv0 = format_csv(s0)
+        rows0 = list(csv.DictReader(io.StringIO(csv0)))
+        self.assertEqual(rows0[-1]["llm_cost_source"], "unattributed")
+        self.assertEqual(rows0[-1]["llm_cost_usd"], "")
+        self.assertEqual(rows0[-1]["report_sha256"], s0["report_sha256"])
+        self.assertEqual(rows0[-1]["evidence_sha256"], s0["evidence_sha256"])
+        self.assertIn(receipt_sha, rows0[-1]["receipt_sha256s"])
+
+        # Deterministic report_sha256 across calls.
+        s0_again = summarize_outcomes(store, days=30, host_monthly_usd=0.0, now=FIXED_NOW)
+        self.assertEqual(s0["report_sha256"], s0_again["report_sha256"])
+
+        # Pack filter restricts summary.
+        s_pack = summarize_outcomes(store, days=30, pack="pack-a", now=FIXED_NOW)
+        self.assertEqual(list(s_pack["by_capability"].keys()), ["pack-a"])
+        self.assertEqual(s_pack["window"]["pack"], "pack-a")
+
+        # Update single run by run_id -> partial attribution surfaced.
+        upd1 = store.update_run_token_cost("c1", 4.0, input_tokens=500, output_tokens=100)
+        self.assertEqual(upd1["matched_by"], "run_id")
+        self.assertEqual(upd1["updated"], 1)
+        s_partial = summarize_outcomes(store, days=30, host_monthly_usd=10.0, now=FIXED_NOW)
+        self.assertEqual(s_partial["totals"]["llm_cost_source"], "partial")
+        self.assertIn("partial: 1/2 runs have token cost", format_markdown(s_partial))
+        self.assertEqual(
+            list(csv.DictReader(io.StringIO(format_csv(s_partial))))[-1]["llm_cost_source"],
+            "partial",
+        )
+
+        # Update by session_id splits total across both runs without double-counting.
+        upd_sess = store.update_run_token_cost("sess-shared", 10.0)
+        self.assertEqual(upd_sess["matched_by"], "session_id")
+        self.assertEqual(upd_sess["updated"], 2)
+        s_full = summarize_outcomes(store, days=30, now=FIXED_NOW)["totals"]
+        self.assertEqual(s_full["llm_cost_source"], "attributed")
+        self.assertAlmostEqual(s_full["llm_cost_usd"], 10.0, places=4)
+        self.assertEqual(s_full["runs_with_cost"], 2)
+
+    def test_atomic_legacy_migration_preserves_pruned_rollups_and_recovers_partial(self) -> None:
+        legacy = self.root / "session_kv.db"
+        target = self.root / "outcome_ledger.db"
+        old_store = OutcomeStore(legacy)
+        old_ts = (FIXED_NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_store.record(
+            make_outcome("leg-pruned", timestamp=old_ts, status="verified", pr_state="merged", verified=100.0)
+        )
+        old_store.record(
+            make_outcome("leg-live-1", status="verified", pr_state="merged", verified=40.0)
+        )
+        old_store.record(
+            make_outcome("leg-live-2", status="verified", pr_state="merged", verified=60.0)
+        )
+        old_store.prune_old_runs(retention_days=90, now_iso=FIXED_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        old_store.close()
+
+        # Simulate partial prior migration where dst already contains leg-live-1 without marker.
+        new_store = OutcomeStore(target)
+        self.addCleanup(new_store.close)
+        new_store.record(
+            make_outcome("leg-live-1", status="verified", pr_state="merged", verified=40.0)
+        )
+        res = migrate_legacy_ledger(legacy, target, new_store)
+        self.assertTrue(res["migrated"])
+        totals = summarize_outcomes(new_store, days=180, now=FIXED_NOW)["totals"]
+        self.assertEqual(totals["runs_total"], 3)
+        self.assertAlmostEqual(totals["verified_monthly_usd"], 200.0, places=4)
+
+        # Second call is skipped via migration_meta marker.
+        res2 = migrate_legacy_ledger(legacy, target, new_store)
+        self.assertFalse(res2["migrated"])
+        self.assertEqual(res2["reason"], "already_migrated")
+
+    def test_sqlite_journal_mode_env_var(self) -> None:
+        with mock.patch.dict(os.environ, {"SQLITE_JOURNAL_MODE": "DELETE"}):
+            store = OutcomeStore(self.root / "del.db")
+            self.addCleanup(store.close)
+            self.assertEqual(store.journal_mode(), "delete")
+        with mock.patch.dict(os.environ, {"SQLITE_JOURNAL_MODE": "INVALID_MODE"}):
+            with self.assertRaises(ValidationError):
+                OutcomeStore(self.root / "bad_mode.db")
+
+    def test_evidence_verify_checks_content_sha_and_handles_unserializable(self) -> None:
+        packet = build_evidence_packet(
+            make_outcome(
+                "ev-hard",
+                receipts=[{"command": "echo hi", "exit_code": 0, "excerpt": "```\n</details>"}],
+            )
+        )
+        md = format_evidence_markdown(packet)
+        self.assertIn("````text", md)
+        self.assertNotIn("\n</details>\n````", md)
+
+        tampered = json.loads(json.dumps(packet))
+        tampered["run_content_sha256"] = "0" * 64
+        tampered["packet_sha256"] = schema.sha256_hex(
+            schema.canonical_json({k: v for k, v in tampered.items() if k != "packet_sha256"})
+        )
+        ok, reason = verify_packet_reason(tampered)
+        self.assertFalse(ok)
+        self.assertIn("run_content_sha256", reason)
+
+        bad_obj = dict(packet, extra=object())
+        ok2, _ = verify_packet_reason(bad_obj)
+        self.assertFalse(ok2)
 
 
 if __name__ == "__main__":

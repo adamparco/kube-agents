@@ -206,6 +206,15 @@ func TestIndexHTMLIncludesValueSummaryCard(t *testing.T) {
 		`Verified savings`,
 		`Agent spend`,
 		`fetchValueSummary`,
+		`data-value-days="7"`,
+		`data-value-days="30"`,
+		`data-value-days="90"`,
+		`id="val-export-csv"`,
+		`id="val-export-md"`,
+		`Export CSV`,
+		`Export Markdown`,
+		`/api/value/export?format=csv&amp;days=30`,
+		`/api/value/export?format=markdown&amp;days=30`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("index.html is missing %q", want)
@@ -436,5 +445,262 @@ console.log(JSON.stringify({ spendWithInstall, spendNoInstall, md, longAssistant
 		if !strings.Contains(got["longAssistant"], want) {
 			t.Errorf("longAssistant missing %q: %s", want, got["longAssistant"])
 		}
+	}
+}
+
+func TestHandleValueExportAndEvidenceAndPackCache(t *testing.T) {
+	resetValueCache()
+	t.Cleanup(resetValueCache)
+	t.Setenv(envValueLedgerURL, "")
+	t.Setenv(envValueLedgerFile, "")
+	t.Setenv(envValueLedgerAuthToken, "")
+
+	var summaryHits atomic.Int32
+	var lastPath, lastQuery, lastAuth string
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastQuery = r.URL.RawQuery
+		lastAuth = r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/prefix/api/value":
+			summaryHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"window":{"days":30},"totals":{"runs_total":1}}`))
+		case "/prefix/api/value/export.csv":
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			_, _ = w.Write([]byte("capability,runs_total,report_sha256\nTOTAL,1,abc\n"))
+		case "/prefix/api/value/export.md":
+			w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+			_, _ = w.Write([]byte("# Outcome and Value Summary\nReport SHA-256: `abc`\n"))
+		case "/prefix/api/value/runs/run-123/evidence":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"schema":"kube-agents.evidence/v1","packet_sha256":"abc"}`))
+		case "/prefix/api/value/runs/missing/evidence":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer gw.Close()
+
+	_, s := setupServer(t)
+	s.cfg.HermesURL = gw.URL + "/prefix"
+	h := s.routes()
+
+	// Canonical days (+30, 030, 30) share one cache entry; distinct pack misses cache.
+	for _, q := range []string{"?days=30", "?days=030", "?days=%2B30"} {
+		rec := serve(h, httptest.NewRequest(http.MethodGet, testValueEndpoint+q, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d, want 200", q, rec.Code)
+		}
+	}
+	if got := summaryHits.Load(); got != 1 {
+		t.Fatalf("canonical days hits = %d, want 1", got)
+	}
+	if lastPath != "/prefix/api/value" {
+		t.Fatalf("subpath dropped: got %q", lastPath)
+	}
+
+	recPack := serve(h, httptest.NewRequest(http.MethodGet, testValueEndpoint+"?days=30&pack=pack-a", nil))
+	if recPack.Code != http.StatusOK || summaryHits.Load() != 2 {
+		t.Fatalf("pack-a status=%d hits=%d, want 200 and 2", recPack.Code, summaryHits.Load())
+	}
+	recPackCached := serve(h, httptest.NewRequest(http.MethodGet, testValueEndpoint+"?days=30&pack=pack-a", nil))
+	if recPackCached.Code != http.StatusOK || summaryHits.Load() != 2 {
+		t.Fatalf("pack-a cached status=%d hits=%d, want 200 and 2", recPackCached.Code, summaryHits.Load())
+	}
+	if recBadPack := serve(h, httptest.NewRequest(http.MethodGet, testValueEndpoint+"?pack=../bad", nil)); recBadPack.Code != http.StatusBadRequest {
+		t.Fatalf("bad pack status=%d, want 400", recBadPack.Code)
+	}
+
+	// CSV export.
+	recCSV := serve(h, httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/value/export?format=csv&days=7&pack=pack-a", nil))
+	if recCSV.Code != http.StatusOK {
+		t.Fatalf("csv export status=%d: %s", recCSV.Code, recCSV.Body.String())
+	}
+	if got := recCSV.Header().Get("Content-Disposition"); got != `attachment; filename="kube-agents-value-7d.csv"` {
+		t.Errorf("csv Content-Disposition = %q", got)
+	}
+	if recCSV.Header().Get("X-Content-Type-Options") != "nosniff" || recCSV.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("csv security headers missing: %v", recCSV.Header())
+	}
+	if lastPath != "/prefix/api/value/export.csv" || lastQuery != "days=7&pack=pack-a" || lastAuth != "Bearer "+testKey {
+		t.Errorf("csv upstream mismatch: path=%q query=%q auth=%q", lastPath, lastQuery, lastAuth)
+	}
+
+	// Markdown export.
+	recMD := serve(h, httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/value/export?format=markdown&days=90", nil))
+	if recMD.Code != http.StatusOK {
+		t.Fatalf("md export status=%d: %s", recMD.Code, recMD.Body.String())
+	}
+	if got := recMD.Header().Get("Content-Disposition"); got != `attachment; filename="kube-agents-value-90d.md"` {
+		t.Errorf("md Content-Disposition = %q", got)
+	}
+	if !strings.Contains(recMD.Body.String(), "Report SHA-256") {
+		t.Errorf("md body missing digest: %s", recMD.Body.String())
+	}
+
+	// Bad export params.
+	for _, badURL := range []string{
+		"/api/value/export",
+		"/api/value/export?format=xml",
+		"/api/value/export?format=md",
+		"/api/value/export?format=csv&days=0",
+		"/api/value/export?format=csv&days=9999",
+		"/api/value/export?format=csv&pack=../escape",
+	} {
+		if rec := serve(h, httptest.NewRequest(http.MethodGet, "http://localhost:8080"+badURL, nil)); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d, want 400", badURL, rec.Code)
+		}
+	}
+
+	// Foreign host refused on export and evidence.
+	if rec := serve(h, httptest.NewRequest(http.MethodGet, "http://evil.example/api/value/export?format=csv", nil)); rec.Code != http.StatusForbidden {
+		t.Errorf("foreign export status=%d, want 403", rec.Code)
+	}
+	if rec := serve(h, httptest.NewRequest(http.MethodGet, "http://evil.example/api/value/runs/run-123/evidence", nil)); rec.Code != http.StatusForbidden {
+		t.Errorf("foreign evidence status=%d, want 403", rec.Code)
+	}
+
+	// Evidence proxy.
+	recEv := serve(h, httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/value/runs/run-123/evidence", nil))
+	if recEv.Code != http.StatusOK || !strings.Contains(recEv.Body.String(), "packet_sha256") {
+		t.Fatalf("evidence status=%d body=%s", recEv.Code, recEv.Body.String())
+	}
+	if recMiss := serve(h, httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/value/runs/missing/evidence", nil)); recMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing evidence status=%d, want 404", recMiss.Code)
+	}
+	for _, badEv := range []string{
+		"/api/value/runs/a..b/evidence",
+		"/api/value/runs/%2e%2e/evidence",
+		"/api/value/runs/a%2fb/evidence",
+		"/api/value/runs/run-123/evidence?format=xml",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://localhost:8080"+badEv, nil)
+		if rec := serve(h, req); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status=%d, want 400", badEv, rec.Code)
+		}
+	}
+}
+
+func TestPageValueHonestyAndExportControls(t *testing.T) {
+	script := `
+const nodes = {};
+const makeNode = () => ({
+  textContent: "",
+  dataset: {},
+  hidden: true,
+  href: "",
+  download: "",
+  attrs: {},
+  classes: new Set(),
+  classList: { toggle(name, on) { if (on) this._s.add(name); else this._s.delete(name); }, _s: null },
+  setAttribute(k, v) { this.attrs[k] = v; },
+});
+const $ = id => {
+  if (!nodes[id]) {
+    const n = makeNode();
+    n.classList._s = n.classes;
+    nodes[id] = n;
+  }
+  return nodes[id];
+};
+const setText = (id, text) => { $(id).textContent = text; };
+const formatCount = n => String(n);
+const formatUSD = n => "$" + Number(n || 0).toFixed(2);
+` + pageJS(
+		t,
+		"VALUE_DEFAULT_DAYS", "VALUE_ALLOWED_DAYS", "VALUE_API_PATH",
+		"normalizeValueDays", "valueExportURL", "syncValueControls",
+		"formatInstallUsageLabel", "renderValueSummary",
+	) + `
+// Unattributed with host=0 must display Untracked (not $0.00), and litellm must NOT say "(since install)".
+renderValueSummary({
+  configured: true,
+  window: { days: 7 },
+  totals: {
+    runs_total: 4,
+    findings_fixed: 1,
+    findings_total: 2,
+    modeled_monthly_usd: 50,
+    verified_monthly_usd: 0,
+    llm_cost_usd: 0,
+    llm_cost_source: "unattributed",
+    estimated_host_cost_usd: 0,
+    total_agent_cost_usd: 0,
+    verified_roi_ratio: null,
+  },
+  install_usage: { source: "litellm", spend_usd: 12.5 },
+});
+const unattrZero = {
+  summary: $("val-summary-line").textContent,
+  spend: $("val-spend").textContent,
+  spendSub: $("val-spend-sub").textContent,
+  roiSub: $("val-roi-sub").textContent,
+  csvHref: $("val-export-csv").href,
+  mdHref: $("val-export-md").href,
+  win7Pressed: $("val-win-7").attrs["aria-pressed"],
+  win30Pressed: $("val-win-30").attrs["aria-pressed"],
+};
+
+// Partial attribution must surface tracked run fraction and warning.
+renderValueSummary({
+  configured: true,
+  window: { days: 90 },
+  totals: {
+    runs_total: 10,
+    runs_with_cost: 3,
+    findings_fixed: 5,
+    findings_total: 5,
+    modeled_monthly_usd: 200,
+    verified_monthly_usd: 150,
+    llm_cost_usd: 4.5,
+    llm_cost_source: "partial",
+    estimated_host_cost_usd: 60,
+    total_agent_cost_usd: 64.5,
+    verified_roi_ratio: 6.9767,
+  },
+});
+const partial = {
+  spend: $("val-spend").textContent,
+  spendSub: $("val-spend-sub").textContent,
+  roiSub: $("val-roi-sub").textContent,
+  csvHref: $("val-export-csv").href,
+  mdHref: $("val-export-md").href,
+  warn: $("val-spend-sub").classes.has("warn"),
+};
+
+console.log(JSON.stringify({ unattrZero, partial }));`
+
+	var got struct {
+		UnattrZero map[string]string `json:"unattrZero"`
+		Partial    map[string]any    `json:"partial"`
+	}
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.UnattrZero["spend"] != "Untracked" {
+		t.Errorf("unattrZero.spend = %q, want Untracked", got.UnattrZero["spend"])
+	}
+	if strings.Contains(got.UnattrZero["summary"], "$0.00") && strings.Contains(got.UnattrZero["summary"], "Spend $0.00") {
+		t.Errorf("unattrZero.summary falsely showed Spend $0.00: %q", got.UnattrZero["summary"])
+	}
+	if !strings.Contains(got.UnattrZero["spendSub"], "since LiteLLM restart") || strings.Contains(got.UnattrZero["spendSub"], "since install") {
+		t.Errorf("litellm label wrong: %q", got.UnattrZero["spendSub"])
+	}
+	if got.UnattrZero["csvHref"] != "/api/value/export?format=csv&days=7" || got.UnattrZero["mdHref"] != "/api/value/export?format=markdown&days=7" {
+		t.Errorf("export hrefs for 7d wrong: csv=%q md=%q", got.UnattrZero["csvHref"], got.UnattrZero["mdHref"])
+	}
+	if got.UnattrZero["win7Pressed"] != "true" || got.UnattrZero["win30Pressed"] != "false" {
+		t.Errorf("window aria-pressed wrong: 7=%q 30=%q", got.UnattrZero["win7Pressed"], got.UnattrZero["win30Pressed"])
+	}
+	if !strings.Contains(got.Partial["spend"].(string), "(partial)") || !strings.Contains(got.Partial["spendSub"].(string), "3/10 runs tracked") {
+		t.Errorf("partial display wrong: %+v", got.Partial)
+	}
+	if got.Partial["warn"] != true {
+		t.Errorf("partial spend-sub should have warn class")
+	}
+	if got.Partial["csvHref"] != "/api/value/export?format=csv&days=90" || got.Partial["mdHref"] != "/api/value/export?format=markdown&days=90" {
+		t.Errorf("export hrefs for 90d wrong: %+v", got.Partial)
 	}
 }
