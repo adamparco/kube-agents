@@ -504,7 +504,6 @@ LISTING_NONE_RECORD_TMP_SUFFIX = ".tmp"
 
 # Proactive PR risk-gate sweep: enabled by default; set PR_RISK_GATE_ENABLED=false
 # to disable. Bounds cards filed per tick so a noisy repo cannot flood the board.
-PR_LISTING_AUTO_ABOVE = 50
 PR_RISK_GATE_ENABLED_ENV = "PR_RISK_GATE_ENABLED"
 PR_RISK_GATE_MAX_PER_TICK_ENV = "PR_RISK_GATE_MAX_PER_TICK"
 PR_RISK_GATE_DEFAULT_MAX_PER_TICK = 10
@@ -519,18 +518,13 @@ PR_RISK_GATE_SEEN_TTL_SECONDS = 14 * 24 * 3600
 PR_RISK_GATE_RUN_LIMIT_S = 180.0
 PR_RISK_GATE_LISTING_MAX_AGE_S = 1800.0
 PR_RISK_GATE_JOB = "pr-risk-gate"
-PR_RISK_GATE_RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
 PR_RISK_GATE_SHA_LEN = 12
 PR_RISK_GATE_PUSH_GRACE_SECONDS = 900
 PR_RISK_GATE_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
 LISTING_INCLUDE_EXTERNAL_FIELD = "includeExternal"
-LISTING_MAX_AGE_FIELD = "maxAge"
 LISTING_EXTERNAL_PROPOSALS_FIELD = "externalProposals"
 LISTING_EXTERNAL_TRUNCATED_FIELD = "externalTruncated"
-LISTING_PROPOSALS_FIELD = "proposals"
-LISTING_LOGIN_FIELD = "login"
 LISTING_FAILURES_FIELD = "failures"
-LISTING_REASON_TOO_MANY_OPEN = "too_many_open"
 # No repository's key can be this: a key holds LISTING_KEY_SEPARATOR.
 LISTING_NONE_RECORD_HELD_KEY = "held"
 LISTING_NONE_RECORD_HELD_VALUE = "true"
@@ -3087,6 +3081,12 @@ def sweep_memory_proposals(
                     )
                     if eff_finding:
                         persists_args.extend(["--finding-id", eff_finding])
+                    post_merge_check.sync_value_pr_state(
+                        repo,
+                        pr_num,
+                        "merged",
+                        merged_at=prop.get("mergedAt") or prop.get("merged_at") or prop.get("closed") or None,
+                    )
                     _run_curator_emit(curator_bin, persists_args, rec_id)
                     continue
 
@@ -3139,6 +3139,13 @@ def sweep_memory_proposals(
                     mod_args.extend(["--initial-proposal", mod["initial_proposal"]])
                 if mod.get("rule"):
                     mod_args.extend(["--rule", mod["rule"]])
+                post_merge_check.sync_value_pr_state(
+                    repo,
+                    pr_num,
+                    "merged",
+                    merged_at=prop.get("mergedAt") or prop.get("merged_at") or prop.get("closed") or None,
+                    edited_by_human=True,
+                )
                 _run_curator_emit(curator_bin, mod_args, rec_id)
                 continue
 
@@ -3168,8 +3175,23 @@ def sweep_memory_proposals(
                 finding_id = str(rec.get("finding_id") or prop.get("finding_id") or "").strip()
                 if finding_id:
                     emit_args.extend(["--finding-id", finding_id])
+            post_merge_check.sync_value_pr_state(
+                repo,
+                pr_num,
+                "merged",
+                status="verified" if emit_kind == "resolved-merged" else None,
+                merged_at=prop.get("mergedAt") or prop.get("merged_at") or prop.get("closed") or None,
+                edited_by_human=False,
+            )
             _run_curator_emit(curator_bin, emit_args, rec_id)
         elif state == "closed":
+            if not dry_run:
+                post_merge_check.sync_value_pr_state(
+                    repo,
+                    pr_num,
+                    "closed",
+                    closed_at=prop.get("closedAt") or prop.get("closed_at") or prop.get("closed") or None,
+                )
             if not viewer:
                 sys.stderr.write(
                     f"github_scan_gate: holding closed {repo}#{pr_num} ({rec_id}) — viewer login unknown\n"
@@ -5377,19 +5399,11 @@ def _strip_provider_prefix(raw: str) -> str:
 
 
 def _pr_quota_key(repo: str) -> str:
-    """Group repositories by quota scope: `(host, owner)` on GitHub, `host` elsewhere."""
+    """Group repositories by quota scope via `_pr_sweep_scope`: `host:owner` on GitHub, `host:` elsewhere."""
     cleaned = _strip_provider_prefix(str(repo or "").strip())
-    try:
-        parsed = repo_ref.parse(cleaned)
-        host = (parsed.host or repo_ref.GITHUB_CANONICAL_HOST).lower()
-        path = (parsed.path or "").strip("/")
-    except repo_ref.RepoRefError:
-        host = repo_ref.GITHUB_CANONICAL_HOST
-        path = cleaned.strip("/")
-    if host in repo_ref.GITHUB_HOSTS:
-        owner = path.split("/", 1)[0].lower() if "/" in path else ""
-        return f"{repo_ref.GITHUB_CANONICAL_HOST}:{owner}"
-    return f"{host}:"
+    scope = _pr_sweep_scope(cleaned)
+    host, sep, owner = scope.partition(PR_SCOPE_SEPARATOR)
+    return f"{host}:{owner}" if sep else f"{host}:"
 
 
 def _rotate_after(sorted_items: list[str], after: str | None) -> list[str]:
@@ -5426,13 +5440,15 @@ def _interleave_by_quota(repos: list[str], cursors: dict[str, str]) -> list[tupl
 
 def _repo_host_and_path(raw: str) -> tuple[str, str]:
     cleaned = _strip_provider_prefix(str(raw or "").strip())
-    try:
-        parsed = repo_ref.parse(cleaned)
-        host = (parsed.host or repo_ref.GITHUB_CANONICAL_HOST).lower()
-        path = (parsed.path or "").strip("/").casefold()
-        return host, path
-    except repo_ref.RepoRefError:
-        return repo_ref.GITHUB_CANONICAL_HOST, forge.repository_path(cleaned).strip("/").casefold()
+    parsed = repo_ref.try_parse(cleaned)
+    if parsed is not None and parsed.host:
+        return parsed.host.lower(), (parsed.path or "").strip("/").casefold()
+    split_host, split_path = gitops_workspace.split_host(cleaned)
+    if split_host:
+        return split_host.lower(), split_path.strip("/").casefold()
+    locator = _listing_locator(cleaned)
+    host, _, path = locator.partition(LISTING_KEY_HOST_SEPARATOR)
+    return host.lower(), path.strip("/").casefold()
 
 
 def _index_external_listing(answer: object) -> tuple[dict[str, dict], dict[tuple[str, str], dict], dict[str, dict]]:
@@ -5499,7 +5515,7 @@ def _listing_entry_to_prs(entry: dict) -> tuple[list[forge.PullRequest], set[int
 
 
 def _is_rate_limited_error(error: forge.ForgeError) -> bool:
-    return getattr(error, "reason", "") == PR_RISK_GATE_RATE_LIMITED_CODE
+    return getattr(error, "reason", "") == PR_RATE_LIMITED
 
 
 def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
@@ -5537,6 +5553,34 @@ def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
     )
 
 
+def _push_pr_repo_candidates(repo: str) -> list[str]:
+    """Return candidate repo identifiers (raw, hostless, and lowercased) for push dedup."""
+    raw = str(repo or "").strip()
+    if not raw:
+        return []
+    cleaned = _strip_provider_prefix(raw).rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    variants = [raw, cleaned]
+    parsed = repo_ref.try_parse(cleaned)
+    if parsed is not None and parsed.host and parsed.path:
+        variants.append(parsed.path.strip("/"))
+    else:
+        split_host, split_path = gitops_workspace.split_host(cleaned)
+        if split_host and split_path:
+            variants.append(split_path.strip("/"))
+    out: list[str] = []
+    for item in variants:
+        if not item:
+            continue
+        if item not in out:
+            out.append(item)
+        low = item.lower()
+        if low not in out:
+            out.append(low)
+    return out
+
+
 def _push_pr_review_in_flight(repo: str, pr_number: int | str, head_sha: str) -> bool:
     """Return True when a push webhook already dispatched a review for this SHA recently."""
     db_path = os.environ.get("SESSION_KV_DB_PATH", "").strip()
@@ -5546,15 +5590,16 @@ def _push_pr_review_in_flight(repo: str, pr_number: int | str, head_sha: str) ->
         from agentic.runtime_bridge import has_recent_pr_event
     except Exception:
         return False
-    return bool(
-        has_recent_pr_event(
+    for candidate in _push_pr_repo_candidates(repo):
+        if has_recent_pr_event(
             db_path,
-            repo,
+            candidate,
             pr_number,
             head_sha,
             max_age_seconds=PR_RISK_GATE_PUSH_GRACE_SECONDS,
-        )
-    )
+        ):
+            return True
+    return False
 
 
 def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None) -> SweepResult:
@@ -5588,13 +5633,13 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
 
     listed_entries: dict[str, dict] = {}
     fallback_repos: list[str] = []
-    if len(repos) > PR_LISTING_AUTO_ABOVE:
+    if _pr_listing_wanted(len(repos)):
         try:
             listing_answer = forge.call_install(
                 LISTING_VERB,
                 {
                     LISTING_INCLUDE_EXTERNAL_FIELD: True,
-                    LISTING_MAX_AGE_FIELD: PR_RISK_GATE_LISTING_MAX_AGE_S,
+                    PR_LISTING_MAX_AGE_FIELD: PR_RISK_GATE_LISTING_MAX_AGE_S,
                 },
             )
         except Exception:  # noqa: BLE001 -- fall back to budgeted direct walk when listing unavailable

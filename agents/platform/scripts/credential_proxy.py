@@ -2256,6 +2256,8 @@ RULE_VCS_WRITE_MODE = "vcs.write-mode"
 # The route the autonomy dial's level is reported on (vcs_broker.set_dial_level).
 DIAL_PATH = "/v1/dial"
 DIAL_MAX_REQUEST_BYTES = 1024
+# The exact VCS verb route for emergency auto-merge mark revocation.
+REVOKE_AUTO_MARKS_PATH = f"/v1/vcs/{vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB}"
 # The route the agent pod reports per-(repo, kind) post-merge track-record counts on.
 TRACK_RECORD_PATH = "/v1/track-record"
 TRACK_RECORD_MAX_REQUEST_BYTES = 256 * 1024
@@ -2275,12 +2277,38 @@ LOG_MSEC_FORMAT = "%s.%03dZ"
 # snapshot and cluster profile identities from the data volume, plus local
 # k8s-event-watcher readiness from its metrics port on loopback.
 AGENT_API_SCOPE_PATH = "/api/scope"
+AGENT_API_VALUE_PREFIX = "/api/value"
 AGENT_API_VALUE_PATHS = frozenset(
-    {"/api/value", "/api/value/export.csv", "/api/value/export.md", "/api/value/refinements"}
+    {"/api/value", "/api/value/export", "/api/value/export.csv", "/api/value/export.md", "/api/value/refinements"}
 )
+AGENT_API_VALUE_RUNS_PREFIX = "/api/value/runs/"
+AGENT_API_VALUE_EVIDENCE_SUFFIX = "/evidence"
+AGENT_API_VALUE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}\Z")
+_AGENT_API_ENCODED_TRAVERSAL_TOKENS = ("%2f", "%5c", "%2e", "%00")
+AGENT_API_LOOPBACK_VALUE_PREFIX = "/v1/value"
 AGENT_API_SIGNALS_PREFIX = "/v1/signals/"
 AGENT_API_SIGNALS_STATS_PATH = "/v1/signals/stats"
 AGENT_API_SIGNAL_SOURCE_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+# Mirrored from agentic.runtime_bridge.ALLOWED_SIGNAL_AUTH_HEADERS so the proxy
+# forwards only verified webhook signature/timestamp headers without importing
+# agentic at startup; pinned equal by test_credential_proxy_api.py.
+AGENT_API_ALLOWED_SIGNAL_AUTH_HEADERS = frozenset(
+    {
+        "X-Hub-Signature-256",
+        "X-Gitlab-Token",
+        "X-PagerDuty-Signature",
+        "X-Grafana-Signature",
+        "X-Grafana-Alerting-Signature",
+        "X-Grafana-Alerting-Timestamp",
+        "X-Signature-256",
+        "X-Signature-Timestamp",
+        "X-Webhook-Timestamp",
+        "X-Signal-Authorization",
+    }
+)
+_AGENT_API_SIGNAL_AUTH_HEADER_CANONICAL = {
+    name.lower(): name for name in AGENT_API_ALLOWED_SIGNAL_AUTH_HEADERS
+}
 AGENT_API_SESSION_KV_HOST = "127.0.0.1"
 AGENT_API_SESSION_KV_PORT = 8699
 AGENT_API_SESSION_KV_KEY_ENV = "SESSION_KV_API_KEY"
@@ -3435,8 +3463,9 @@ CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
 CALLER_ROLE_SESSION_KV = "session-kv"
 # What the session-kv role reaches: these exact paths, by this method
 # (_role_permits).
-SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})
+SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, REVOKE_AUTO_MARKS_PATH})
 SESSION_KV_ROLE_METHOD = "POST"
+SESSION_KV_VCS_VERBS = frozenset({vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB})
 # The roles that may send those two reports: the chat role, whose token Session
 # KV sends while the operator renders no token of its own audience, and the
 # session-kv role. ROUTE_ROLES and the two handlers' own checks read this.
@@ -3663,6 +3692,8 @@ def executable_refusal_message(role: str, executable: str) -> str:
 # and `branch-delete`. None of them is a step of putting a change up, and a
 # permit that names one action does not stretch to the rest.
 ROLE_VCS_VERBS: dict[str, frozenset[str]] = {
+    CALLER_ROLE_CHAT: SESSION_KV_VCS_VERBS,
+    CALLER_ROLE_SESSION_KV: SESSION_KV_VCS_VERBS,
     CALLER_ROLE_MCP: frozenset({"proposal-view"}),
     CALLER_ROLE_CURATOR: frozenset({"snapshot"}),
     CALLER_ROLE_PROFILE: frozenset(
@@ -3711,8 +3742,11 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
 
     ``verb`` is the dispatcher's normalised spelling (underscores folded into
     hyphens); anything else is compared as given and so refused for a narrowed
-    role.
+    role. Emergency revocation verbs (``SESSION_KV_VCS_VERBS``) are limited to
+    ``SESSION_KV_REPORT_ROLES`` (plus the roleless private-socket principal).
     """
+    if verb in SESSION_KV_VCS_VERBS:
+        return role == "" or role in SESSION_KV_REPORT_ROLES
     narrowed = ROLE_VCS_VERBS.get(role)
     return narrowed is None or verb in narrowed
 
@@ -4869,6 +4903,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # subscription sets, and the prefix is what this table keys the role on.
     (watcher_policy.PLATFORM_PUBSUB_PREFIX, (CALLER_ROLE_CHAT,)),
     ("/v1/github/", (CALLER_ROLE_SHELL,)),
+    # Emergency killswitch mark revocation sits ahead of /v1/vcs/ and matches
+    # the exact path alone so the same chat / session-kv credential that pauses
+    # the dial on DIAL_PATH can revoke auto-merge marks without reaching any
+    # other VCS verb, while shell/mcp/profile/curator cannot invoke it.
+    (REVOKE_AUTO_MARKS_PATH, SESSION_KV_REPORT_ROLES),
     # The MCP and curator pods reach this family and no other; the profile role
     # reaches it beside the exec route. Which verbs within it is ROLE_VCS_VERBS's
     # to say, and for a profile caller the task credential's, checked in
@@ -4897,6 +4936,7 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # listed counts as other_failed.
 BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     "/v1/exec": BROKER_FAILURE_EXEC_FAILED,
+    REVOKE_AUTO_MARKS_PATH: BROKER_FAILURE_VCS_FAILED,
     "/v1/vcs": BROKER_FAILURE_VCS_FAILED,
     "/v1/forge": BROKER_FAILURE_FORGE_REFRESH_FAILED,
     # The legacy name of the forge refresh route, served for one release of
@@ -5023,6 +5063,8 @@ def _route_matches(path: str, prefix: str) -> bool:
 
     _validate_route_roles' shadowing check stays a plain prefix test: it is the
     stricter of the two, so an entry it passes is reachable under either."""
+    if prefix == REVOKE_AUTO_MARKS_PATH:
+        return path == prefix
     if prefix == AUDIT_REPORTS_PREFIX:
         return path == prefix or path.startswith(prefix + "/")
     if prefix == FINDINGS_PREFIX:
@@ -12439,12 +12481,16 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _proxy(self) -> None:
         supplied = self.headers.get("Authorization", "")
         expected = f"Bearer {self.external_key}"
-        if not hmac.compare_digest(supplied, expected):
+        if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
             self._drain_request_body()
             self.send_error(HTTPStatus.UNAUTHORIZED)
             return
         parsed_url = urllib.parse.urlsplit(self.path)
         req_path = parsed_url.path
+        if req_path == AGENT_API_LOOPBACK_VALUE_PREFIX or req_path.startswith(AGENT_API_LOOPBACK_VALUE_PREFIX + "/"):
+            self._drain_request_body()
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
         if self.command == "GET" and req_path == AGENT_API_SCOPE_PATH:
             self._drain_request_body()
             self._handle_scope()
@@ -12452,6 +12498,29 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.command == "GET" and req_path in AGENT_API_VALUE_PATHS:
             self._drain_request_body()
             self._proxy_session_kv("/v1" + req_path[len("/api") :], parsed_url.query, None)
+            return
+        if req_path.startswith(AGENT_API_VALUE_RUNS_PREFIX) and req_path.endswith(AGENT_API_VALUE_EVIDENCE_SUFFIX):
+            self._drain_request_body()
+            if self.command != "GET":
+                self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+                return
+            raw_run_id = req_path[len(AGENT_API_VALUE_RUNS_PREFIX) : -len(AGENT_API_VALUE_EVIDENCE_SUFFIX)]
+            lower_path = req_path.lower()
+            if (
+                len(req_path) <= len(AGENT_API_VALUE_RUNS_PREFIX) + len(AGENT_API_VALUE_EVIDENCE_SUFFIX)
+                or any(token in lower_path for token in _AGENT_API_ENCODED_TRAVERSAL_TOKENS)
+                or ".." in raw_run_id
+                or not AGENT_API_VALUE_RUN_ID_RE.fullmatch(raw_run_id)
+            ):
+                self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            self._proxy_session_kv(f"/v1/value/runs/{raw_run_id}/evidence", parsed_url.query, None)
+            return
+        if req_path == AGENT_API_VALUE_PREFIX or req_path.startswith(AGENT_API_VALUE_PREFIX + "/"):
+            self._drain_request_body()
+            self.send_error(
+                HTTPStatus.METHOD_NOT_ALLOWED if req_path in AGENT_API_VALUE_PATHS else HTTPStatus.NOT_FOUND
+            )
             return
         if self.command == "GET" and req_path == AGENT_API_SIGNALS_STATS_PATH:
             self._drain_request_body()
@@ -12487,7 +12556,18 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
-            self._proxy_session_kv(f"/v1/signals/{source}", "", sig_body)
+            forwarded_headers: dict[str, str] = {}
+            for raw_name, raw_value in self.headers.items():
+                canonical = _AGENT_API_SIGNAL_AUTH_HEADER_CANONICAL.get(raw_name.lower())
+                if canonical is None:
+                    continue
+                clean_value = self._sanitize_header(raw_value)
+                if canonical in forwarded_headers:
+                    forwarded_headers[canonical] = f"{forwarded_headers[canonical]}, {clean_value}"
+                else:
+                    forwarded_headers[canonical] = clean_value
+            # Query parameters (including snapshot_only) and X-Snapshot-Only are stripped from :8642.
+            self._proxy_session_kv(f"/v1/signals/{source}", "", sig_body, extra_headers=forwarded_headers)
             return
         # The bridge-session refusal runs in two halves. What the request line
         # and headers say on their own (a literal `a2a-*`) is answered before the
@@ -12613,7 +12693,14 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         """Drain the body before a pre-authentication refusal; see drain_request_body."""
         drain_request_body(self, self.max_request_bytes)
 
-    def _proxy_session_kv(self, path: str, query: str, body: bytes | None) -> None:
+    def _proxy_session_kv(
+        self,
+        path: str,
+        query: str,
+        body: bytes | None,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
         """Forward an allowlisted read-only value or signal route to loopback Session KV."""
         kv_key = os.getenv(AGENT_API_SESSION_KV_KEY_ENV, "").strip()
         if not kv_key:
@@ -12631,6 +12718,20 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if body is not None:
             headers["Content-Type"] = "application/json"
             headers["Content-Length"] = str(len(body))
+        if extra_headers:
+            reserved = {
+                "authorization",
+                "accept",
+                "connection",
+                "content-type",
+                "content-length",
+                "host",
+                "x-snapshot-only",
+            }
+            for name, value in extra_headers.items():
+                if name.lower() in reserved:
+                    continue
+                headers[self._sanitize_header(name)] = self._sanitize_header(value)
         conn = http.client.HTTPConnection(self.session_kv_host, self.session_kv_port, timeout=15)
         try:
             conn.request(self.command, target, body=body, headers=headers)
@@ -30667,7 +30768,7 @@ def load_pinned_bases(
         raise refuse(f"cannot read it ({exc})") from exc
     if expected:
         found = hashlib.sha256(data).hexdigest()
-        if not hmac.compare_digest(found, expected):
+        if not hmac.compare_digest(found.encode("utf-8"), expected.encode("utf-8")):
             raise refuse(
                 f"its SHA-256 is {found[:PINNED_BASES_DIGEST_SHOWN]}... and "
                 f"{ENV_PINNED_BASES_DIGEST} names {expected[:PINNED_BASES_DIGEST_SHOWN]}...; "

@@ -1871,8 +1871,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-session-kv-route-list-gains-the-chat-api",
         "agents/platform/scripts/credential_proxy.py",
-        ('SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})\n',
-         'SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, "/v1/chat/api"})\n'),
+        ('SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, REVOKE_AUTO_MARKS_PATH})\n',
+         'SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH, REVOKE_AUTO_MARKS_PATH, "/v1/chat/api"})\n'),
         "test_A3_the_session_kv_role_reaches_its_two_reports_alone",
         "add the chat API passthrough to the role's own route list, for a "
         "report card that Session KV could post -- the list is the two routes "

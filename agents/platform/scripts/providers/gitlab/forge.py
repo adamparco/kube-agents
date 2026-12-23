@@ -276,6 +276,10 @@ class GitLabForge(Forge):
     acknowledges = True
     labels = True
     commit_statuses = True
+    # GitLab counts `pending` external statuses as a running pipeline, blocking
+    # human merges when "Pipelines must succeed" is enabled; `canceled` revokes
+    # eligibility without leaving a perpetually pending pipeline.
+    automerge_revoke_state = "canceled"
     # GitLab uses the first of these files that it finds; the broker's
     # CODEOWNERS rule reads each.
     # https://docs.gitlab.com/user/project/codeowners/

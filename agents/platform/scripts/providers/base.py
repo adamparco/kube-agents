@@ -262,9 +262,10 @@ BROKER_VERBS: tuple[str, ...] = (
     "capabilities", "clone", "snapshot", "publish", "identity", "branch-view", "branch-delete",
     "branch-protection", "proposal-claim", "revision-contains", "proposal-practice-label",
     "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
+    "commit-status-get",
     BATCH_VERB,
     "proposal-listing",
-    "clear-automerge-marks",
+    "revoke-auto-marks",
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
@@ -284,9 +285,10 @@ LIBRARY_VERBS: frozenset[str] = frozenset(
         "proposal-risk-label",
         "proposal-reviews",
         "proposal-closer",
+        "commit-status-get",
         BATCH_VERB,
         "proposal-listing",
-        "clear-automerge-marks",
+        "revoke-auto-marks",
     }
 )
 
@@ -716,9 +718,13 @@ class Forge:
     # so a new forge that forgets it refuses a label instead of dropping one.
     labels = False
     # Whether the broker can record and read back SHA-bound commit statuses on
-    # this forge. Broker-internal only: no caller route exposes commit-status
-    # writes or reads.
+    # this forge. Commit-status writes stay broker-internal; `commit-status-get`
+    # exposes read-only lookup for the broker's reserved status contexts only.
     commit_statuses = False
+    # Commit-status state posted when revoking a green auto-merge status.
+    # Forges where `pending` counts as a running pipeline blocking human merges
+    # override this with their non-blocking revoked state.
+    automerge_revoke_state: str = STATUS_PENDING
     # Whether text anyone writes on this forge -- a comment, a description --
     # can set a label there (a `/label` quick action), whatever the broker
     # does to the text it posts itself. Where it
@@ -777,6 +783,14 @@ class Forge:
         `reads_draft_support`.
         """
         return True
+
+    def expand_revision(self, api: Callable, repo: str, proposal: dict[str, Any]) -> dict[str, Any]:
+        """Return `proposal` with an abbreviated `sourceRevision` expanded when supported.
+
+        Forges whose proposal-list endpoint returns shortened commit hashes
+        override this to resolve same-repository revisions to full object IDs.
+        """
+        return proposal
 
     def reach(self, api: Callable) -> tuple[list[str], bool] | None:
         """The repositories this forge's credential can reach, and whether the

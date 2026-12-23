@@ -3128,7 +3128,17 @@ class CollaborationTest(unittest.TestCase):
     def test_propose_verbs_are_writes_that_move_a_branch_or_touch_a_proposal(self):
         self.assertLess(vcs_broker.PROPOSE_VERBS, vcs_broker.WRITE_VERBS)
         self.assertEqual(
-            {"issue-create", "issue-comment", "issue-update", "issue-close", "label-ensure"},
+            {
+                "issue-create",
+                "issue-comment",
+                "issue-update",
+                "issue-close",
+                "label-ensure",
+                # Emergency killswitch revocation stays allowed under writeMode: none
+                # so chat/session-kv can clear marks immediately after pausing the dial;
+                # credential_proxy restricts it to SESSION_KV_REPORT_ROLES alone.
+                vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB,
+            },
             set(vcs_broker.WRITE_VERBS - vcs_broker.PROPOSE_VERBS),
             "a new write verb must be classified for writeMode: none",
         )
@@ -3325,7 +3335,7 @@ class CollaborationTest(unittest.TestCase):
                 self.assertEqual(answer["proposal"]["state"], expected)
 
     def test_proposal_create_sends_the_branches_as_head_and_base(self):
-        broker, recorder = self.broker({"number": 3, "state": "open"})
+        broker, recorder = self.broker({"number": 3, "state": "open", "draft": True})
         broker.proposal_create(
             {
                 "repository": "acme/infra",
@@ -7399,6 +7409,154 @@ class ProposalStateRefusedTest(unittest.TestCase):
         # An adapter that cannot read a state raises with a code that no
         # refusal of the broker has.
         self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
+
+class RevokeAutoMarksAndDraftRegressionTest(unittest.TestCase):
+    def test_verb_renamed_and_revoke_state_comes_from_provider(self):
+        self.assertEqual("revoke-auto-marks", vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB)
+        self.assertIn("revoke-auto-marks", providers.base.BROKER_VERBS)
+        self.assertIn("revoke-auto-marks", providers.base.LIBRARY_VERBS)
+        self.assertNotIn("clear-automerge-marks", providers.base.BROKER_VERBS)
+        self.assertNotIn("clear-automerge-marks", providers.base.LIBRARY_VERBS)
+        self.assertIn("commit-status-get", providers.base.BROKER_VERBS)
+        self.assertIn("commit-status-get", providers.base.LIBRARY_VERBS)
+        self.assertNotIn("commit-status-get", vcs_broker.WRITE_VERBS)
+
+        by_name = {cls.name: cls for cls in providers.AVAILABLE}
+        self.assertEqual("canceled", vcs_broker.automerge_revoke_state(by_name["gitlab"]))
+        self.assertEqual("pending", vcs_broker.automerge_revoke_state(by_name["github"]))
+        fake_gitlab = type("_Fake", (), {"name": "gitlab"})()
+        self.assertEqual("canceled", vcs_broker.automerge_revoke_state(fake_gitlab))
+
+    def test_clear_automerge_marks_validates_execute_and_numbers(self):
+        broker = object.__new__(vcs_broker.VcsBroker)
+        bound = mock.Mock()
+        broker._bind = mock.Mock(return_value=bound)
+        for bad_execute in ("false", "true", 1, 0, None, []):
+            with self.subTest(execute=bad_execute), self.assertRaises(WorkspaceError):
+                broker.clear_automerge_marks({"repository": "acme/infra", "execute": bad_execute})
+        for bad_numbers in ("1", [True], [False], [0], [-2], ["3"], 5):
+            with self.subTest(numbers=bad_numbers), self.assertRaises(WorkspaceError):
+                broker.clear_automerge_marks({"repository": "acme/infra", "numbers": bad_numbers})
+        with self.assertRaises(WorkspaceError):
+            broker.clear_automerge_marks({"repository": "acme/infra", "reason": 123})
+
+    def test_execute_bypasses_listing_cache_and_expands_short_revision(self):
+        full_sha = "d613b799d16e" + "0" * 28
+        short_sha = full_sha[:12]
+        bb_cls = next(cls for cls in providers.AVAILABLE if cls.name == "bitbucket")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        token_file = Path(tmp.name) / "token"
+        token_file.write_text("mock-token\n", encoding="utf-8")
+        bb = bb_cls(str(token_file), ["acme"])
+        calls = []
+
+        def api(method, path, params=None, body=None):
+            calls.append((method, path, body))
+            if method == "GET" and path.endswith("/pullrequests"):
+                return {
+                    "values": [
+                        {
+                            "id": 11,
+                            "title": "fix",
+                            "state": "OPEN",
+                            "author": {"uuid": "{11111111-1111-1111-1111-111111111111}"},
+                            "source": {
+                                "branch": {"name": "platform-agent/fix"},
+                                "repository": {"full_name": "acme/infra"},
+                                "commit": {"hash": short_sha},
+                            },
+                            "destination": {"branch": {"name": "main"}},
+                            "links": {"html": {"href": "https://bitbucket.org/acme/infra/pull-requests/11"}},
+                        }
+                    ]
+                }
+            if method == "GET" and path.endswith(f"/commit/{short_sha}"):
+                return {"hash": full_sha}
+            if method == "GET" and path.endswith(f"/commit/{full_sha}/statuses"):
+                return {
+                    "values": [
+                        {
+                            "state": "SUCCESSFUL",
+                            "key": vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "updated_on": "2026-12-01T00:00:00+00:00",
+                        }
+                    ]
+                }
+            if method == "POST" and f"/commit/{full_sha}/statuses/build" in path:
+                return {"state": "INPROGRESS"}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        empty_listing = mock.Mock()
+        empty_listing.scope.return_value = ("bitbucket.org", "acme/infra")
+        empty_listing.read.return_value = {
+            "repositories": [{"state": "listed", "proposals": [], "login": ""}]
+        }
+        # execute=True bypasses the stale 600s listing cache and expands the 12-char SHA.
+        res = vcs_broker.clear_automerge_marks_for_forge(
+            bb, api, "acme/infra", execute=True, proposal_listing=empty_listing
+        )
+        self.assertFalse(res["skipped_via_listing"])
+        empty_listing.read.assert_not_called()
+        self.assertEqual(1, len(res["statuses_reset"]))
+        self.assertEqual(full_sha, res["statuses_reset"][0]["revision"])
+        self.assertEqual([], res["errors"])
+
+        # Dry-run with externalTruncated=True also must not skip via listing.
+        calls.clear()
+        empty_listing.read.return_value = {
+            "repositories": [{"state": "listed", "proposals": [], "externalTruncated": True}]
+        }
+        dry = vcs_broker.clear_automerge_marks_for_forge(
+            bb, api, "acme/infra", execute=False, proposal_listing=empty_listing
+        )
+        self.assertFalse(dry["skipped_via_listing"])
+        self.assertEqual(1, len(dry["statuses_reset"]))
+
+    def test_commit_status_get_restricts_context_and_validates_revision(self):
+        broker = object.__new__(vcs_broker.VcsBroker)
+        forge = mock.Mock(commit_statuses=True)
+        forge.commit_status_get.return_value = {"status": {"state": "success"}}
+        bound = mock.Mock(forge=forge, api=object(), repo="acme/infra")
+        bound.stamp.side_effect = lambda d: d
+        broker._bind = mock.Mock(return_value=bound)
+        sha = "a" * 40
+        out = broker.commit_status_get(
+            {"repository": "acme/infra", "revision": sha, "context": "kube-agents/auto-merge"}
+        )
+        self.assertEqual({"status": {"state": "success"}}, out)
+        with self.assertRaises(WorkspaceError):
+            broker.commit_status_get(
+                {"repository": "acme/infra", "revision": sha, "context": "ci/other-check"}
+            )
+        with self.assertRaises(WorkspaceError):
+            broker.commit_status_get(
+                {"repository": "acme/infra", "revision": "not-a-sha", "context": "kube-agents/auto-merge"}
+            )
+
+    def test_explicit_draft_true_verified_when_draft_mode_is_off(self):
+        broker = object.__new__(vcs_broker.VcsBroker)
+        broker._auto_label_risk = False
+        broker._track_record_reader = None
+        broker._draft_support_lock = __import__("threading").Lock()
+        broker._draft_support = {}
+        forge = mock.Mock(name="github", hosts=("github.com",), reads_draft_support=False)
+        bound = mock.Mock(forge=forge, api=object(), repo="acme/infra")
+        broker._bind = mock.Mock(return_value=bound)
+        broker._note_opened = mock.Mock()
+        broker._forge_verb = mock.Mock(
+            return_value={"proposal": {"number": 9, "state": "open", "draft": False, "url": "https://github.com/acme/infra/pull/9"}}
+        )
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "off"}), self.assertLogs(
+            vcs_broker.LOGGER, level="WARNING"
+        ):
+            with self.assertRaises(vcs_broker.ProposalOpenedNotDraft) as caught:
+                broker.proposal_create(
+                    {"repository": "acme/infra", "title": "t", "body": "b", "source": "s", "target": "main", "draft": True}
+                )
+        self.assertEqual("DRAFT_NOT_MADE", caught.exception.fields.get("code"))
+        self.assertIs(broker._forge_verb.call_args.kwargs.get("draft_only"), True)
 
 
 if __name__ == "__main__":
