@@ -6742,7 +6742,7 @@
             lastAgentIdx = i;
           if (m.card) recordSpecialistFromCard(m.card);
           m._sid = id;
-          noteMessageActivity(id, m);
+          noteMessageActivity(id, m, true);
         });
         let prevDay = "";
         messages.forEach((m, i) => {
@@ -8848,7 +8848,9 @@
 
       // Records a delegation step (kanban_create) as background work on the
       // session, and a kanban card notification as its completion.
-      function noteDelegations(sessionId, steps) {
+      // Channel transcripts may never receive a completion notification.
+      // A handoff alone is not evidence that work is still running.
+      function noteDelegations(sessionId, steps, channel) {
         (steps || []).forEach((st) => {
           if (!st || !st.delegation || !st.task_id) return;
           const bucket = bgWork[sessionId] || (bgWork[sessionId] = {});
@@ -8857,7 +8859,7 @@
               taskId: st.task_id,
               title: st.task_title || "",
               assignee: st.assignee || "",
-              state: "running",
+              state: channel ? "delegated" : "running",
               since: nowSeconds(),
             };
           }
@@ -8897,14 +8899,14 @@
       }
 
       // A message's skills and delegation steps, as the server sent them.
-      function noteMessageActivity(sessionId, m) {
+      function noteMessageActivity(sessionId, m, channel = false) {
         if (!m) return;
         noteSkills(
           sessionId,
           m.skills || (m.card && m.card.skills) || [],
           typeof m.id === "number" ? `m${m.id}` : undefined,
         );
-        noteDelegations(sessionId, m.steps);
+        noteDelegations(sessionId, m.steps, channel);
         if (m.author === "kanban" && m.card) noteCardOutcome(sessionId, m.card);
       }
 
@@ -8940,7 +8942,9 @@
               ? "finished"
               : state === "blocked"
                 ? "blocked, needs attention"
-                : "working in the background";
+                : state === "delegated"
+                  ? "handed off"
+                  : "working in the background";
           const who =
             d.assignee && d.assignee.replace(/^@/, "") !== "platform"
               ? "@" + d.assignee.replace(/^@/, "")

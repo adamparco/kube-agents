@@ -92,6 +92,11 @@ const (
 	scheduledReportMarker = "[scheduled]"
 	// silentReplyMarker ends a planning turn without posting an answer.
 	silentReplyMarker = "[SILENT]"
+
+	// Channel threads are read-only in the console when chat is enabled.
+	handoffNotice = "Sent to a specialist. No result is shown here. "
+	handoffChat   = "Check the original %s thread."
+	handoffLocal  = "Reply in this thread for an update."
 )
 
 var (
@@ -115,6 +120,9 @@ var (
 	// _agent_query in session_kv_server.py). Every triage prompt opens with
 	// the same sentence, so that title is the line that tells posts apart.
 	cardTitlePattern = regexp.MustCompile("(?m)^- `title`: `([^`\n]+)`")
+
+	// Match only a bare routing acknowledgement, not an answer with details.
+	handoffAckPattern = regexp.MustCompile(`^checking \S+(?: on \S+)?\.$`)
 
 	// Event watcher and kanban notification field patterns.
 	eventResourcePattern  = regexp.MustCompile(`(?m)^-\s+\*{0,2}(?:Resource|Object):\*{0,2}\s*(.+)$`)
@@ -321,9 +329,36 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 		}
 		out.Replies++
 	}
+	if notice := s.channelHandoff(latest); notice != "" {
+		out.Latest = summaryLine(notice)
+	}
 	out.Skills = skills
 	out.Agents = agents
 	return out, true
+}
+
+// channelHandoff describes a final routing turn with no report in this
+// session. A successful delegation alone tells us neither that work is still
+// running nor that it finished. Don't look up the specialist's own session.
+func (s *server) channelHandoff(rows []hermesMessage) string {
+	last := len(rows) - 1
+	if last < 0 || rows[last].Role != roleAssistant || !hasText(rows[last]) {
+		return ""
+	}
+	text := strings.TrimSpace(*rows[last].Content)
+	if !silentReply(text) && !handoffAckPattern.MatchString(text) {
+		return ""
+	}
+	for i := last - 1; i >= 0 && !hasText(rows[i]); i-- {
+		if rows[i].ToolName == nil || delegatedTaskID(rows[i]) == "" {
+			continue
+		}
+		if s.cfg.ChatPlatform != "" {
+			return handoffNotice + fmt.Sprintf(handoffChat, s.cfg.ChatPlatform)
+		}
+		return handoffNotice + handoffLocal
+	}
+	return ""
 }
 
 // stripScheduledMarker removes a leading [scheduled] marker line written by a
@@ -482,6 +517,11 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 			seenUser = true
 		}
 		built := s.buildSessionMessage(kind, sid, firstUser, item.msg)
+		if summaryKinds[kind] && built.ID == out.LatestID {
+			if notice := s.channelHandoff(rows); notice != "" {
+				built.Content = notice
+			}
+		}
 		if len(item.steps) > 0 {
 			built.Steps = item.steps
 		}
