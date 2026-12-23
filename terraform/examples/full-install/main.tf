@@ -46,6 +46,10 @@ locals {
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
     "gkebackup.googleapis.com",
+    # The CVE and security bulletin capability pack reads Container Analysis
+    # vulnerability occurrences through the credential broker's relay on the
+    # occurrences viewer role granted below.
+    "containeranalysis.googleapis.com",
     "developerknowledge.googleapis.com",
   ]
   chat_project               = var.chat_project_id != "" ? var.chat_project_id : var.project_id
@@ -270,6 +274,8 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/gkebackup.viewer",
+    "roles/containeranalysis.occurrences.viewer",
     "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",

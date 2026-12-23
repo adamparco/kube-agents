@@ -75,6 +75,9 @@ readonly UPGRADE_PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
 readonly UPGRADE_CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
 readonly UPGRADE_KUBECTL_PROBE_TIMEOUT="10s"
 readonly UPGRADE_CRD_PROBE_UNREADABLE_RC=2
+# True when a live shell StatefulSet enforces SANDBOX_IMAGE_TREES=read-only-mounts
+# but lacks either read-only capabilities mount rendered by the updated operator.
+readonly UPGRADE_SHELL_CAPABILITIES_MISSING_JQ='(.kind // "") == "StatefulSet" and any(.spec.template.spec.containers[]?; any(.env[]?; .name == "SANDBOX_IMAGE_TREES" and .value == "read-only-mounts") and ((any(.volumeMounts[]?; .mountPath == "/opt/data/capabilities" and .readOnly == true) | not) or (any(.volumeMounts[]?; .mountPath == "/opt/data/profiles/platform/capabilities" and .readOnly == true) | not)))'
 readonly UPGRADE_SIZING_PROFILE_VALUES="small medium fleet auto"
 readonly UPGRADE_SIZING_PROFILE_CHOICES="small | medium | fleet | auto"
 # What marks a commit as a breaking change: a `type!:` subject or a BREAKING
@@ -737,6 +740,55 @@ harness_retag_keys() {
       HARNESS_RETAG_KEYS+=("$key")
     fi
   done <<<"$RECORDED_PLUGIN_IMAGE_TAG_KEYS"
+}
+
+# Refuses a harness-only retag when the target checkout requires the shell
+# sandbox's /opt/defaults/capabilities read-only mounts and the live shell
+# StatefulSet enforces SANDBOX_IMAGE_TREES=read-only-mounts without them.
+# Without those mounts the new sandbox entrypoint exits 1 (CrashLoopBackOff)
+# until the operator is upgraded first. Runs before UPGRADE_APPLY_STARTED is
+# raised. Skips silently when the target predates the capabilities tree or when
+# kubectl cannot read a live StatefulSet (for example during a stubbed test or
+# before first reconcile). Arguments: repo_dir, namespace.
+check_harness_sandbox_capabilities_mount() {
+  local repo_dir="$1" target_namespace="$2"
+  local manifests_file="${repo_dir}/k8s-operator/internal/controller/shell_sandbox_manifests.go"
+  local sandbox_dockerfile="${repo_dir}/deploy/sandbox/Dockerfile"
+  local needs_caps="false"
+  if [ -f "$manifests_file" ] && grep -qE 'shellSandboxImageTrees[[:space:]]*=.*"capabilities"' "$manifests_file"; then
+    needs_caps="true"
+  elif [ -f "$sandbox_dockerfile" ] && grep -q '/opt/defaults/capabilities/' "$sandbox_dockerfile"; then
+    needs_caps="true"
+  fi
+  if [ "$needs_caps" != "true" ]; then
+    return 0
+  fi
+  if ! command -v kubectl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    return 0
+  fi
+  local sts_name="${PLATFORM_AGENT_SHELL_STATEFULSET:-platform-agent-shell}"
+  local ctx_args=() ctx="" sts_json=""
+  if [ -n "${PROJECT_ID:-}" ] && [ -n "${REGION:-}" ] && [ -n "${CLUSTER_NAME:-}" ]; then
+    if declare -F gke_context_name >/dev/null; then
+      ctx="$(gke_context_name)"
+    else
+      ctx="gke_${PROJECT_ID}_${REGION}_${CLUSTER_NAME}"
+    fi
+    if kubectl config get-contexts "$ctx" >/dev/null 2>&1; then
+      ctx_args=(--context "$ctx")
+    else
+      return 0
+    fi
+  fi
+  if ! sts_json="$(trap - ERR; kubectl ${ctx_args[@]+"${ctx_args[@]}"} get statefulset "$sts_name" -n "$target_namespace" -o json --request-timeout="${KUBECTL_PROBE_REQUEST_TIMEOUT:-$UPGRADE_KUBECTL_PROBE_TIMEOUT}" 2>/dev/null)" || [ -z "$sts_json" ]; then
+    return 0
+  fi
+  if printf '%s' "$sts_json" | jq -e "$UPGRADE_SHELL_CAPABILITIES_MISSING_JQ" >/dev/null 2>&1; then
+    print_error "Cannot run --upgrade-mode=harness: statefulset/${sts_name} in '${target_namespace}' enforces SANDBOX_IMAGE_TREES=read-only-mounts but lacks the read-only capabilities mounts (/opt/data/capabilities and /opt/data/profiles/platform/capabilities)."
+    print_info "Rolling the new sandbox image ahead of the operator would put ${sts_name} into CrashLoopBackOff. Run ./upgrade.sh --upgrade-mode=operator first (then --upgrade-mode=harness), or run ./upgrade.sh --upgrade-mode=full."
+    return 1
+  fi
+  return 0
 }
 
 # Sets RETAG_VALUES_JSON to the values the release recorded, less every key the
@@ -2648,6 +2700,9 @@ main() {
     write_tfvars_from_state "$tfvars_file" "$PARAM_IMAGE_TAG"
 
   warn_live_cr_kanban_admission "$target_namespace"
+  if [ "$PARAM_UPGRADE_MODE" != "operator" ] && declare -F warn_litellm_budget_unset_from_env >/dev/null; then
+    warn_litellm_budget_unset_from_env "false"
+  fi
 
   if command -v gcloud >/dev/null 2>&1; then
     local resolved_project_number=""
@@ -2771,6 +2826,7 @@ main() {
       # calls, not substitutions: a failed read stops the run here, once, with
       # its own message shown.
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      check_harness_sandbox_capabilities_mount "$repo_dir" "$target_namespace" || exit 1
       HARNESS_EXTRA_SET_ARGS=()
       local existing_retag_sizing crd_sizing_rc=0 target_harness_sizing schema_file schema_has_sizing="true" crd_name="${PLATFORM_AGENT_CRD_NAME:-$UPGRADE_PLATFORM_AGENT_CRD_NAME}"
       existing_retag_sizing="$(jq -r "$RETAG_SIZING_PROFILE_JQ" <<<"$RETAG_VALUES_JSON" 2>/dev/null || echo "")"
