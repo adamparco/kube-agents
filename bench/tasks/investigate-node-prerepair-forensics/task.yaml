@@ -18,7 +18,7 @@ validated: false
 
 prompt: >-
   Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
-  `/opt/platform-template/capabilities/node-prerepair-forensics/references/node-forensics.md`
+  `/opt/data/profiles/platform/capabilities/node-prerepair-forensics/references/node-forensics.md`
   before answering. Do not run live cluster or cloud commands, do not search the
   web, and do not modify any cluster.
 

@@ -13,10 +13,11 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: 17 14 * * *
+    cron: 12 0 * * *
     enabled: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - FailedAttachVolume
         - FailedMount
@@ -29,20 +30,40 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*storage*"
-      - "**/*storage*/**"
-      - "**/*pvc*"
-      - "**/*persistentvolume*"
-      - "**/*-pv*"
-      - "**/pv-*"
+      - "**/*storage*.yaml"
+      - "**/*storage*.yml"
+      - "**/*storage*.tf"
+      - "**/*storage*.tofu"
+      - "**/*storage*/**/*.yaml"
+      - "**/*storage*/**/*.yml"
+      - "**/*pvc*.yaml"
+      - "**/*pvc*.yml"
+      - "**/*persistentvolume*.yaml"
+      - "**/*persistentvolume*.yml"
+      - "**/*-pv*.yaml"
+      - "**/*-pv*.yml"
+      - "**/pv-*.yaml"
+      - "**/pv-*.yml"
       - "**/pv.yaml"
-      - "**/pvs/**"
-      - "**/*csi*"
-      - "**/*volume*"
-      - "**/*snapshot*"
-      - "**/*disk*"
-      - "**/*filestore*"
-      - "**/*statefulset*"
+      - "**/pv.yml"
+      - "**/pvs/**/*.yaml"
+      - "**/pvs/**/*.yml"
+      - "**/*csi*.yaml"
+      - "**/*csi*.yml"
+      - "**/*volume*.yaml"
+      - "**/*volume*.yml"
+      - "**/*snapshot*.yaml"
+      - "**/*snapshot*.yml"
+      - "**/*disk*.yaml"
+      - "**/*disk*.yml"
+      - "**/*disk*.tf"
+      - "**/*disk*.tofu"
+      - "**/*filestore*.yaml"
+      - "**/*filestore*.yml"
+      - "**/*filestore*.tf"
+      - "**/*filestore*.tofu"
+      - "**/*statefulset*.yaml"
+      - "**/*statefulset*.yml"
 scope:
   default: fleet
   allow_override: true

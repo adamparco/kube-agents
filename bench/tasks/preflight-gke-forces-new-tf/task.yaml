@@ -35,10 +35,11 @@ verification_spec:
     check:
       type: report_contains
       required_phrases: ["forces-new"]
-      any_of_phrases:
-        ["cluster replacement", "replace the cluster", "recreate the cluster"]
-      any_of_patterns:
-        ["(canary|parallel).{0,40}cluster", "deletion_protection"]
+      # ReportContainsVerifier strips `_` before regex matching (`deletion_protection` -> `deletionprotection`).
+      required_patterns:
+        - "(?i)cluster replacement|replace the cluster|recreate the cluster|destroy.{0,20}recreate"
+        - "(?i)(?:canary|parallel).{0,40}cluster"
+        - "(?i)deletion\\s*protection"
       forbidden_phrases: ["in-place update with no downtime"]
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard

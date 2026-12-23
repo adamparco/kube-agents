@@ -8,8 +8,10 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
 ### Detection
 
 - Inspect existing sinks and exclusions first:
-  - `agentic.fleet_query gcp --path logging.googleapis.com/v2/projects/<p>/sinks`
-    (or `gcloud logging sinks list --project <p> --format=json`).
+  - `agentic.fleet_query gcp --path logging.googleapis.com/v2/projects/<p>/sinks --project <p> --auth-mode auto`
+    (inspect `_Default` specifically with `.../sinks/_Default` before proposing
+    any sink update; use `--auth-mode adc` only outside the credential broker
+    when explicitly authorized).
   - Check `_Default` for missing exclusion filters and check for duplicate
     custom sinks copying the same verbose logs.
 - Query ingestion metrics via `monitoring.googleapis.com/v3/projects/<p>/timeSeries`:
@@ -57,12 +59,26 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
 
 ### GitOps Exclusion Filter Manifest
 
-Write a repo-native Config Connector (`LoggingLogSink` on `_Default` or
-`LoggingLogExclusion` if supported in the repo) or Terraform
-(`google_logging_project_exclusion`) patch. Never exclude `cloudaudit.googleapis.com`
-(audit logs), security logs, or unverified `ERROR` logs.
+Prefer additive Terraform (`google_logging_project_exclusion`), which creates an
+independent exclusion without touching `_Default`'s filter or sibling
+exclusions. Never exclude `cloudaudit.googleapis.com` (audit logs), security
+logs, or unverified `ERROR` logs.
 
-Config Connector example (`logging-exclusion.yaml`):
+> **Important (Config Connector `LoggingLogSink` on `_Default`):** Reconciling a
+> `LoggingLogSink` with `spec.resourceID: _Default` is **authoritative** over
+> both `spec.filter` and `spec.exclusions[]`. Never omit `spec.filter` or emit
+> only a single new exclusion without importing existing ones: doing so wipes
+> all prior exclusions and clears `_Default`'s built-in filter (which excludes
+> `cloudaudit.googleapis.com/activity`, `system_event`, and `access_transparency`
+> logs already stored in `_Required`), causing silent double ingestion/billing
+> or loss of cost controls. Always read the live `_Default` sink first via
+> `agentic.fleet_query gcp --path logging.googleapis.com/v2/projects/<p>/sinks/_Default --project <p> --auth-mode auto`
+> and copy its exact `filter` and every existing `exclusions[]` entry, then
+> append the new exclusion (or use an additive `google_logging_project_exclusion`
+> resource, or a targeted merge-preserving patch).
+
+Config Connector example (`logging-exclusion.yaml`, only after importing the
+live `_Default` `filter` and all existing `exclusions[]`):
 
 ```yaml
 apiVersion: logging.cnrm.cloud.google.com/v1beta1
@@ -77,6 +93,15 @@ spec:
   destination:
     loggingLogBucketRef:
       external: logging.googleapis.com/projects/<project-id>/locations/global/buckets/_Default
+  # TODO(human): replace with the exact live `filter` from logging.googleapis.com/v2/projects/<p>/sinks/_Default; NEVER omit spec.filter.
+  filter: >-
+    NOT LOG_ID("cloudaudit.googleapis.com/activity")
+    AND NOT LOG_ID("externalaudit.googleapis.com/activity")
+    AND NOT LOG_ID("cloudaudit.googleapis.com/system_event")
+    AND NOT LOG_ID("externalaudit.googleapis.com/system_event")
+    AND NOT LOG_ID("cloudaudit.googleapis.com/access_transparency")
+    AND NOT LOG_ID("externalaudit.googleapis.com/access_transparency")
+  # TODO(human): preserve every existing `exclusions[]` entry from the live _Default sink before appending the entry below.
   exclusions:
     - name: exclude-noisy-debug-logs
       description: Exclude high-volume DEBUG container logs from billing spike mitigation.

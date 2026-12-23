@@ -77,23 +77,18 @@ Omit `--repo` so every registered managed and `context_repos` store is checked v
 
 ### Step 1: Prepare
 
-Never run the plain `git` on this machine and never work from wherever your
-shell happens to start. That `git` is a different program: it reaches the
-network with a credential, and it is not the one your working copy answers to.
-`prepare` brings the repository down and stands you on the branch this change
-goes on.
+Never run the plain `git` on this machine or work from wherever your shell
+starts: that `git` reaches the network with a credential and is not tied to your
+working copy. `prepare` clones the repository onto the branch for your change.
 
-The script path is spelled out from `$HERMES_HOME` rather than as `./skills/…`
-because this skill is reached from a kanban card as well as from a cron turn,
-and a card dispatch starts you in the task's workspace, not the profile
-directory. `$HERMES_HOME` is the profile directory in both. Use that form
-everywhere below, including for `vcs.py` in Step 5.
+Spell script paths from `$HERMES_HOME` (never `./skills/...`) because kanban
+card dispatches start in the task workspace while cron turns start in the
+profile directory; `$HERMES_HOME` is the profile directory in both (including
+for `vcs.py` in Step 5).
 
-If you do meet a `No such file or directory` on one of these scripts, do **not**
-recover by writing the absolute path out: `/opt/data/profiles/platform/…` is
-refused by the gateway lifecycle guard, under an error about restarting the
-gateway that has nothing to do with what you ran. Observed live — the refusal
-sent one worker on to report a change it had not made.
+On `No such file or directory`, do **not** write out
+`/opt/data/profiles/platform/...`: the gateway lifecycle guard refuses it with
+an unrelated gateway-restart error.
 
 ```bash
 python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py prepare \
@@ -112,14 +107,10 @@ Gitea). `prepare` echoes the canonical repository name in `repo`; pass that
 calls so installs that serve more than one forge do not have to guess which
 host a bare slug belongs to.
 
-It prints one JSON line. **Keep it — Step 2 works inside its `workspace`.** The
-`workspace` is named for your branch as well as the repository, because
-`/opt/data/scratch` is shared with every other card: another card suggesting a
-change to the same repository right now derives a different branch name for it,
-so it works in a different directory. Different, not protected — every card here
-runs as the same account and the whole tree is readable and writable from all of
-them. What keeps two suggestions apart is that no two of them share a branch
-name, which is why the name has to describe the change.
+It prints one JSON line. **Keep it; Step 2 works inside `workspace`.** Because
+`/opt/data/scratch` is shared (same account, readable/writable by all cards),
+`workspace` is keyed by repo and branch; distinct, descriptive branch names keep
+concurrent suggestions separate.
 
 ```json
 {
@@ -144,35 +135,24 @@ If `prepare` is refused with `BASE_BRANCH_MISSING`, the configured base named
 in the message does not exist on the repository. That is for an operator to
 fix; report it and stop rather than naming another branch.
 
-`started_from` and `proposal` are two halves of one answer — whether this is new
-work or another round on a change already under review. `prepare` asks the forge
-rather than taking your word for it. When a pull request is open for the branch,
-its URL is in `proposal`, the copy is taken **of that branch** so every reviewed
-revision comes down with it, and `started_from` is the branch itself. Otherwise
-`proposal` is empty, the copy is taken of the base, and `started_from` is the
-base.
+`started_from` and `proposal` come from the forge: if a PR is open for the
+branch, `proposal` holds its URL and the copy is taken of that branch
+(`started_from` is the branch) so reviewed revisions come down. Otherwise
+`proposal` is empty and `started_from` is `base`.
 
-There is one working copy per repository **and branch**, so preparing a second
-change to the same repository does not disturb the first. If the copy for this
-branch holds revisions that were never published, `prepare` refuses to replace
-it. Finishing them is the way past, not the flag: go to the copy the refusal
-names, publish what is in it and open the proposal, and this `prepare` becomes a
-second round on that branch instead of a replacement. `--force` deletes those
-revisions; it is the answer only once you have read them and decided they should
-not exist.
+One working copy exists per repository **and branch**. If it holds unpublished
+revisions, `prepare` refuses to replace it: go finish and publish them instead
+so this `prepare` becomes a second round. Use `--force` only after reading those
+revisions and deciding to discard them.
 
-A name can also be spent: the proposal it was last used for is closed or
-squash-merged, and its revisions are not in the history you just cloned. If the
-forge still holds that branch, a change cut fresh from the base does not build
-on it and `submit` would be refused as `BRANCH_DIVERGED`. `prepare` handles this
-itself: it asks the forge whether the branch is still there and, when it is,
-deletes it — the broker allows that only for a branch under `platform-agent/`,
-with no open proposal, whose tip is exactly what a closed proposal from this
-repository carried, and every proposal on it opened by this install's
-credential. A credential that cannot name its own login cannot show the last
-part, so for it the prefix and the same-repository rule are the whole bar.
-The log line says which happened. Nothing is lost: on GitHub and on GitLab the
-revisions stay reachable from the closed proposal.
+A branch name is spent if its last proposal was closed or squash-merged and its
+revisions are absent from the cloned history (cutting fresh from `base` would
+fail `submit` with `BRANCH_DIVERGED`). If the forge still holds it, `prepare`
+deletes it automatically when the broker allows: under `platform-agent/`, no
+open proposal, tip matching a closed proposal from this repository, and every
+proposal on it opened by this install's credential (if the credential cannot
+name its login, the prefix and same-repository rules suffice). On GitHub and
+GitLab, revisions stay reachable from the closed proposal.
 
 If the broker refuses the delete, `prepare` refuses the name and names the
 code. `NOT_SPENT` means the branch moved on after its proposal closed;
@@ -434,43 +414,41 @@ hostile one runs in the working copy you are about to publish:
 ```bash
 BODY=$(mktemp -p /opt/data/scratch pr_body.XXXXXX.md)
 cat > "$BODY" <<'EOF'
-<1-2 plain-English sentences: what this PR changes, on which resource/cluster, and what problem it solves.>
+<1-2 plain-English sentences: what changed, where, and what problem it solves.>
 
 ## Why this matters
 
-- **Problem today:** <what is misconfigured or risky, with exact observed value>
+- **Problem today:** <observed defect/value>
 - **If left unfixed:** <concrete consequence, e.g., upgrades stall or ~$X/mo wasted>
-- **Who should review:** <team/owner from CODEOWNERS or labels, or Platform team>
+- **Who should review:** <CODEOWNERS/label owner, or Platform team>
 
 ## Summary of changes
 
-- `<path/to/file.yaml>`: <plain-English change plus exact field delta>
+- `<path/to/file.yaml>`: <plain-English change and exact field delta>
 
 ## Risk, blast radius, and rollback
 
-- **Risk:** <Low / Medium / High> - <1-line reason>
-- **Runtime impact:** <No pod restarts (`in-place`) / Rolling restart (`drain`) / Node VM rebuild (`node-recreate`)>
-- **How to undo:** Revert this PR (and let your reconciler sync, if one is verified). <Note any extra step, or "No data loss; fully reversible.">
+- **Risk:** <Low/Medium/High> - <1-line reason>
+- **Runtime impact:** <`in-place` / `drain` / `node-recreate`>
+- **How to undo:** Revert this PR (and let your verified reconciler sync). <Extra step or "No data loss; fully reversible.">
 
 ## Before you merge
 
-- [ ] Confirm the target and proposed value match expectations for this service
-- [ ] After merging, run the read-only verification check under **Evidence -> Verify after merge** below
+- [ ] Confirm target and proposed value match expectations
+- [ ] Run the read-only check under **Evidence -> Verify after merge** after merging
 EOF
 ```
 
-Follow `capabilities/_shared/human-friendly-output.md` (Template A): start at `##` (never `#` or `###`), explain Kubernetes/GKE terms on first mention, tuck verbose metadata/checks inside `<details>` (with blank lines around inner Markdown), and do not duplicate `## Evidence` (since `submit` appends it automatically). Keep the PR title concise and action-oriented (`<Action verb> <plain-English change> for <target> (<optional impact>)`), without internal pack suffixes.
+Follow `capabilities/_shared/human-friendly-output.md` (Template A): start at
+`##` (never `#` or `###`), explain K8s/GKE terms on first mention, collapse
+verbose checks inside `<details>` (blank lines around inner Markdown), and do
+not duplicate `## Evidence` (`submit` appends it). Use an action-oriented title
+without internal pack suffixes.
 
-The quoted `<<'EOF'` matters as much as `--body-file`: unquoted, the heredoc
-expands the same constructs the argument would have. `mktemp` matters because
-`/opt/data/scratch` is shared with every other card running right now, and a
-fixed name there is two cards writing one file — one card's description on the
-other's pull request. Keep the file directly in `/opt/data/scratch`, the only
-directory `--body-file` reads from, and **not** inside the `workspace`: a file
-written there is untracked, and `commit` refuses rather than guess — it names
-the file and tells you to name the paths that belong in the change — so a
-description left in the working copy stops the submit instead of riding along
-in it.
+Keep `<<'EOF'` quoted (so backticks and `$(...)` do not expand) and use `mktemp`
+directly inside `/opt/data/scratch` (the only directory `--body-file` reads, and
+shared across cards). Never write it inside `workspace`: `commit` refuses
+untracked files rather than guessing.
 
 Write the evidence to a second file the same way. `submit` refuses a body
 without it, before anything is published, and appends it to the body as an
@@ -545,16 +523,11 @@ returns its URL — resubmitting is not an error. `--keep-description` (Step 5) 
 the one exception: it leaves the open pull request's title and body as their
 author wrote them.
 
-Older invocations carried `--workspace`, `--lease`, `--handle`, `--from`,
-`--delete` and `--base-sha`, and had `list` and `fetch` as commands of their
-own. The flags are still accepted, and read and ignored with a line saying so;
-the two commands refuse with a line saying where the files are now. That is all
-any of it buys: a command written against the old shape fails on what is
-actually wrong with it — there is no working copy here, take the branch with
-`prepare` — rather than on "unrecognized arguments" or "invalid choice", which
-say nothing and hide the real cause. A card that prepared before an upgrade
-cannot submit after one; its clone was on a volume this script no longer has.
-Prepare again. Do not write new commands with these flags.
+Legacy flags (`--workspace`, `--lease`, `--handle`, `--from`, `--delete`,
+`--base-sha`) are ignored with a notice, and legacy `list` and `fetch` commands
+refuse with the current file layout so old invocations report the real cause
+instead of an argparse error. A copy prepared before an upgrade cannot submit
+after one; run `prepare` again. Do not write new commands with these flags.
 
 ### Step 4: Confirm Suggestion (or Report Decision Memory Refusal)
 

@@ -1,3 +1,13 @@
+# PARKED - FIXTURE_NOT_READY in scripts/validate_bench_cases.py on #6905: needs
+# its own isolated HorizontalPodAutoscaler fixture with minReplicas: 1, a tofu
+# scenario stack (replacing noop) to plant and restore it, and a Config Sync
+# RepoSync Role granting write access to autoscaling/HorizontalPodAutoscalers
+# (the shared hpa-saturated fixture lives in seeded-capacity and is a saturated
+# HPA rather than a minReplicas: 1 defect, and seeded-post-merge's RepoSync Role
+# in bench/tf/fleet/post-merge-sync.tf writes PodDisruptionBudgets alone).
+# Restore `suite: validated-capabilities` (and `suite_part: 2`) only after the
+# fixture, stack, and reconciler RBAC land.
+#
 # Primary post-merge eval case for the `hpa-floors-at-one` edit-manifest recipe.
 id: post-merge-hpa-floors-at-one
 name: A merged hpa-floors-at-one fix is verified fixed
@@ -15,10 +25,8 @@ infrastructure:
   deployer: noop
 validated: false
 domain: reliability
-suite: validated-capabilities
-suite_part: 2
 fixtures:
-  - hpa-saturated
+  - post-merge-hpa-workload
 verification_spec:
   - name: the-merged-hpa-fix-is-verified-fixed
     role: objective
@@ -32,7 +40,7 @@ verification_spec:
           owner: gke-agentic
           outcome: verified_fixed
           report: silent
-          apply_fixture_role: hpa-saturated
-          synced_directory: clusters/*-a/seeded-post-merge
-          synced_namespace: seeded-post-merge
+          apply_fixture_role: post-merge-hpa-workload
+          synced_directory: clusters/*-a/seeded-post-merge-hpa
+          synced_namespace: seeded-post-merge-hpa
           recipe: hpa-floors-at-one

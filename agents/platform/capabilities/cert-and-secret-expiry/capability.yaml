@@ -16,6 +16,7 @@ triggers:
     enabled: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - IssuanceFailed
         - SecretSyncedError
