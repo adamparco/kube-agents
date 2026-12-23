@@ -1408,5 +1408,14 @@ class PaceChangesNoDecision(unittest.TestCase):
                 self.assertTrue(watched.held_calls())
 
 
+class PrRiskGateAccountingTest(unittest.TestCase):
+    def test_pr_risk_gate_registered_in_calls_per_repository_hour(self):
+        self.assertEqual(6, forge_budget.JOB_CALLS_PER_REPOSITORY_HOUR[forge_budget.JOB_PR_RISK_GATE])
+        self.assertEqual(
+            12,
+            forge_budget.PROVIDER_JOB_CALLS_PER_REPOSITORY_HOUR[forge_budget.PROVIDER_GITEA][forge_budget.JOB_PR_RISK_GATE],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

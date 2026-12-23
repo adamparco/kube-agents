@@ -8237,5 +8237,53 @@ class PrRiskGateScaleAndUxTest(unittest.TestCase):
         self.assertEqual(call_mock.call_count, 2)
 
 
+class PrRiskGateScopeAndDedupRegressionTest(unittest.TestCase):
+    def test_schemeless_hosts_do_not_collapse_under_github_com(self):
+        with mock.patch.object(
+            gate.gitops_workspace,
+            "is_github_host",
+            side_effect=lambda h: h in ("github.com", "ghes.example.com"),
+        ):
+            self.assertEqual("ghes.example.com:acme", gate._pr_quota_key("ghes.example.com/acme/infra"))
+            self.assertEqual("ghes.example.com:other", gate._pr_quota_key("ghes.example.com/other/infra"))
+            self.assertEqual("gitlab.example.com:", gate._pr_quota_key("gitlab.example.com/acme/infra"))
+            self.assertEqual(("ghes.example.com", "acme/infra"), gate._repo_host_and_path("ghes.example.com/Acme/Infra"))
+            self.assertEqual(("github.com", "my.org/repo"), gate._repo_host_and_path("my.org/repo"))
+        self.assertFalse(hasattr(gate, "PR_RISK_GATE_RATE_LIMITED_CODE"))
+        self.assertFalse(hasattr(gate, "LISTING_MAX_AGE_FIELD"))
+
+    def test_push_pr_review_in_flight_checks_hostless_and_lowercased_candidates(self):
+        seen_candidates = []
+
+        def fake_has_recent(_db, repo, _num, _sha, **_kw):
+            seen_candidates.append(repo)
+            return repo == "acme/infra"
+
+        with mock.patch.dict(os.environ, {"SESSION_KV_DB_PATH": "/tmp/fake.db"}), mock.patch(
+            "agentic.runtime_bridge.has_recent_pr_event", side_effect=fake_has_recent
+        ):
+            self.assertTrue(gate._push_pr_review_in_flight("gitlab.com/Acme/Infra", 12, "a" * 40))
+        self.assertIn("acme/infra", seen_candidates)
+
+    def test_sweep_pr_risk_gate_respects_shared_listing_env_override(self):
+        class _Prov:
+            def viewer_login(self, _repo):
+                return "bot"
+
+            def list_open_prs(self, _repo):
+                return []
+
+            def truncations(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"HERMES_HOME": tmp, "PR_RISK_GATE_ENABLED": "true", gate.PR_LISTING_ENV: "on"}
+        ), mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r1"]), mock.patch.object(
+            forge, "call_install", return_value={"repositories": []}
+        ) as listing_call:
+            gate.sweep_pr_risk_gate(provider=_Prov())
+        listing_call.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

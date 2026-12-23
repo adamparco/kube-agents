@@ -1873,5 +1873,13 @@ class SnapshotRefusalEnvelopeTest(BrokerCase):
         self.assertIsNone(ctx.exception.entries)
 
 
+class ViewerScopeKeyTest(unittest.TestCase):
+    def test_schemeless_self_managed_host_splits_host_and_owner(self):
+        self.assertEqual(("ghes.example.com", "acme"), forge._viewer_scope_key("ghes.example.com/acme/infra"))
+        self.assertEqual(("ghes.example.com", "other"), forge._viewer_scope_key("ghes.example.com/other/infra"))
+        self.assertEqual(("github.com", "my.org"), forge._viewer_scope_key("my.org/repo"))
+        self.assertEqual(("gitlab.example.com", "team"), forge._viewer_scope_key("https://gitlab.example.com/team/sub/repo"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -658,5 +658,71 @@ class TestOpen(unittest.TestCase):
                     self.assertEqual(caught.exception.opened, code == vcs_broker.DRAFT_NOT_MADE_CODE)
 
 
+class AutomergeMarkerAndValueSyncTest(unittest.TestCase):
+    def test_forge_hint_uses_hostname_and_missing_url_fails_closed(self):
+        self.assertEqual(
+            "github",
+            pms._proposal_forge_hint({"url": "https://github.com/org/gitlab.config/pull/1"}),
+        )
+        self.assertEqual(
+            "gitlab",
+            pms._proposal_forge_hint({"url": "https://gitlab.example.com/org/repo/-/merge_requests/2"}),
+        )
+        self.assertEqual(
+            (False, ""),
+            pms.is_automerge_marked({"labels": [ar.AUTOMERGE_LABEL]}),
+        )
+
+    def test_step_down_reads_commit_status_on_gitlab_and_syncs_reverted(self):
+        sha = "c" * 40
+        calls = []
+
+        def gitlab_forge(verb, payload):
+            calls.append((verb, payload))
+            if verb == "proposal-view" and payload.get("comments"):
+                return {"proposal": {}, "comments": [], "commentsTruncated": False}
+            if verb == "proposal-view" and payload.get("diff"):
+                return {"proposal": {}, "diff": "diff --git a/x b/x\n"}
+            if verb == "proposal-view":
+                return {
+                    "proposal": {
+                        "number": 5,
+                        "title": "fix",
+                        "state": "merged",
+                        "labels": [ar.AUTOMERGE_LABEL],
+                        "url": "https://gitlab.com/acme/infra/-/merge_requests/5",
+                        "sourceRevision": sha,
+                        "target": "main",
+                        "mergeCommit": sha,
+                    }
+                }
+            if verb == "commit-status-get":
+                return {"status": {"state": "success"}}
+            if verb == "identity":
+                return {"identity": {"login": "bot"}}
+            if verb == "proposal-list":
+                return {"proposals": []}
+            if verb == "proposal-comment":
+                return {"comment": {"url": "https://gitlab.com/acme/infra/-/merge_requests/5#note_1"}}
+            raise AssertionError(f"unexpected {verb}")
+
+        synced = []
+        with unittest.mock.patch.object(pms, "_sync_reverted_outcome", side_effect=lambda *a: synced.append(a) or True):
+            res = pms.step_down(
+                "https://gitlab.com/acme/infra",
+                5,
+                "no-pdb",
+                "prod",
+                pms.STILL_BROKEN,
+                automerge="off",
+                forge=gitlab_forge,
+                open_proposal=FakeOpen(),
+            )
+        self.assertEqual("stepped-down", res["action"])
+        self.assertIn(("commit-status-get", {"revision": sha, "context": pms.AUTOMERGE_STATUS_CONTEXT}), calls)
+        self.assertEqual(1, len(synced))
+        self.assertEqual(("https://gitlab.com/acme/infra", 5), synced[0][:2])
+
+
 if __name__ == "__main__":
     unittest.main()

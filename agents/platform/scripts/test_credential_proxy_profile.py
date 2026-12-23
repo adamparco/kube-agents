@@ -3393,7 +3393,12 @@ class ProfileVcsRouteTest(unittest.TestCase):
                 self.reset()
                 status, body = self.vcs_post(verb, PERMIT["token"])
                 self.assertEqual(403, status, body)
-                self.assertEqual("CALLER_VERB_FORBIDDEN", body["code"])
+                expected_code = (
+                    "CALLER_ROLE_FORBIDDEN"
+                    if verb in credential_proxy.SESSION_KV_VCS_VERBS
+                    else "CALLER_VERB_FORBIDDEN"
+                )
+                self.assertEqual(expected_code, body["code"])
                 self.routes[verb].assert_not_called()
 
     # -- ownership (the permit does not reach a person's proposal) -----------------
@@ -3644,6 +3649,13 @@ class ProfileVcsRouteTest(unittest.TestCase):
                     # what this test is about.
                     self.assertEqual(404, status, body)
                     self.assertEqual("CLAIM_UNKNOWN", body.get("code"), body)
+                    continue
+                if verb in credential_proxy.SESSION_KV_VCS_VERBS:
+                    # Emergency revoke-auto-marks is restricted to the dial roles
+                    # (chat, session-kv) and never reachable by shell.
+                    self.assertEqual(403, status, body)
+                    self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+                    self.routes[verb].assert_not_called()
                     continue
                 self.assert_ran(verb, status, body)
 
