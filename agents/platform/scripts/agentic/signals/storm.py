@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -37,6 +38,11 @@ MEMORY_DB_URI = ":memory:"
 SQLITE_TIMEOUT_SECONDS = 10.0
 SQLITE_BUSY_TIMEOUT_MS = 10000
 SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 67_108_864
+SQLITE_JOURNAL_MODE_ENV = "SQLITE_JOURNAL_MODE"
+DEFAULT_SQLITE_JOURNAL_MODE = "WAL"
+ALLOWED_SQLITE_JOURNAL_MODES = frozenset(
+    {"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"}
+)
 
 DEFAULT_DEDUP_WINDOW_SECONDS = 1800
 DEFAULT_FOLD_WINDOW_SECONDS = 900
@@ -48,7 +54,9 @@ DEFAULT_RESOLVED_BUDGET_PER_HOUR = 30
 DEFAULT_FLEET_RESOLVED_BUDGET_PER_HOUR = 120
 DEFAULT_CORRELATION_WINDOW_SECONDS = 300
 DEFAULT_CLUSTER_CORRELATION_THRESHOLD = 3
+CORRELATION_ESCALATION_MILESTONES = frozenset({10, 50, 100, 250, 500, 1000})
 MAX_AFFECTED_CLUSTER_SAMPLE = 20
+DEFAULT_MAX_FOLDED_PER_PARENT = 1000
 DEFAULT_RETENTION_SECONDS = 604800
 DEFAULT_STALE_FIRING_RETENTION_SECONDS = 1_209_600
 DEFAULT_INFO_RETENTION_SECONDS = 604800
@@ -257,6 +265,7 @@ class StormConfig:
     stale_firing_retention_seconds: int = DEFAULT_STALE_FIRING_RETENTION_SECONDS
     info_retention_seconds: int = DEFAULT_INFO_RETENTION_SECONDS
     max_episodes: int = DEFAULT_MAX_EPISODES
+    max_folded_per_parent: int = DEFAULT_MAX_FOLDED_PER_PARENT
     prune_interval_seconds: int = DEFAULT_PRUNE_INTERVAL_SECONDS
     prune_batch_limit: int = DEFAULT_PRUNE_BATCH_LIMIT
     platform_only: bool = False
@@ -279,6 +288,7 @@ class StormDecision:
     incident_key: str = ""
     affected_cluster_count: int = 0
     affected_clusters: tuple[str, ...] = ()
+    correlation_escalated: bool = False
 
 
 def _matches_platform_owner(team: str, configured_owners: frozenset[str]) -> bool:
@@ -305,6 +315,8 @@ def is_platform_signal(signal: dict[str, Any], config: StormConfig) -> tuple[boo
     - Non-platform namespace, critical severity, app-owned -> keep only if escalate_owned_critical.
     - Non-platform namespace, warning/info/unknown -> filter as app workload noise.
     """
+    if str(signal.get("kind") or "").strip().lower() == KIND_PR_EVENT:
+        return True, "pull/merge request event"
     target = signal.get("target", {})
     namespace = str(target.get("namespace", "")).strip().lower()
     target_kind = str(target.get("kind", "")).strip().lower()
@@ -359,13 +371,15 @@ def _pr_event_filter_reason(signal: dict[str, Any]) -> str | None:
     if head_ref.startswith(SELF_BRANCH_PREFIXES):
         repo = str(labels.get("repo") or "").strip().lower()
         head_repo = str(labels.get("head_repo") or "").strip().lower()
-        if not head_repo or not repo or head_repo == repo:
+        if head_repo and repo and head_repo == repo:
             return "self-authored pr-event branch"
     return None
 
 
 def is_platform_signal_needs_owner(signal: dict[str, Any], config: StormConfig) -> bool:
     """Return True only when platform_only classification depends on resolving owner."""
+    if str(signal.get("kind") or "").strip().lower() == KIND_PR_EVENT:
+        return False
     target = signal.get("target") or {}
     namespace = str(target.get("namespace", "")).strip().lower()
     target_kind = str(target.get("kind", "")).strip().lower()
@@ -410,9 +424,17 @@ def _add_stat_delta(bucket: dict[str, int], decision: str, source: str) -> None:
     bucket[s_key] = bucket.get(s_key, 0) + 1
 
 
+def resolve_sqlite_journal_mode() -> str:
+    """Return the validated SQLite journal mode from SQLITE_JOURNAL_MODE (default WAL)."""
+    raw = os.environ.get(SQLITE_JOURNAL_MODE_ENV, "").strip().upper()
+    if raw in ALLOWED_SQLITE_JOURNAL_MODES:
+        return raw
+    return DEFAULT_SQLITE_JOURNAL_MODE
+
+
 def _is_foldable_key(fold_key: str) -> bool:
     parts = fold_key.split(FOLD_KEY_SEPARATOR)
-    return bool(parts and parts[0])
+    return len(parts) >= 3 and bool(parts[0]) and bool(parts[2])
 
 
 def _higher_severity(left: str, right: str) -> str:
@@ -431,11 +453,13 @@ class StormController:
         self.config = config or StormConfig()
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._closed = False
         self._pending_stats: dict[str, int] = {}
         self._pending_signal_count = 0
         self._last_stats_flush = time.monotonic()
         self._last_prune_mono: float | None = None
         self._last_prune_ts: float | None = None
+        self._inserted_since_prune = 0
         if db_path is not None and str(db_path).strip() != "":
             target = Path(db_path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -453,9 +477,15 @@ class StormController:
             self._conn = self._open_connection(str(self.db_path), init_wal=True)
             self._init_schema(self._conn)
 
+    def update_config(self, config: StormConfig) -> None:
+        """Replace StormConfig atomically without closing the active SQLite connection."""
+        with self._lock:
+            self.config = config
+
     def close(self) -> None:
         """Flush buffered stats and close the persistent SQLite connection."""
         with self._lock:
+            self._closed = True
             if self._conn is not None:
                 try:
                     self._flush_stats_locked(self._conn, force=True)
@@ -477,20 +507,26 @@ class StormController:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         if init_wal and target != MEMORY_DB_URI:
-            conn.execute("PRAGMA journal_mode = WAL")
+            journal_mode = resolve_sqlite_journal_mode()
+            conn.execute(f"PRAGMA journal_mode = {journal_mode}")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute(f"PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         return conn
 
     def _ensure_conn_locked(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("StormController connection is closed")
         if self._conn is None:
             if self.db_path is None:
                 raise sqlite3.ProgrammingError("in-memory StormController connection is closed")
-            self._conn = self._open_connection(str(self.db_path), init_wal=False)
+            self._conn = self._open_connection(str(self.db_path), init_wal=True)
+            self._init_schema(self._conn)
         return self._conn
 
     def _reopen_conn_locked(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("StormController connection is closed")
         if self.db_path is None:
             raise sqlite3.OperationalError("cannot reopen closed in-memory StormController")
         if self._conn is not None:
@@ -499,7 +535,8 @@ class StormController:
             except sqlite3.Error:
                 pass
             self._conn = None
-        self._conn = self._open_connection(str(self.db_path), init_wal=False)
+        self._conn = self._open_connection(str(self.db_path), init_wal=True)
+        self._init_schema(self._conn)
         return self._conn
 
     def _run_with_conn_locked(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
@@ -723,16 +760,52 @@ class StormController:
 
         decisions: list[StormDecision | None] = [None] * len(signals)
         pending_indices: list[int] = []
+        dedup_probe_indices: list[int] = []
+        dedup_only_fallback: dict[int, StormDecision] = {}
         filtered_deltas: dict[str, int] = {}
         filtered_count = 0
         for idx, signal in enumerate(signals):
             filtered = self._prefilter(signal, effective_platform_only)
             if filtered is not None:
                 decisions[idx] = filtered
+                owner_src = str((signal.get("owner") or {}).get("source", OWNER_SOURCE_NONE)).strip()
+                if (
+                    effective_platform_only
+                    and _pr_event_filter_reason(signal) is None
+                    and str(signal.get("state", "")) != STATE_RESOLVED
+                    and owner_src == OWNER_SOURCE_NONE
+                    and is_platform_signal_needs_owner(signal, self.config)
+                ):
+                    dedup_probe_indices.append(idx)
                 _add_stat_delta(filtered_deltas, filtered.decision, str(signal["source"]))
                 filtered_count += 1
             else:
                 pending_indices.append(idx)
+
+        if dedup_probe_indices:
+            existing_map = self.peek_episodes(
+                [str(signals[idx]["episode_key"]) for idx in dedup_probe_indices]
+            )
+            dedup_win = self.config.dedup_window_seconds
+            promoted = False
+            for idx in dedup_probe_indices:
+                sig = signals[idx]
+                ex = existing_map.get(str(sig["episode_key"]))
+                if ex is not None and ex[0] != STATE_RESOLVED and (ts - ex[1]) <= dedup_win:
+                    prev = decisions[idx]
+                    assert prev is not None
+                    dedup_only_fallback[idx] = prev
+                    decisions[idx] = None
+                    src = str(sig["source"])
+                    filtered_deltas[METRIC_TOTAL] -= 1
+                    filtered_deltas[f"{METRIC_DECISION_PREFIX}{prev.decision}"] -= 1
+                    filtered_deltas[f"{METRIC_SOURCE_PREFIX}{src}"] -= 1
+                    filtered_count -= 1
+                    pending_indices.append(idx)
+                    promoted = True
+            if promoted:
+                pending_indices.sort()
+                filtered_deltas = {k: v for k, v in filtered_deltas.items() if v}
 
         if not pending_indices:
             with self._lock:
@@ -749,7 +822,11 @@ class StormController:
                     for idx in pending_indices:
                         sig = signals[idx]
                         dec = self._evaluate_one_in_tx(
-                            conn, sig, ts, effective_budget
+                            conn,
+                            sig,
+                            ts,
+                            effective_budget,
+                            dedup_only_fallback=dedup_only_fallback.get(idx),
                         )
                         batch_results.append((idx, dec))
                         _add_stat_delta(batch_deltas, dec.decision, str(sig["source"]))
@@ -777,6 +854,45 @@ class StormController:
 
         for idx, dec in batch_results:
             decisions[idx] = dec
+
+        # Propagate cross-cluster counts computed later in the same batch onto the
+        # primary dispatched parent so callers see affected_cluster_count > 1 immediately.
+        parent_updates: dict[str, StormDecision] = {}
+        for dec in decisions:
+            if (
+                dec is not None
+                and dec.decision == DECISION_FOLDED
+                and dec.parent_episode_key
+                and dec.affected_cluster_count > 1
+            ):
+                prev_upd = parent_updates.get(dec.parent_episode_key)
+                if prev_upd is None or dec.affected_cluster_count >= prev_upd.affected_cluster_count:
+                    parent_updates[dec.parent_episode_key] = dec
+        if parent_updates:
+            dispatched_parents: set[str] = set()
+            for idx, (sig, dec) in enumerate(zip(signals, decisions)):
+                if dec is None or dec.decision != DECISION_DISPATCH:
+                    continue
+                ep_key = str(sig["episode_key"])
+                upd = parent_updates.get(ep_key)
+                if upd is not None and upd.affected_cluster_count > dec.affected_cluster_count:
+                    decisions[idx] = replace(
+                        dec,
+                        incident_key=upd.incident_key or dec.incident_key,
+                        affected_cluster_count=upd.affected_cluster_count,
+                        affected_clusters=upd.affected_clusters,
+                    )
+                    dispatched_parents.add(ep_key)
+            if dispatched_parents:
+                for idx, dec in enumerate(decisions):
+                    if (
+                        dec is not None
+                        and dec.decision == DECISION_FOLDED
+                        and dec.correlation_escalated
+                        and dec.parent_episode_key in dispatched_parents
+                    ):
+                        decisions[idx] = replace(dec, correlation_escalated=False)
+
         return [d for d in decisions if d is not None]
 
     def _check_rate_limit(
@@ -878,6 +994,35 @@ class StormController:
             if cluster not in sample and len(sample) < MAX_AFFECTED_CLUSTER_SAMPLE:
                 sample.append(cluster)
 
+        parent_folded = int(parent["folded_count"] or 0)
+        max_folded = int(self.config.max_folded_per_parent)
+        at_cap = max_folded > 0 and parent_folded >= max_folded
+        if at_cap and len(sample) >= MAX_AFFECTED_CLUSTER_SAMPLE and new_affected > parent_count:
+            # Avoid double-counting unrecorded clusters once child row storage is capped.
+            new_affected = parent_count
+        escalated = (parent_count < threshold <= new_affected) or (
+            new_affected > parent_count and new_affected in CORRELATION_ESCALATION_MILESTONES
+        )
+        if at_cap:
+            if new_affected > parent_count:
+                conn.execute(
+                    "UPDATE episodes SET affected_cluster_count = ?, affected_clusters_json = ? "
+                    "WHERE episode_key = ?",
+                    (new_affected, _encode_cluster_sample(sample), parent_key),
+                )
+            return StormDecision(
+                decision=DECISION_FOLDED,
+                reason=(
+                    f"folded into multi-cluster incident {incident_key} "
+                    f"({parent_key}, {new_affected} clusters, child cap reached)"
+                ),
+                parent_episode_key=parent_key,
+                incident_key=incident_key,
+                affected_cluster_count=new_affected,
+                affected_clusters=tuple(sample),
+                correlation_escalated=escalated,
+            )
+
         conn.execute(
             "UPDATE episodes SET folded_count = folded_count + 1, last_seen = ?, "
             "affected_cluster_count = ?, affected_clusters_json = ? "
@@ -917,6 +1062,7 @@ class StormController:
             incident_key=incident_key,
             affected_cluster_count=new_affected,
             affected_clusters=tuple(sample),
+            correlation_escalated=escalated,
         )
 
     def _evaluate_one_in_tx(
@@ -925,6 +1071,8 @@ class StormController:
         signal: dict[str, Any],
         ts: float,
         budget_per_hour: int,
+        *,
+        dedup_only_fallback: StormDecision | None = None,
     ) -> StormDecision:
         episode_key = str(signal["episode_key"])
         signal_id = str(signal["signal_id"])
@@ -959,11 +1107,18 @@ class StormController:
         ):
             new_count = int(existing["count"]) + 1
             merged_sev = _higher_severity(severity, str(existing["severity"]))
-            conn.execute(
-                "UPDATE episodes SET last_seen = ?, count = ?, severity = ?, signal_id = ? "
-                "WHERE episode_key = ?",
-                (ts, new_count, merged_sev, signal_id, episode_key),
-            )
+            if state == STATE_FIRING and existing["resolved_at"] is not None:
+                conn.execute(
+                    "UPDATE episodes SET last_seen = ?, count = ?, severity = ?, signal_id = ?, "
+                    "resolved_at = NULL WHERE episode_key = ?",
+                    (ts, new_count, merged_sev, signal_id, episode_key),
+                )
+            else:
+                conn.execute(
+                    "UPDATE episodes SET last_seen = ?, count = ?, severity = ?, signal_id = ? "
+                    "WHERE episode_key = ?",
+                    (ts, new_count, merged_sev, signal_id, episode_key),
+                )
             return StormDecision(
                 decision=DECISION_DEDUPED,
                 reason="duplicate episode within dedup window",
@@ -971,6 +1126,9 @@ class StormController:
                 occurrence_count=new_count,
                 incident_key=str(existing["incident_key"] or incident_key),
             )
+
+        if dedup_only_fallback is not None:
+            return dedup_only_fallback
 
         if state == STATE_FIRING and _is_foldable_key(fold_key):
             fold_cutoff = ts - self.config.fold_window_seconds
@@ -983,6 +1141,15 @@ class StormController:
             parent = self._pick_fold_parent(candidates, episode_key, severity)
             if parent is not None:
                 parent_key = str(parent["episode_key"])
+                parent_folded = int(parent["folded_count"] or 0)
+                max_folded = int(self.config.max_folded_per_parent)
+                if max_folded > 0 and parent_folded >= max_folded:
+                    return StormDecision(
+                        decision=DECISION_FOLDED,
+                        reason=f"folded into active episode {parent_key} (child cap reached)",
+                        parent_episode_key=parent_key,
+                        incident_key=incident_key,
+                    )
                 conn.execute(
                     "UPDATE episodes SET folded_count = folded_count + 1, last_seen = ? "
                     "WHERE episode_key = ?",
@@ -1144,6 +1311,48 @@ class StormController:
             return row
         return None
 
+    def _check_resolved_budget(
+        self,
+        conn: sqlite3.Connection,
+        source: str,
+        ts: float,
+    ) -> tuple[int | None, str]:
+        res_limit = self.config.resolved_budget_per_hour
+        fleet_res_limit = self.config.fleet_resolved_budget_per_hour
+        if res_limit <= 0 and fleet_res_limit <= 0:
+            return None, ""
+        window_start = ts - RATE_WINDOW_SECONDS
+        if res_limit > 0:
+            retry_after = self._check_rate_limit(
+                conn,
+                "SELECT COUNT(*) AS cnt, MIN(ts) AS oldest FROM resolved_events "
+                "WHERE source = ? AND ts > ?",
+                (source, window_start),
+                res_limit,
+                ts,
+            )
+            if retry_after is not None:
+                return retry_after, f"source {source!r} reached resolved hourly budget ({res_limit})"
+        if fleet_res_limit > 0:
+            retry_after = self._check_rate_limit(
+                conn,
+                "SELECT COUNT(*) AS cnt, MIN(ts) AS oldest FROM resolved_events "
+                "WHERE ts > ?",
+                (window_start,),
+                fleet_res_limit,
+                ts,
+            )
+            if retry_after is not None:
+                return retry_after, f"fleet reached resolved hourly budget ({fleet_res_limit})"
+        return None, ""
+
+    def _record_resolved_budget(self, conn: sqlite3.Connection, source: str, ts: float) -> None:
+        if self.config.resolved_budget_per_hour > 0 or self.config.fleet_resolved_budget_per_hour > 0:
+            conn.execute(
+                "INSERT INTO resolved_events (source, ts) VALUES (?, ?)",
+                (source, ts),
+            )
+
     def _handle_resolved(
         self,
         conn: sqlite3.Connection,
@@ -1172,12 +1381,76 @@ class StormController:
                 reason="episode outside resolved update window",
             )
         new_count = int(existing["count"]) + 1
-        conn.execute(
-            "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, count = ? "
-            "WHERE episode_key = ?",
-            (STATE_RESOLVED, ts, ts, new_count, episode_key),
-        )
         if parent_key != "":
+            parent = conn.execute(
+                "SELECT * FROM episodes WHERE episode_key = ?",
+                (parent_key,),
+            ).fetchone()
+            rem_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM episodes "
+                "WHERE parent_episode_key = ? AND state = ? AND episode_key != ?",
+                (parent_key, STATE_FIRING, episode_key),
+            ).fetchone()
+            remaining_other = int(rem_row["cnt"]) if rem_row else 0
+            completes_parent = (
+                parent is not None
+                and parent["resolved_at"] is not None
+                and str(parent["state"]) != STATE_RESOLVED
+                and remaining_other == 0
+            )
+            if completes_parent:
+                assert parent is not None
+                parent_kind = str(parent["kind"] or "").strip().lower()
+                parent_source = str(parent["source"] or source)
+                p_incident_key = str(parent["incident_key"] or "")
+                p_affected_count = int(parent["affected_cluster_count"] or 0)
+                p_affected_clusters = tuple(_parse_cluster_sample(parent["affected_clusters_json"]))
+                if parent_kind != KIND_PR_EVENT:
+                    retry_after, limit_reason = self._check_resolved_budget(conn, parent_source, ts)
+                    if retry_after is not None:
+                        return StormDecision(
+                            decision=DECISION_RATE_LIMITED,
+                            reason=limit_reason,
+                            parent_episode_key=parent_key,
+                            retry_after_seconds=retry_after,
+                            occurrence_count=new_count,
+                            incident_key=p_incident_key,
+                            affected_cluster_count=p_affected_count,
+                            affected_clusters=p_affected_clusters,
+                        )
+                    self._record_resolved_budget(conn, parent_source, ts)
+                conn.execute(
+                    "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, count = ? "
+                    "WHERE episode_key = ?",
+                    (STATE_RESOLVED, ts, ts, new_count, episode_key),
+                )
+                conn.execute(
+                    "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, "
+                    "folded_count = MAX(0, folded_count - 1) WHERE episode_key = ?",
+                    (STATE_RESOLVED, ts, ts, parent_key),
+                )
+                if parent_kind == KIND_PR_EVENT:
+                    return StormDecision(
+                        decision=DECISION_FILTERED,
+                        reason="pr-event closed without dispatch",
+                        parent_episode_key=parent_key,
+                        occurrence_count=new_count,
+                    )
+                return StormDecision(
+                    decision=DECISION_RESOLVED_UPDATE,
+                    reason="resolved active episode after final folded child resolved",
+                    parent_episode_key=parent_key,
+                    occurrence_count=new_count,
+                    incident_key=p_incident_key,
+                    affected_cluster_count=p_affected_count,
+                    affected_clusters=p_affected_clusters,
+                )
+
+            conn.execute(
+                "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, count = ? "
+                "WHERE episode_key = ?",
+                (STATE_RESOLVED, ts, ts, new_count, episode_key),
+            )
             conn.execute(
                 "UPDATE episodes SET folded_count = MAX(0, folded_count - 1), last_seen = ? "
                 "WHERE episode_key = ?",
@@ -1191,57 +1464,64 @@ class StormController:
                 incident_key=str(existing["incident_key"] or ""),
             )
 
+        ep_kind = str(existing["kind"] or signal.get("kind") or "").strip().lower()
+        if ep_kind == KIND_PR_EVENT:
+            conn.execute(
+                "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, count = ? "
+                "WHERE episode_key = ?",
+                (STATE_RESOLVED, ts, ts, new_count, episode_key),
+            )
+            return StormDecision(
+                decision=DECISION_FILTERED,
+                reason="pr-event closed without dispatch",
+                parent_episode_key=episode_key,
+                occurrence_count=new_count,
+            )
+
         incident_key = str(existing["incident_key"] or "")
         affected_count = int(existing["affected_cluster_count"] or 0)
         affected_clusters = tuple(_parse_cluster_sample(existing["affected_clusters_json"]))
-        res_limit = self.config.resolved_budget_per_hour
-        fleet_res_limit = self.config.fleet_resolved_budget_per_hour
-        if res_limit > 0 or fleet_res_limit > 0:
-            window_start = ts - RATE_WINDOW_SECONDS
-            if res_limit > 0:
-                retry_after = self._check_rate_limit(
-                    conn,
-                    "SELECT COUNT(*) AS cnt, MIN(ts) AS oldest FROM resolved_events "
-                    "WHERE source = ? AND ts > ?",
-                    (source, window_start),
-                    res_limit,
-                    ts,
-                )
-                if retry_after is not None:
-                    return StormDecision(
-                        decision=DECISION_RATE_LIMITED,
-                        reason=f"source {source!r} reached resolved hourly budget ({res_limit})",
-                        parent_episode_key=episode_key,
-                        retry_after_seconds=retry_after,
-                        occurrence_count=new_count,
-                        incident_key=incident_key,
-                        affected_cluster_count=affected_count,
-                        affected_clusters=affected_clusters,
-                    )
-            if fleet_res_limit > 0:
-                retry_after = self._check_rate_limit(
-                    conn,
-                    "SELECT COUNT(*) AS cnt, MIN(ts) AS oldest FROM resolved_events "
-                    "WHERE ts > ?",
-                    (window_start,),
-                    fleet_res_limit,
-                    ts,
-                )
-                if retry_after is not None:
-                    return StormDecision(
-                        decision=DECISION_RATE_LIMITED,
-                        reason=f"fleet reached resolved hourly budget ({fleet_res_limit})",
-                        parent_episode_key=episode_key,
-                        retry_after_seconds=retry_after,
-                        occurrence_count=new_count,
-                        incident_key=incident_key,
-                        affected_cluster_count=affected_count,
-                        affected_clusters=affected_clusters,
-                    )
+        active_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM episodes WHERE parent_episode_key = ? AND state = ?",
+            (episode_key, STATE_FIRING),
+        ).fetchone()
+        active_children = int(active_row["cnt"]) if active_row else 0
+        if active_children > 0:
+            # Keep state='firing' with resolved_at populated until the last
+            # folded child resolves, avoiding an extra column on episodes.
             conn.execute(
-                "INSERT INTO resolved_events (source, ts) VALUES (?, ?)",
-                (source, ts),
+                "UPDATE episodes SET resolved_at = COALESCE(resolved_at, ?), "
+                "last_seen = ?, count = ? WHERE episode_key = ?",
+                (ts, ts, new_count, episode_key),
             )
+            return StormDecision(
+                decision=DECISION_DEDUPED,
+                reason=f"parent resolved while {active_children} folded child episode(s) still firing",
+                parent_episode_key=episode_key,
+                occurrence_count=new_count,
+                incident_key=incident_key,
+                affected_cluster_count=affected_count,
+                affected_clusters=affected_clusters,
+            )
+
+        retry_after, limit_reason = self._check_resolved_budget(conn, source, ts)
+        if retry_after is not None:
+            return StormDecision(
+                decision=DECISION_RATE_LIMITED,
+                reason=limit_reason,
+                parent_episode_key=episode_key,
+                retry_after_seconds=retry_after,
+                occurrence_count=new_count,
+                incident_key=incident_key,
+                affected_cluster_count=affected_count,
+                affected_clusters=affected_clusters,
+            )
+        self._record_resolved_budget(conn, source, ts)
+        conn.execute(
+            "UPDATE episodes SET state = ?, resolved_at = ?, last_seen = ?, count = ? "
+            "WHERE episode_key = ?",
+            (STATE_RESOLVED, ts, ts, new_count, episode_key),
+        )
         return StormDecision(
             decision=DECISION_RESOLVED_UPDATE,
             reason="resolved active episode",
@@ -1326,21 +1606,34 @@ class StormController:
                 session_id,
             ),
         )
+        self._inserted_since_prune += 1
 
     def _maybe_prune_locked(self, conn: sqlite3.Connection, ts: float) -> None:
         interval = max(0, int(self.config.prune_interval_seconds))
         mono_now = time.monotonic()
-        if (
-            interval > 0
-            and self._last_prune_mono is not None
-            and (mono_now - self._last_prune_mono) < interval
-            and (self._last_prune_ts is None or (ts - self._last_prune_ts) < interval)
-        ):
+        cap_trigger = 0
+        if self.config.max_episodes > 0:
+            cap_trigger = max(
+                1,
+                min(int(self.config.prune_batch_limit or 1), max(1, self.config.max_episodes // 4)),
+            )
+        due_by_inserts = cap_trigger > 0 and self._inserted_since_prune >= cap_trigger
+        due_by_time = (
+            interval <= 0
+            or self._last_prune_mono is None
+            or (mono_now - self._last_prune_mono) >= interval
+            or (self._last_prune_ts is not None and (ts - self._last_prune_ts) >= interval)
+        )
+        if not due_by_time and not due_by_inserts:
             return
-        self._last_prune_mono = mono_now
-        self._last_prune_ts = ts
-        self._prune_old_episodes(conn, ts)
-        self._prune_rate_events(conn, ts)
+        self._inserted_since_prune = 0
+        if due_by_time:
+            self._last_prune_mono = mono_now
+            self._last_prune_ts = ts
+            self._prune_old_episodes(conn, ts)
+            self._prune_rate_events(conn, ts)
+        else:
+            self._enforce_max_episodes(conn)
 
     def _prune_rate_events(self, conn: sqlite3.Connection, ts: float) -> None:
         window_start = ts - RATE_WINDOW_SECONDS
@@ -1381,16 +1674,48 @@ class StormController:
                 (STATE_INFO, ts - self.config.info_retention_seconds, batch_limit),
             )
         if self.config.max_episodes > 0:
-            total_row = conn.execute("SELECT COUNT(*) AS cnt FROM episodes").fetchone()
-            total_cnt = int(total_row["cnt"]) if total_row else 0
-            excess = total_cnt - self.config.max_episodes
-            if excess > 0:
-                conn.execute(
-                    "DELETE FROM episodes WHERE rowid IN ("
-                    "SELECT rowid FROM episodes ORDER BY last_seen ASC LIMIT ?"
-                    ")",
-                    (min(excess, batch_limit),),
-                )
+            self._enforce_max_episodes(conn)
+
+    def _enforce_max_episodes(self, conn: sqlite3.Connection) -> None:
+        if self.config.max_episodes <= 0:
+            return
+        total_row = conn.execute("SELECT COUNT(*) AS cnt FROM episodes").fetchone()
+        total_cnt = int(total_row["cnt"]) if total_row else 0
+        excess = total_cnt - self.config.max_episodes
+        if excess <= 0:
+            return
+        tiers: tuple[tuple[str, tuple[Any, ...]], ...] = (
+            (
+                "DELETE FROM episodes WHERE rowid IN ("
+                "SELECT rowid FROM episodes WHERE state = ? ORDER BY last_seen ASC LIMIT ?"
+                ")",
+                (STATE_RESOLVED,),
+            ),
+            (
+                "DELETE FROM episodes WHERE rowid IN ("
+                "SELECT rowid FROM episodes WHERE state = ? ORDER BY last_seen ASC LIMIT ?"
+                ")",
+                (STATE_INFO,),
+            ),
+            (
+                "DELETE FROM episodes WHERE rowid IN ("
+                "SELECT rowid FROM episodes WHERE parent_episode_key != '' ORDER BY last_seen ASC LIMIT ?"
+                ")",
+                (),
+            ),
+            (
+                "DELETE FROM episodes WHERE rowid IN ("
+                "SELECT rowid FROM episodes ORDER BY last_seen ASC LIMIT ?"
+                ")",
+                (),
+            ),
+        )
+        for sql, prefix_params in tiers:
+            if excess <= 0:
+                break
+            cur = conn.execute(sql, (*prefix_params, excess))
+            if cur.rowcount and cur.rowcount > 0:
+                excess -= cur.rowcount
 
     def stats(self) -> dict[str, Any]:
         """Flush buffered counters and return aggregate storm-control and episode counts."""

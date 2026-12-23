@@ -441,8 +441,8 @@ func TestInjectDoesNotRetryARejection(t *testing.T) {
 	}
 }
 
-// The failure has to be loud, name the insertId, leave the id unseen, and say
-// the record will be nacked for redelivery.
+// The failure has to be loud, name the insertId, leave the id unseen, and ack
+// non-retryable 4xx responses to avoid an infinite poison-pill nack loop.
 func TestInjectReportsAFailureWithTheInsertID(t *testing.T) {
 	daemon, url := newFakeDaemon(t)
 	daemon.injectStatus = http.StatusBadRequest
@@ -450,8 +450,8 @@ func TestInjectReportsAFailureWithTheInsertID(t *testing.T) {
 
 	logs := captureLog(t)
 	err := handler.Handle(context.Background(), driftEvent("insert-1"))
-	if err == nil {
-		t.Fatal("Handle returned nil error on a 400 inject failure, want non-nil so the message is nacked")
+	if err != nil {
+		t.Fatalf("Handle returned non-nil error on a 400 inject failure: %v (want nil to ack poison pill)", err)
 	}
 	if handler.AlreadyInjected("insert-1") {
 		t.Error("AlreadyInjected(\"insert-1\") = true after a failed inject, want false")
@@ -464,8 +464,20 @@ func TestInjectReportsAFailureWithTheInsertID(t *testing.T) {
 	if !strings.Contains(out, "insert-1") {
 		t.Errorf("the failure did not name the insert_id, which is what the change is found by:\n%s", out)
 	}
-	if !strings.Contains(out, "will be nacked for redelivery") {
-		t.Errorf("the failure did not say the record will be nacked:\n%s", out)
+	if !strings.Contains(out, "non-retryable 4xx") {
+		t.Errorf("the failure did not state it was a non-retryable 4xx:\n%s", out)
+	}
+
+	// Retryable 5xx still returns non-nil so the message is nacked.
+	daemon.mu.Lock()
+	daemon.injectStatus = http.StatusServiceUnavailable
+	daemon.mu.Unlock()
+	logs503 := captureLog(t)
+	if err := handler.Handle(context.Background(), driftEvent("insert-2")); err == nil {
+		t.Fatal("Handle returned nil on a 503 inject failure, want non-nil so the message is nacked")
+	}
+	if !strings.Contains(logs503.String(), "will be nacked for redelivery") {
+		t.Errorf("503 log did not say the record will be nacked:\n%s", logs503.String())
 	}
 }
 

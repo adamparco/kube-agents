@@ -64,6 +64,30 @@ var configConnectorSettleReasons = stringSet([]string{
 	"Unmanaged",
 })
 
+// repeatDebounceReasons are the noisy/retried event reasons added alongside
+// FailedMount and Unhealthy that require both repeat-count debouncing and
+// --settle duration before alerting. NodeNotReady stays intentionally excluded
+// because the node lifecycle controller emits it once per transition (zero
+// span) and it must fire immediately for pre-repair node snapshots; it remains
+// gated by --dedup-window.
+var repeatDebounceReasons = stringSet([]string{
+	"FailedAttachVolume",
+	"FailedProvisioning",
+	"VolumeResizeFailed",
+	"FileSystemResizeFailed",
+	"Evicted",
+	"FailedCreate",
+	"IssuanceFailed",
+	"SecretSyncedError",
+	"SyncLoadBalancerFailed",
+	"FailedSync",
+	"SyncFailed",
+	"ComparisonError",
+	"PolicyViolation",
+	"BackupFailed",
+	"RestoreFailed",
+})
+
 // defaultReasons lists the standard Event.Reason values that trigger investigations.
 // These cover typical Kubernetes workload and node failures and Config
 // Connector's reconcile failures, but operators can override this list via
@@ -102,6 +126,9 @@ type filterConfig struct {
 	// unhealthyMinCount specifies the minimum repeat threshold count for "Unhealthy"
 	// events before they pass. This prevents transient probe failures from triggering alerts.
 	unhealthyMinCount int
+	// repeatMinCount specifies the minimum repeat threshold count for
+	// repeatDebounceReasons before they pass.
+	repeatMinCount int
 	// backoffMinCount is the same leading-edge debounce for the crash-loop family
 	// (any event canonicalizing to "CrashLoopBackOff"). A genuine crash loop climbs
 	// Event.Count past the threshold within seconds; a startup race that resolves on
@@ -168,6 +195,7 @@ type filterConfig struct {
 // would catch, since every value is individually plausible.
 type filterThresholds struct {
 	unhealthyMinCount          int
+	repeatMinCount             int
 	backoffMinCount            int
 	imagePullTransientMinCount int
 	failedSchedulingMinCount   int
@@ -446,6 +474,7 @@ func newFilterConfig(reasons []string, allowNamespaces, excludeNamespaces []stri
 		allowedNamespaces:          stringSet(allowNamespaces),
 		excludedNamespaces:         stringSet(excludeNamespaces),
 		unhealthyMinCount:          orDefault(th.unhealthyMinCount),
+		repeatMinCount:             orDefault(th.repeatMinCount),
 		backoffMinCount:            orDefault(th.backoffMinCount),
 		imagePullTransientMinCount: orDefault(th.imagePullTransientMinCount),
 		failedSchedulingMinCount:   failedSchedulingMinCount,
@@ -734,6 +763,7 @@ const (
 	gateNamespaceExcluded   filterGate = "namespace_excluded"
 	gateNamespaceNotAllowed filterGate = "namespace_not_allowed"
 	gateUnhealthyMinCount   filterGate = "unhealthy_min_count"
+	gateRepeatMinCount      filterGate = "repeat_min_count"
 	gateBackoffMinCount     filterGate = "backoff_min_count"
 	gateImagePullTransient  filterGate = "imagepull_transient_min_count"
 	// gateSettle is a settle-family event whose own sightings do not yet span
@@ -840,6 +870,9 @@ func (f *filter) decideCommon(ev TriageEvent, canonical string, appliesSettle bo
 	}
 	if ev.Key.Reason == "Unhealthy" && belowMinCount(ev.Count, f.cfg.unhealthyMinCount) {
 		return gateUnhealthyMinCount
+	}
+	if _, debounce := repeatDebounceReasons[ev.Key.Reason]; debounce && belowMinCount(ev.Count, f.cfg.repeatMinCount) {
+		return gateRepeatMinCount
 	}
 	// Matched on the canonical reason, not the wire reason: kubelet's repeating
 	// crash-loop signal is Reason=BackOff ("Back-off restarting failed container"),
@@ -1230,6 +1263,9 @@ func settleApplies(canonicalReason, message string) bool {
 		return true
 	case reasonFailed:
 		return retriedConfigError(message)
+	}
+	if _, debounce := repeatDebounceReasons[canonicalReason]; debounce {
+		return true
 	}
 	_, configConnector := configConnectorSettleReasons[canonicalReason]
 	return configConnector

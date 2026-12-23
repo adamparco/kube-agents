@@ -1,35 +1,88 @@
 # Optional configuration mounted at /etc/kube-agents-signals/signals.yaml inside
 # the Platform Agent pod (reloaded automatically when the ConfigMap mtime changes).
 # Without this file, POST /v1/signals/<source> accepts all 11 built-in adapters
-# with default storm control and capture_live: false.
+# with default storm control and persists snapshots under <db_dir>/snapshots
+# (default /var/lib/kube-agents/session/snapshots) when a command_runner is set.
+#
+# When binding the standalone signals server to a non-loopback address, every
+# listed source must configure auth (mode: hmac-sha256 or bearer).
 default_budget_per_hour: 60
 dedup_window_seconds: 900
 fold_window_seconds: 300
 resolved_window_seconds: 3600
 platform_only: false
-capture_live: false
+capture_live: true
+snapshot_dir: /var/lib/kube-agents/session/snapshots
 
 sources:
   alertmanager:
     adapter: alertmanager
     budget_per_hour: 60
+    # auth:
+    #   mode: bearer
+    #   header: X-Signal-Authorization
+    #   prefix: "Bearer "
+    #   token_env: ALERTMANAGER_WEBHOOK_TOKEN
   cloud-monitoring:
     adapter: cloud-monitoring
     budget_per_hour: 60
+    # auth:
+    #   mode: bearer
+    #   header: X-Signal-Authorization
+    #   prefix: "Bearer "
+    #   token_env: CLOUD_MONITORING_WEBHOOK_TOKEN
   grafana:
     adapter: grafana
     budget_per_hour: 30
+    # auth:
+    #   mode: hmac-sha256
+    #   header: X-Grafana-Alerting-Signature
+    #   timestamp_header: X-Grafana-Alerting-Timestamp
+    #   prefix: "sha256="
+    #   hmac_signing_key_env: GRAFANA_WEBHOOK_SECRET
   datadog:
     adapter: datadog
     budget_per_hour: 30
+  pagerduty:
+    adapter: pagerduty
+    budget_per_hour: 30
+    # auth:
+    #   mode: hmac-sha256
+    #   header: X-PagerDuty-Signature
+    #   prefix: "v1="
+    #   hmac_signing_key_env: PAGERDUTY_WEBHOOK_SECRET
+  k8s-event:
+    adapter: k8s-event
+    budget_per_hour: 120
+    capture_live: true
+  drift:
+    adapter: drift
+    budget_per_hour: 60
+  generic:
+    adapter: generic
+    budget_per_hour: 60
   github-pr:
     adapter: github-pr
     budget_per_hour: 120
     capture_live: false
+    # auth:
+    #   mode: hmac-sha256
+    #   header: X-Hub-Signature-256
+    #   prefix: "sha256="
+    #   hmac_signing_key_env: GITHUB_WEBHOOK_SECRET
   gitlab-mr:
     adapter: gitlab-mr
     budget_per_hour: 120
     capture_live: false
+    # auth:
+    #   mode: bearer
+    #   header: X-Gitlab-Token
+    #   prefix: ""
+    #   token_env: GITLAB_WEBHOOK_TOKEN
   pubsub:
     adapter: pubsub
     budget_per_hour: 60
+    allowed_delegate_adapters:
+      - alertmanager
+      - cloud-monitoring
+      - k8s-event

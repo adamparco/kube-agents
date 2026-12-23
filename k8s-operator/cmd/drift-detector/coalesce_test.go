@@ -154,7 +154,7 @@ func TestBurstCoalescerGroupsSameScopeAndPayloadFields(t *testing.T) {
 	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 	e1 := makeBurstEvent("i1", "a1", "ada@example.com", "prod", "deployments", "api", "", "patch", "custom-client", t0)
 	e2 := makeBurstEvent("i2", "a2", "ada@example.com", "prod", "deployments", "web", "", "patch", "custom-client", t0.Add(2*time.Second))
-	e3 := makeBurstEvent("i3", "a3", "ada@example.com", "prod", "deployments", "worker", "", "update", "custom-client", t0.Add(4*time.Second))
+	e3 := makeBurstEvent("i3", "a3", "ada@example.com", "prod", "deployments", "worker", "", "patch", "custom-client", t0.Add(4*time.Second))
 	// Outside the 5s window -> separate event.
 	e4 := makeBurstEvent("i4", "a4", "ada@example.com", "prod", "deployments", "cron", "", "patch", "custom-client", t0.Add(10*time.Second))
 
@@ -183,6 +183,12 @@ func TestBurstCoalescerGroupsSameScopeAndPayloadFields(t *testing.T) {
 	if !reflect.DeepEqual(payloads[0].CoalescedInsertIDs, []string{"i1", "i2", "i3"}) {
 		t.Errorf("CoalescedInsertIDs = %v, want [i1 i2 i3]", payloads[0].CoalescedInsertIDs)
 	}
+	if len(payloads[0].CoalescedObjects) != 3 || payloads[0].CoalescedObjects[2].InsertID != "i3" {
+		t.Errorf("CoalescedObjects = %+v, want 3 objects ending with i3", payloads[0].CoalescedObjects)
+	}
+	if !strings.Contains(payloads[0].CoalescedSummary, "3 events coalesced") || !strings.Contains(payloads[0].CoalescedSummary, "i3") {
+		t.Errorf("CoalescedSummary = %q, want 3 events coalesced including i3", payloads[0].CoalescedSummary)
+	}
 	if !strings.Contains(payloads[0].Summary, "+2 coalesced") {
 		t.Errorf("summary = %q, want '+2 coalesced'", payloads[0].Summary)
 	}
@@ -208,9 +214,9 @@ func TestBurstCoalescerDrainAndBatchApplyAndActors(t *testing.T) {
 		// Drain across two namespaces -> 1 group
 		makeBurstEvent("d1", "ad1", "ada@example.com", "ns-a", "pods", "p1", "eviction", "create", "kubectl/v1.32", t0),
 		makeBurstEvent("d2", "ad2", "ada@example.com", "ns-b", "pods", "p2", "eviction", "create", "kubectl/v1.32", t0.Add(time.Second)),
-		// kubectl apply across two kinds in same namespace -> 1 group
+		// kubectl apply with same verb across two kinds in same namespace -> 1 group
 		makeBurstEvent("b1", "ab1", "ada@example.com", "app", "deployments", "api", "", "patch", "kubectl/v1.32", t0),
-		makeBurstEvent("b2", "ab2", "ada@example.com", "app", "services", "api", "", "create", "kubectl/v1.32", t0.Add(time.Second)),
+		makeBurstEvent("b2", "ab2", "ada@example.com", "app", "services", "api", "", "patch", "kubectl/v1.32", t0.Add(time.Second)),
 		// delete stays separate from batch-apply
 		makeBurstEvent("x1", "ax1", "ada@example.com", "app", "configmaps", "old", "", "delete", "kubectl/v1.32", t0.Add(time.Second)),
 		// Different actor -> separate group
@@ -336,5 +342,114 @@ func TestParseFlagsReadsEnvAndAllowsFlagOverride(t *testing.T) {
 	t.Setenv(burstWindowEnv, "not-a-duration")
 	if _, err := parseFlags([]string{"--project", "example-project"}); err == nil {
 		t.Error("expected error on invalid DRIFT_DETECTOR_BURST_WINDOW")
+	}
+}
+
+func TestBurstKeySeparatesVerbReconciledOwnReleaseAndBacklog(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	base := makeBurstEvent("i1", "a1", "ada@example.com", "prod", "deployments", "api", "", "create", "kubectl/v1.32", t0)
+	diffVerb := base
+	diffVerb.Record.InsertID = "i2"
+	diffVerb.Record.Verb = "delete"
+	reconciled := base
+	reconciled.Record.InsertID = "i3"
+	reconciled.Reconciled = true
+	ownStart := base
+	ownStart.Record.InsertID = "i4"
+	ownStart.Digest = true
+	ownStart.OwnRelease = ownReleaseObject
+	ownStart.ReleaseRevision = "5"
+	ownRev6 := ownStart
+	ownRev6.Record.InsertID = "i5"
+	ownRev6.ReleaseRevision = "6"
+	ownEnd := ownStart
+	ownEnd.Record.InsertID = "i7"
+	ownEnd.ReleaseRevisionEnd = "5"
+	ownCRD := ownStart
+	ownCRD.Record.InsertID = "i8"
+	ownCRD.OwnRelease = ownReleaseCRD
+	backlog := base
+	backlog.Record.InsertID = "i6"
+	backlog.Digest = true
+	backlog.Record.Backlog = true
+
+	var delivered []DriftEvent
+	coalescer := newBurstCoalescer(5*time.Second, 50, func(_ context.Context, e DriftEvent) error {
+		delivered = append(delivered, e)
+		return nil
+	}, nil)
+	for _, ev := range []DriftEvent{base, diffVerb, reconciled, ownStart, ownRev6, ownEnd, ownCRD, backlog} {
+		_ = coalescer.Handle(context.Background(), ev)
+	}
+	coalescer.Flush(context.Background(), false)
+	if len(delivered) != 8 {
+		t.Fatalf("len(delivered) = %d, want 8 distinct groups", len(delivered))
+	}
+}
+
+func TestLogDriftEventPreservesCoalescedInsertIDsInLogOnlyMode(t *testing.T) {
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	e1 := makeBurstEvent("ins-1", "a1", "ada@example.com", "prod", "deployments", "api", "", "patch", "kubectl/v1.32", t0)
+	e2 := makeBurstEvent("ins-2", "a2", "ada@example.com", "prod", "deployments", "web", "", "patch", "kubectl/v1.32", t0.Add(time.Second))
+	merged := mergeBurst([]DriftEvent{e1, e2})
+
+	logs := captureLog(t)
+	handler := newDriftInjectHandler(nil)
+	if err := handler.Handle(context.Background(), merged); err != nil {
+		t.Fatalf("log-only Handle: %v", err)
+	}
+	out := logs.String()
+	for _, want := range []string{"insert_id=ins-1", "insert_id=ins-2", "coalesced_insert_ids=[ins-2]", "coalesced_into=ins-1", "prod/deployments/web"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestNonRetryable4xxAcksAndExpiredJoinBudgetStillFlushes(t *testing.T) {
+	daemon, url := newFakeDaemon(t)
+	daemon.mu.Lock()
+	daemon.injectStatus = http.StatusRequestEntityTooLarge
+	daemon.mu.Unlock()
+
+	handler := handlerAgainst(t, url)
+	coalescer := newBurstCoalescer(5*time.Second, 50, handler.Handle, handler.AlreadyInjected)
+	filter := newDriftFilter(NewClassifier("", ""), newJoiner(nil, nil, nil, handler.AlreadyInjected, coalescer.Handle).Handle, false)
+
+	src := &fakeSource{}
+	sub := newSubscriber(src, filter.Handle, defaultMaxMessages, defaultBatchJoinBudget)
+	sub.flushBatch = coalescer.Flush
+
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	msg := receivedMessage{
+		AckID: "ack-413",
+		Data:  auditJSON(t, "ins-413", "ada@example.com", "io.k8s.apps.v1.deployments.patch", "apps/v1/namespaces/prod/deployments/api", "kubectl/v1.32", t0),
+	}
+	sub.processBatch(context.Background(), []receivedMessage{msg})
+	if !reflect.DeepEqual(src.acked, []string{"ack-413"}) || len(src.nacked) != 0 {
+		t.Fatalf("413 acked=%v nacked=%v, want [ack-413] and empty nacked", src.acked, src.nacked)
+	}
+
+	// Exhausted handleCtx (tiny joinBudget) must still flush buffered groups using a fresh flushCtx.
+	var flushCtxErr error
+	src2 := &fakeSource{}
+	c2 := newBurstCoalescer(5*time.Second, 1, func(ctx context.Context, _ DriftEvent) error {
+		flushCtxErr = ctx.Err()
+		return flushCtxErr
+	}, nil)
+	sub2 := newSubscriber(src2, func(ctx context.Context, rec AuditRecord) error {
+		time.Sleep(15 * time.Millisecond)
+		return c2.Handle(ctx, DriftEvent{Record: rec, Outcome: joinEnriched})
+	}, defaultMaxMessages, 5*time.Millisecond)
+	sub2.flushBatch = c2.Flush
+	sub2.flushBudget = time.Second
+	sub2.processBatch(context.Background(), []receivedMessage{
+		{AckID: "ack-flush", Data: auditJSON(t, "ins-f", "ada@example.com", "io.k8s.apps.v1.deployments.patch", "apps/v1/namespaces/prod/deployments/api", "kubectl/v1.32", t0)},
+	})
+	if flushCtxErr != nil {
+		t.Fatalf("flush received expired context: %v", flushCtxErr)
+	}
+	if !reflect.DeepEqual(src2.acked, []string{"ack-flush"}) || len(src2.nacked) != 0 {
+		t.Fatalf("expired joinBudget acked=%v nacked=%v, want [ack-flush] and empty", src2.acked, src2.nacked)
 	}
 }
