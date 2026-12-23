@@ -6,13 +6,13 @@ When a source `Ingress` depends on `unsupported` directives such as `configurati
 
 ## 1. Core Resource Mapping
 
-| Source Object                                     | Target Object (`apiVersion`)                                                                   | Notes                                                                                                                                                                                                                                          |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Ingress` (`networking.k8s.io/v1`)                | `Gateway` + `HTTPRoute` (`gateway.networking.k8s.io/v1`)                                       | Split listener/IP/TLS into `Gateway` and host/path routing into `HTTPRoute`.                                                                                                                                                                   |
-| `BackendConfig` (`cloud.google.com/v1`)           | `GCPBackendPolicy` (`networking.gke.io/v1`) + `HealthCheckPolicy` (`networking.gke.io/v1`)     | `healthCheck` splits into `HealthCheckPolicy`; timeout, Cloud Armor, IAP, CDN, logging, session affinity, and connection draining move to `GCPBackendPolicy`.                                                                                  |
-| `FrontendConfig` (`networking.gke.io/v1beta1`)    | `GCPGatewayPolicy` (`networking.gke.io/v1`) + redirect `HTTPRoute`                             | `sslPolicy` and `allowGlobalAccess` move to `GCPGatewayPolicy`. `redirectToHttps` becomes a separate `HTTPRoute` on the HTTP listener with a `RequestRedirect` filter (`statusCode: 301`).                                                     |
-| `ManagedCertificate` (`networking.gke.io/v1`)     | Certificate Manager `CertificateMap` (annotation `networking.gke.io/cert-map`) or TLS `Secret` | `Gateway` cannot reference `ManagedCertificate` directly. Mark `manual-review` and recommend pre-provisioning a Certificate Manager cert with DNS authorization before cutover so TLS is ready while DNS still points to the legacy `Ingress`. |
-| Cross-namespace backend `Service` or TLS `Secret` | `ReferenceGrant` (`gateway.networking.k8s.io/v1beta1`)                                         | Place in the target namespace (the namespace owning the `Service` or `Secret`).                                                                                                                                                                |
+| Source Object                                     | Target Object (`apiVersion`)                                                                  | Notes                                                                                                                                                                                                                                          |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Ingress` (`networking.k8s.io/v1`)                | `Gateway` + `HTTPRoute` (`gateway.networking.k8s.io/v1`)                                      | Split listener/IP/TLS into `Gateway` and host/path routing into `HTTPRoute`.                                                                                                                                                                   |
+| `BackendConfig` (`cloud.google.com/v1`)           | `GCPBackendPolicy` (`networking.gke.io/v1`) + `HealthCheckPolicy` (`networking.gke.io/v1`)    | `healthCheck` splits into `HealthCheckPolicy`; timeout, Cloud Armor, IAP, CDN, logging, session affinity, and connection draining move to `GCPBackendPolicy`.                                                                                  |
+| `FrontendConfig` (`networking.gke.io/v1beta1`)    | `GCPGatewayPolicy` (`networking.gke.io/v1`) + redirect `HTTPRoute`                            | `sslPolicy` and `allowGlobalAccess` move to `GCPGatewayPolicy`. `redirectToHttps` becomes a separate `HTTPRoute` on the HTTP listener with a `RequestRedirect` filter (`statusCode: 301`).                                                     |
+| `ManagedCertificate` (`networking.gke.io/v1`)     | Certificate Manager `CertificateMap` (annotation `networking.gke.io/certmap`) or TLS `Secret` | `Gateway` cannot reference `ManagedCertificate` directly. Mark `manual-review` and recommend pre-provisioning a Certificate Manager cert with DNS authorization before cutover so TLS is ready while DNS still points to the legacy `Ingress`. |
+| Cross-namespace backend `Service` or TLS `Secret` | `ReferenceGrant` (`gateway.networking.k8s.io/v1beta1`)                                        | Place in the target namespace (the namespace owning the `Service` or `Secret`).                                                                                                                                                                |
 
 ## 2. `ingress-nginx` Annotation Mapping
 
@@ -68,7 +68,7 @@ metadata:
   namespace: default
   annotations:
     # TODO(human): create Certificate Manager map via DNS auth before cutover (or use certificateRefs below).
-    networking.gke.io/cert-map: TODO_HUMAN_CERT_MAP
+    networking.gke.io/certmap: TODO_HUMAN_CERT_MAP
 spec:
   gatewayClassName: gke-l7-global-external-managed
   addresses:
@@ -87,7 +87,7 @@ spec:
       allowedRoutes:
         namespaces:
           from: Same
-      # Use tls.certificateRefs instead of cert-map annotation when terminating with a Kubernetes Secret:
+      # Use tls.certificateRefs instead of certmap annotation when terminating with a Kubernetes Secret:
       # tls:
       #   mode: Terminate
       #   certificateRefs:

@@ -16,18 +16,38 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*autopilot*"
-      - "**/*computeclass*"
-      - "**/*compute-class*"
-      - "**/*nodepool*"
-      - "**/*nodepool*/**"
-      - "**/*node-pool*"
-      - "**/*node-pool*/**"
-      - "**/*cluster*"
+      - "**/*autopilot*.yaml"
+      - "**/*autopilot*.yml"
+      - "**/*autopilot*.tf"
+      - "**/*autopilot*.tofu"
+      - "**/*computeclass*.yaml"
+      - "**/*computeclass*.yml"
+      - "**/*computeclass*.tf"
+      - "**/*computeclass*.tofu"
+      - "**/*compute-class*.yaml"
+      - "**/*compute-class*.yml"
+      - "**/*compute-class*.tf"
+      - "**/*compute-class*.tofu"
+      - "**/*nodepool*.yaml"
+      - "**/*nodepool*.yml"
+      - "**/*nodepool*.tf"
+      - "**/*nodepool*.tofu"
+      - "**/*nodepool*/**/*.yaml"
+      - "**/*nodepool*/**/*.yml"
+      - "**/*node-pool*.yaml"
+      - "**/*node-pool*.yml"
+      - "**/*node-pool*.tf"
+      - "**/*node-pool*.tofu"
+      - "**/*node-pool*/**/*.yaml"
+      - "**/*node-pool*/**/*.yml"
+      - "**/*cluster*.yaml"
+      - "**/*cluster*.yml"
+      - "**/*cluster*.tf"
+      - "**/*cluster*.tofu"
+      - "**/*gke*.tf"
+      - "**/*gke*.tofu"
       - "**/clusters/*/*.yaml"
       - "**/clusters/*/*.yml"
-      - "**/*.tf"
-      - "**/*.tofu"
   schedule:
     cron: 47 19 * * 3
     enabled: true
@@ -77,6 +97,7 @@ verification:
   invariants:
     - no_secret_values
     - no_privileged
+    - system_namespaces_excluded
     - pdb_allows_disruption
     - type: autopilot_ratio
       min_ratio: 1.0

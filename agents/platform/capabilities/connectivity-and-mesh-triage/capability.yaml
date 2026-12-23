@@ -14,6 +14,7 @@ triggers:
   chat: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - Unhealthy
         - SyncLoadBalancerFailed

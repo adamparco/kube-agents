@@ -113,7 +113,7 @@ On proactive event-triggered runs (when a managed repository is configured and a
 - For correlated regional or fleet outages (`affected_clusters > 1`), collapse into **one** rollup issue or blameless postmortem using fingerprint `<pack>:<region>:<reason>:<YYYY-MM-DD>` in the primary `gitops` repo, showing affected cluster count and at most the top 10 clusters above the fold.
 - Respect each pack's `delivery` caps (`max_open_issues`, `max_issues_per_run`, `max_prs_per_run`, `cooldown_hours`).
 
-When the `record_outcome` MCP tool is available in-cluster (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is configured), record a `kube-agents.outcome/v1` entry with `record_outcome` (keeping `verified_monthly_usd` at `0.0` and citing exact command receipts), or skip it on standalone offline runs with no ledger configured.
+When the `record_outcome` MCP tool is available in-cluster (or an explicit `outcome_ledger.db` path is configured), record a `kube-agents.outcome/v1` entry with `record_outcome` (backed by `outcome_ledger.db` in-cluster; signal storm state lives separately in `signals_storm.db`, keeping `verified_monthly_usd` at `0.0` and citing exact command receipts), or skip it on standalone offline runs with no ledger configured.
 
 ## Tooling Quick Reference
 
@@ -127,4 +127,4 @@ Invoke agentic CLIs directly in the sandbox (`PYTHONPATH=/opt/defaults/scripts` 
 - `python3 -m agentic.capabilities show <pack>`
 - `python3 -m agentic.ledger evidence --db <path> --run-id <id> --format json`
 
-For direct read-only inspection, prefer namespaced `kubectl get <kind> -n <ns> -o wide`, single-object `kubectl get -n <ns> <kind>/<name> -o json`, `kubectl describe`, `kubectl logs --tail=100 --previous`, and allowlisted `gcloud` read commands (`container operations list`, `container clusters list|describe`, `container node-pools describe`, `compute firewall-rules list`, `compute instances get-serial-port-output`, `logging read`). For GKE cluster and node-pool `gcloud` reads, use `--format='json(...)'` (or `--format=json`) rather than `table(...)` so the credential broker's `gcp.node-metadata-format` policy permits the projection.
+For direct read-only inspection, prefer namespaced `kubectl get <kind> -n <ns> -o wide`, single-object `kubectl get -n <ns> <kind>/<name> -o json`, `kubectl describe`, `kubectl logs --tail=100 --previous`, and allowlisted `gcloud` read commands (`container operations list`, `container clusters list|describe`, `container node-pools describe`, `compute firewall-rules list`, `compute instances get-serial-port-output`, `logging read`). For GKE cluster and node-pool `gcloud` reads, use `--format='json(name,location,status,currentMasterVersion,nodePools)'` (or `--format=json`) rather than `table(...)` so the credential broker's `gcp.node-metadata-format` policy permits the projection.

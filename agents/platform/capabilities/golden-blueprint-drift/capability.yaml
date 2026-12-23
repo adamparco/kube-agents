@@ -17,6 +17,7 @@ triggers:
     enabled: true
   events:
     - kind: drift
+      severity_min: warning
     - kind: alert
       severity_min: warning
       reason_regex: (?i)(drift|blueprint|compliance|conformance)
@@ -24,13 +25,20 @@ triggers:
     enabled: true
     paths:
       - .kube-agents/blueprint*.yaml
+      - .kube-agents/blueprint*.yml
       - .kube-agents/intent.yaml
-      - "**/*blueprint*"
-      - "**/*cluster*"
+      - "**/*blueprint*.yaml"
+      - "**/*blueprint*.yml"
+      - "**/*blueprint*.tf"
+      - "**/*blueprint*.tofu"
+      - "**/*cluster*.yaml"
+      - "**/*cluster*.yml"
+      - "**/*cluster*.tf"
+      - "**/*cluster*.tofu"
+      - "**/*gke*.tf"
+      - "**/*gke*.tofu"
       - "**/clusters/*/*.yaml"
       - "**/clusters/*/*.yml"
-      - "**/*.tf"
-      - "**/*.tofu"
 scope:
   default: fleet
   allow_override: true

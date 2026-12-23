@@ -13,12 +13,12 @@ references:
 triggers:
   chat: true
   schedule:
-    cron: 17 22 * * *
+    cron: 17 5 * * *
     enabled: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
-        - SYNC
         - SyncLoadBalancerFailed
         - Translate
         - FailedSync
@@ -28,17 +28,44 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*ingress*"
-      - "**/*gateway*"
-      - "**/*httproute*"
-      - "**/*route*"
-      - "**/*service*"
-      - "**/*networkpolicy*"
-      - "**/*netpol*"
-      - "**/*cilium*"
-      - "**/*dns*"
-      - "**/*firewall*"
-      - "**/networking/**"
+      - "**/*ingress*.yaml"
+      - "**/*ingress*.yml"
+      - "**/*gateway*.yaml"
+      - "**/*gateway*.yml"
+      - "**/*httproute*.yaml"
+      - "**/*httproute*.yml"
+      - "**/*route*.yaml"
+      - "**/*route*.yml"
+      - "**/service.yaml"
+      - "**/service.yml"
+      - "**/services.yaml"
+      - "**/services.yml"
+      - "**/*-service.yaml"
+      - "**/*-service.yml"
+      - "**/service-*.yaml"
+      - "**/service-*.yml"
+      - "**/svc.yaml"
+      - "**/svc.yml"
+      - "**/*-svc.yaml"
+      - "**/*-svc.yml"
+      - "**/*networkpolicy*.yaml"
+      - "**/*networkpolicy*.yml"
+      - "**/*netpol*.yaml"
+      - "**/*netpol*.yml"
+      - "**/*cilium*.yaml"
+      - "**/*cilium*.yml"
+      - "**/*dns*.yaml"
+      - "**/*dns*.yml"
+      - "**/*dns*.tf"
+      - "**/*dns*.tofu"
+      - "**/*firewall*.yaml"
+      - "**/*firewall*.yml"
+      - "**/*firewall*.tf"
+      - "**/*firewall*.tofu"
+      - "**/networking/**/*.yaml"
+      - "**/networking/**/*.yml"
+      - "**/networking/**/*.tf"
+      - "**/networking/**/*.tofu"
 scope:
   default: fleet
   allow_override: true

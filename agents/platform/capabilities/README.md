@@ -1,6 +1,6 @@
 # Built-In Capability Packs
 
-This directory holds built-in declarative capability packs loaded by `python3 -m agentic.capabilities` (see [agentic/README.md](../scripts/agentic/README.md) for the five underlying platform primitives). Run `PYTHONPATH=agents/platform/scripts python3 -m agentic.capabilities list --builtin-dir agents/platform/capabilities` to print the current pack catalog, schedules, triggers, and criteria revisions.
+This directory holds built-in declarative capability packs loaded by `python3 -m agentic.capabilities` (see [agentic/README.md](../scripts/agentic/README.md) for the five underlying platform primitives). All PRs, issues, review comments, and chat replies follow the shared output templates in [human-friendly-output.md](_shared/human-friendly-output.md). Run `PYTHONPATH=agents/platform/scripts python3 -m agentic.capabilities list --builtin-dir agents/platform/capabilities` to print the current pack catalog, schedules, triggers, and criteria revisions.
 
 ## Starter Packs by Skill
 
@@ -17,11 +17,13 @@ Each pack lives in its own DNS-1123 subdirectory matching its `name` field:
 
 ```text
 agents/platform/capabilities/
+  _shared/
+    human-friendly-output.md  # shared output standard (ignored by pack discovery)
   <pack-name>/
-    capability.yaml   # required, schema kube-agents.capability/v1
-    references/       # optional supporting Markdown/JSON files referenced without '..'
-    snapshot.yaml     # optional read-only snapshot spec
-    verify.yaml       # optional verification contract
+    capability.yaml           # required, schema kube-agents.capability/v1
+    references/               # optional supporting Markdown/JSON files referenced without '..'
+    snapshot.yaml             # optional read-only snapshot spec
+    verify.yaml               # optional verification contract
 ```
 
 ## Minimal `capability.yaml` Contract

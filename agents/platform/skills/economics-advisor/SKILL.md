@@ -78,7 +78,7 @@ such as `telemetry/metrics.json`, `outcome.json`, and `ledger.db` work directly)
 
 The exact, verified flags are listed below. **Do not call `--help`** unless a
 command returns exit code `2` (invalid arguments). **Do not call
-`agentic.capabilities list`, `show`, or `inspect`** during an active run; the
+`agentic.capabilities list` or `show`** during an active run; the
 pack manifest, merged criteria, and red lines are already loaded in context.
 **Batch independent tool calls in the same turn** (parallel file reads,
 parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
@@ -285,7 +285,11 @@ requested file writes complete.
    canary/wave draft PRs via `submit-suggestion` (or the matched
    `edit-manifest` recipe) in owning managed repos when no equivalent open PR
    exists and autonomy is not paused/`explain`, and summarize deferred waves in
-   one deduplicated rollup issue in the primary `gitops` repo. `advisory` packs
+   one deduplicated rollup issue in the primary `gitops` repo via the
+   `version-control` skill (`issue list`, `label ensure`, `issue create`,
+   `issue comment`, label `kube-agents:advisory`, and line-1 HTML marker
+   `<!-- kube-agents-finding:<pack>:deferred-waves -->` so automated issue
+   triage skips it and reruns do not duplicate it). `advisory` packs
    (`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) never open
    pull requests; on proactive or scheduled runs with confirmed findings (when
    autonomy is not paused or set to `explain`), open or update one deduplicated
@@ -295,10 +299,12 @@ requested file writes complete.
    `<!-- kube-agents-finding:<pack>:<fingerprint> -->` so findings surface
    without anyone asking in chat.
 6. **Record ledger outcome.** When the `record_outcome` MCP tool is available
-   (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is supplied or
+   (or an explicit `outcome_ledger.db` path is supplied or
    configured), build `outcome.json` with `modeled_monthly_usd` set to the
    computed pre-merge estimate and `verified_monthly_usd: 0.0`, call
-   `record_outcome` in-cluster (or `agentic.ledger record` + `summary` locally).
+   `record_outcome` in-cluster (backed by `outcome_ledger.db`; signal storm
+   state lives separately in `signals_storm.db`), or run `agentic.ledger record`
+   - `summary` locally with `--db <path>/outcome_ledger.db`.
 
 ## Fleet Scale (>20 clusters)
 
@@ -311,7 +317,9 @@ machine_family)` and multiply/sum totals in `analyze` rather than issuing one
 - When `>10` findings exist, summarize total estimated savings grouped by
   cohort/region/namespace, show at most the top 10 ranked rows above the fold
   plus `... and N more`, and use `agentic.capabilities plan-waves` for wave-PR
-  delivery plus one deduplicated rollup issue in the primary `gitops` repo.
+  delivery plus one deduplicated rollup issue in the primary `gitops` repo (via
+  `version-control` with label `kube-agents:advisory` and line-1 marker
+  `<!-- kube-agents-finding:<pack>:deferred-waves -->`).
 
 # Output Format
 

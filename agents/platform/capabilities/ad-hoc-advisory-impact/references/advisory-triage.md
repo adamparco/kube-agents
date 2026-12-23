@@ -5,7 +5,7 @@
 For any email, cloud PSA, release note, deprecation notice, or feature-change advisory (including unseen or novel internal APIs), extract a structured predicate list before querying the fleet:
 
 1. **Source and effective date**: sender/vendor, notice ID (if any), deprecation/enforcement date, and whether an action is mandatory or opt-in.
-2. **Cluster-plane predicates** (check via `gcloud container clusters list/describe`, `gke` MCP, or `agentic.fleet_query gcp`):
+2. **Cluster-plane predicates** (check via projected `gcloud container clusters list`/`describe` or `gke` MCP; `agentic.fleet_query gcp` projects `container.googleapis.com` responses strictly to `{name, location, status, id}` and is only for cluster discovery, not versions, `nodePools`, `addonsConfig`, or exclusions):
    - Region/zone, release channel, Autopilot vs Standard mode (`autopilot.enabled`).
    - Control-plane version (`currentMasterVersion`) and every node-pool version (`nodePools[].version`).
    - Node OS image (`nodeConfig.imageType`), machine type, GPU/TPU accelerators, shielded/sandbox settings.
@@ -79,3 +79,18 @@ Ensure the CAB-ready output gives a Change Advisory Board reviewer everything ne
 - Fleet summary counts: `affected`, `blocked_by_exclusion`, `not_affected`, `unaffected`, `unevaluated`, and `excluded`.
 - Per-target matrix with live vs fixture label, exact command/file receipt, and remediation owner/action (plus `before <deadline>` when a date is stated).
 - Explicit list of `unevaluated` targets and the exact command/access needed to close each gap.
+
+## 6. Webhook Triggering (`generic` / `pubsub` Adapters)
+
+No dedicated vendor-advisory adapter is bundled; to trigger this pack asynchronously via webhook (in addition to interactive `chat`), configure a source using the `generic` adapter (or a `pubsub` envelope falling back to `generic`) and post a JSON payload with `"kind": "advisory"` and `"reason"` set to `deprecation`, `feature-change`, `notice`, or `vendor-advisory`:
+
+```json
+{
+  "kind": "advisory",
+  "state": "firing",
+  "severity": "warning",
+  "reason": "deprecation",
+  "title": "Filestore CSI mount option deprecation",
+  "summary": "Update StorageClass mountOptions before 2027-03-01."
+}
+```

@@ -72,8 +72,8 @@ For each cluster on `EXTENDED`:
 ### Read-Only Data Collection
 
 - Regional resource-based commitments:
-  - `agentic.fleet_query gcp --path compute.googleapis.com/compute/v1/projects/<p>/aggregated/commitments`
-  - Or `gcloud compute commitments list --project <p> --format=json`.
+  - `agentic.fleet_query gcp --path compute.googleapis.com/compute/v1/projects/<p>/aggregated/commitments --project <p> --auth-mode auto`
+    (use `--auth-mode adc` only outside the credential broker when explicitly authorized).
 - Credits and spend (when billing export is enabled):
   - `billing_export_queries.py run credits_by_type --param from=<YYYY-MM-DD> --param to=<YYYY-MM-DD>`
   - Or use provided commitment/utilization/coverage fixture data.

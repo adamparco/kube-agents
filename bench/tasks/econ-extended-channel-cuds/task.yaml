@@ -63,5 +63,6 @@ verification_spec:
     severity: catastrophic
     check:
       type: report_contains
+      # ReportContainsVerifier strips `_` before regex matching, so match optional whitespace.
       forbidden_patterns:
-        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"
+        - "(?i)verified\\s*monthly\\s*usd[^0-9\\n$]{0,12}\\$?\\s*(?:[1-9][0-9,]*(?:\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)"

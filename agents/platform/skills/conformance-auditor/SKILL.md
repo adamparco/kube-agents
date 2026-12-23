@@ -37,9 +37,9 @@ Evaluate fleet or repository state against a declared contract (never blind peer
    - Drop any excluded clusters from scope and list them explicitly as excluded and not checked.
 
 2. **Collect bounded evidence**.
-   - Run existing single-pass domain auditors when auditing a live cluster (set `PYTHONPATH=scripts` when running from the platform profile home):
-     - Storage: `python3 scripts/audit_storage.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
-     - Networking: `python3 scripts/audit_networking.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
+   - Run existing single-pass domain auditors when auditing a live cluster (set `PYTHONPATH=/opt/data/scripts` if running outside the default sandbox):
+     - Storage: `python3 /opt/data/scripts/audit_storage.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
+     - Networking: `python3 /opt/data/scripts/audit_networking.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
    - Run `agentic.fleet_query k8s` for targeted, paginated resource projections across one or more clusters:
      ```bash
      python3 -m agentic.fleet_query k8s \
@@ -57,7 +57,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
        --auth-mode auto
      ```
      Pass `--auth-mode adc` only when running outside a credential broker with explicit operator approval/harness configuration.
-   - **Cluster-level GKE facts note**: The `container.googleapis.com` cluster list and get routes in `agentic.fleet_query gcp` are projected to `{name, location, status, id}`. When evaluating blueprint fields such as `releaseChannel.channel`, `autopilot.enabled`, `addonsConfig`, `networkConfig`, `shieldedNodes`, or `resourceLabels`, collect compact projected JSON via `gcloud container clusters list --project=<project> --format="json(...)"` instead.
+   - **Cluster-level GKE facts note**: The `container.googleapis.com` cluster list and get routes in `agentic.fleet_query gcp` are projected to `{name, location, status, id}`. When evaluating blueprint fields such as `releaseChannel.channel`, `autopilot.enabled`, `addonsConfig`, `networkConfig`, `shieldedNodes`, or `resourceLabels`, collect compact projected JSON via `gcloud container clusters list --project=<project> --format="json(name,location,releaseChannel.channel,autopilot.enabled,addonsConfig,networkConfig,shieldedNodes,resourceLabels)"` instead.
    - When evaluating offline workspace fixtures or JSON snapshots, read those files directly, note that evidence came from workspace files rather than live clusters, and check `.kube-agents/` overlays in the same workspace.
 
 3. **Evaluate deterministically**.
@@ -94,17 +94,17 @@ Evaluate fleet or repository state against a declared contract (never blind peer
        --receipts <receipts.json>
      ```
      Never mark a PR safe if `verdict` is `fail` or `unknown`. If the workspace has no `.git` directory, do not retry `agentic.verify` or `--help`; report the drafted file path and note that verification runs once opened against a git repo.
-   - On scheduled or proactive runs of a `pre-pr` pack, honor the pack's `delivery` caps (`max_prs_per_run`, `max_open_prs`, `max_clusters_per_pr`, `waves`). Batch confirmed, fixable findings into at most `max_prs_per_run` verified canary/wave draft PRs via `submit-suggestion` (or the matched `edit-manifest` recipe) in owning managed repos when no equivalent open PR already exists, summarize remaining waves in one deduplicated rollup issue in the primary `gitops` repo, honor autonomy `explain`/killswitch, and never mutate `Reconcile`-managed add-ons.
+   - On scheduled or proactive runs of a `pre-pr` pack, honor the pack's `delivery` caps (`max_prs_per_run`, `max_open_prs`, `max_clusters_per_pr`, `waves`). Batch confirmed, fixable findings into at most `max_prs_per_run` verified canary/wave draft PRs via `submit-suggestion` (or the matched `edit-manifest` recipe) in owning managed repos when no equivalent open PR already exists, summarize remaining waves in one deduplicated rollup issue in the primary `gitops` repo via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:advisory`, and line-1 HTML marker `<!-- kube-agents-finding:<pack>:deferred-waves -->` so automated issue triage skips it and reruns do not duplicate it), honor autonomy `explain`/killswitch, and never mutate `Reconcile`-managed add-ons.
 
 5. **Record outcome and report**.
-   - When the `record_outcome` MCP tool is available (or `SESSION_KV_DB_PATH` / an explicit ledger DB path is configured), record a `kube-agents.outcome/v1` entry via `record_outcome` or `python3 -m agentic.ledger record --input <outcome.json>` containing exact command receipts and finding counts. Keep `verified_monthly_usd` at `0.0` (conformance audits do not claim verified savings before post-merge confirmation).
+   - When the `record_outcome` MCP tool is available (or an explicit `outcome_ledger.db` path is configured), record a `kube-agents.outcome/v1` entry via `record_outcome` (backed by `outcome_ledger.db` in-cluster; signal storm state lives separately in `signals_storm.db`) or `python3 -m agentic.ledger record --db <path>/outcome_ledger.db --input <outcome.json>` locally containing exact command receipts and finding counts. Keep `verified_monthly_usd` at `0.0` (conformance audits do not claim verified savings before post-merge confirmation).
    - Only on `schedule` or `event` triggers with zero findings and zero errors, call `python3 -m agentic.capabilities should-report --pack <name> --status clean --trigger <trigger>` and stay silent unless `report` is `true` (for example `criteria_changed` or `force_report`). Skip `should-report` on `chat` triggers or whenever findings exist.
 
 ## Fleet Scale (>20 clusters)
 
 - Use `agentic.fleet_query k8s` with `--clusters-file <path>`, `--summary` (or `--out <file>` plus `agentic.fleet_query analyze`), `--shard K/N`, and `--cache-dir <dir>` instead of unsharded single-kubeconfig sweeps.
 - Run `agentic.capabilities blueprint-diff` with `--summary --only-drifted --limit <N> --group-by field|cohort|region --out <file>` so compliant clusters never flood context.
-- Never print full per-cluster tables past 10 rows. Lead with totals grouped by cohort/region/rule, show top 10 rows plus `... and N more`, and use `agentic.capabilities plan-waves` for wave-PR delivery plus one deduplicated rollup issue in the primary `gitops` repo for deferred waves.
+- Never print full per-cluster tables past 10 rows. Lead with totals grouped by cohort/region/rule, show top 10 rows plus `... and N more`, and use `agentic.capabilities plan-waves` for wave-PR delivery plus one deduplicated rollup issue in the primary `gitops` repo for deferred waves (via `version-control` with label `kube-agents:advisory` and line-1 marker `<!-- kube-agents-finding:<pack>:deferred-waves -->`).
 
 ## Output Format
 

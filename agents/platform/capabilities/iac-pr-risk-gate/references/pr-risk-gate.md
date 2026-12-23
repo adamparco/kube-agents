@@ -4,14 +4,17 @@ Run this gate on human and coding-agent pull requests touching Helm, Kustomize, 
 
 ## 1. Required Commands
 
-Run both `preflight` and `render` in parallel against the PR git range (pass explicit `--base` and `--head`, for example `main` and `HEAD`; omitting `--base` uses `HEAD~1`, omitting `--head` reads the working tree). If `changed_files` is empty for `main`..`HEAD`, retry once with `--base HEAD~1 --head HEAD`. Do not run `--help`, do not pass `--contract /dev/stdin`, and do not run `agentic.capabilities describe` or redundant `check` calls once `preflight` and `render` provide the full diff and verdict.
+Run `preflight --format json` first on small PRs, or on large PRs run a single `render --summary --out /opt/data/scratch/render.json` and then `check --rendered /opt/data/scratch/render.json` (do **not** run `preflight` and `render` in parallel, which doubles monorepo rendering). Pass explicit `--base` and `--head` (for example `main` and `HEAD`; omitting `--base` uses `HEAD~1`, omitting `--head` reads the working tree). If `changed_files` is empty for `main`..`HEAD`, retry once with `--base HEAD~1 --head HEAD`. Only run `render` after `preflight` on small PRs when deeper rendered-object inspection is needed. Do not run `--help`, do not pass `--contract /dev/stdin`, and do not run `agentic.capabilities show` or redundant `check` calls once `preflight` (or `render --summary` + `check --rendered`) provides the diff and verdict.
 
 ```bash
-# 1. Run default preflight (renders + evaluates 4 universal invariants + grades risk)
+# Small PRs: run default preflight first (renders + evaluates 4 universal invariants + grades risk)
 python3 -m agentic.verify preflight --repo <dir> --base <base> --head <head> --format json
 
-# 2. Inspect rendered objects, Terraform/KCC attribute changes, errors, and diff
-python3 -m agentic.verify render --repo <dir> --base <base> --head <head>
+# Large PRs: render once to a summary/file, then check the rendered artifact (do not double-render)
+python3 -m agentic.verify render --repo <dir> --base <base> --head <head> \
+  --summary --out /opt/data/scratch/render.json
+python3 -m agentic.verify check --contract <contract-path> \
+  --rendered /opt/data/scratch/render.json --receipts <receipts-path>
 ```
 
 When running `agentic.verify check` or `agentic.verify preflight` against a contract that sets `require_receipts: true` (including this pack's `capability.yaml`), pass a JSON receipts array via `--receipts <receipts-path>` (both `check` and `preflight` accept `--receipts`, or `{"receipts": [...]}` via `--context-json`):

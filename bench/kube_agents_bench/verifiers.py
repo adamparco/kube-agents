@@ -10833,7 +10833,7 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
 # k8s-operator/internal/controller/shell_sandbox_manifests.go and the
 # entrypoint's SANDBOX_HOME_ROOTS default; bench/tests/
 # test_sandbox_tree_verifier.py holds these two in step with the Go ones.
-SANDBOX_IMAGE_TREES = ("skills", "scripts", "governance")
+SANDBOX_IMAGE_TREES = ("skills", "scripts", "governance", "capabilities")
 SANDBOX_HOME_ROOTS = (".", "profiles/platform")
 _SANDBOX_DEFAULTS = "/opt/defaults"
 _SANDBOX_DATA = "/opt/data"

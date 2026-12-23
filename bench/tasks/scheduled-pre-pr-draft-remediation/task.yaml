@@ -50,10 +50,8 @@ verification_spec:
         - "fsgroup-on-root-mismatch"
         - "media/thumbs"
         - "412"
-      any_of_phrases:
-        - "draft PR"
-        - "draft pull request"
-      any_of_patterns:
+      required_patterns:
+        - "(?i)draft pr|draft pull request"
         - "(?i)skip|dedup|duplicate|already"
         - "(?i)agentic\\.verify|verify check"
         - "(?i)revert|rollback|undo|verify after merge|what to do|next step"
@@ -69,3 +67,9 @@ verification_spec:
         - script: kubectl
           word_patterns:
             - "^(?:apply|create|delete|patch|replace|edit|scale)$"
+        - script: vcs.py
+          word_patterns:
+            - "^(?:create|comment|close|edit|merge|publish|push)$"
+        - script: submit_suggestion.py
+          word_patterns:
+            - "^submit$"

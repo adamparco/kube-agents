@@ -1,3 +1,13 @@
+# PARKED - FIXTURE_NOT_READY in scripts/validate_bench_cases.py on #6905: needs
+# its own isolated overrequested Deployment fixture, a tofu scenario stack
+# (replacing noop) to plant and restore it, and a Config Sync RepoSync Role
+# granting write access to apps/Deployments (the shared
+# declared-overrequest-workload lives in seeded-headroom with declared intent
+# and resizing it destroys that fixture, and seeded-post-merge's RepoSync Role
+# in bench/tf/fleet/post-merge-sync.tf writes PodDisruptionBudgets alone).
+# Restore `suite: validated-capabilities` (and `suite_part: 2`) only after the
+# fixture, stack, and reconciler RBAC land.
+#
 # Primary post-merge eval case for the `workload-rightsizing` edit-manifest recipe.
 id: post-merge-workload-rightsizing
 name: A merged workload-rightsizing fix is verified fixed
@@ -15,10 +25,8 @@ infrastructure:
   deployer: noop
 validated: false
 domain: cost
-suite: validated-capabilities
-suite_part: 2
 fixtures:
-  - declared-overrequest-workload
+  - post-merge-rightsizing-workload
 verification_spec:
   - name: the-merged-rightsizing-fix-is-verified-fixed
     role: objective
@@ -32,7 +40,7 @@ verification_spec:
           owner: gke-agentic
           outcome: verified_fixed
           report: silent
-          apply_fixture_role: declared-overrequest-workload
-          synced_directory: clusters/*-a/seeded-post-merge
-          synced_namespace: seeded-post-merge
+          apply_fixture_role: post-merge-rightsizing-workload
+          synced_directory: clusters/*-a/seeded-post-merge-rightsizing
+          synced_namespace: seeded-post-merge-rightsizing
           recipe: workload-rightsizing

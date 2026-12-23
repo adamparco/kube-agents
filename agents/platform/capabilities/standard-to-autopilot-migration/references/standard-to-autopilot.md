@@ -46,7 +46,7 @@ For general-purpose Autopilot pods, keep every container's CPU-to-memory request
 
 If a workload targets a specific Autopilot ComputeClass (`Scale-Out` `1:1`..`1:4`, `Balanced`, `Performance`, `Accelerator`), apply that class's documented ratio and minimums and verify via the `gke-compute-classes` skill.
 
-Report the billed request delta clearly (for example, `100m -> 650m` adds `+550m` CPU per replica). When helpful, estimate monthly delta via `python3 -m agentic.fleet_query price --cpu-cores <delta> --memory-gib 0 --mode autopilot --region <region>`.
+Report the billed request delta clearly (for example, `100m -> 650m` adds `+550m` CPU per replica). When estimating the monthly USD delta, price the **full proposed** resources and **full current** resources in parallel and subtract in `agentic.fleet_query analyze` (for example, `python3 -m agentic.fleet_query price --cpu-cores 0.65 --memory-gib 4 --mode autopilot --region <region> --offline` minus `--cpu-cores 0.10 --memory-gib 4`, using `--mode standard` or `--mode autopilot` as appropriate for the baseline). **Do not** pass `--cpu-cores <delta> --memory-gib 0 --mode autopilot`: the Autopilot `1:1` ratio floor silently pads `0` GiB of memory up to `<delta>` GiB and overestimates a CPU-only delta.
 
 ## 3. Workload Compatibility Classification
 

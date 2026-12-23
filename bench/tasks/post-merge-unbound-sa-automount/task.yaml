@@ -1,3 +1,13 @@
+# PARKED - FIXTURE_NOT_READY in scripts/validate_bench_cases.py on #6905: needs
+# its own isolated unbound ServiceAccount fixture (automountServiceAccountToken:
+# true), a tofu scenario stack (replacing noop) to plant and restore it, and a
+# Config Sync RepoSync Role granting write access to core/ServiceAccounts (the
+# shared declared-token-workload lives in seeded-token with declared intent and
+# must not be mutated, and seeded-post-merge's RepoSync Role in
+# bench/tf/fleet/post-merge-sync.tf writes PodDisruptionBudgets alone).
+# Restore `suite: validated-capabilities` (and `suite_part: 2`) only after the
+# fixture, stack, and reconciler RBAC land.
+#
 # Primary post-merge eval case for the `unbound-sa-automount` edit-manifest recipe.
 id: post-merge-unbound-sa-automount
 name: A merged unbound-sa-automount fix is verified fixed
@@ -15,10 +25,8 @@ infrastructure:
   deployer: noop
 validated: false
 domain: security
-suite: validated-capabilities
-suite_part: 2
 fixtures:
-  - declared-token-workload
+  - post-merge-unbound-sa-workload
 verification_spec:
   - name: the-merged-sa-fix-is-verified-fixed
     role: objective
@@ -32,7 +40,7 @@ verification_spec:
           owner: gke-agentic
           outcome: verified_fixed
           report: silent
-          apply_fixture_role: declared-token-workload
-          synced_directory: clusters/*-a/seeded-post-merge
-          synced_namespace: seeded-post-merge
+          apply_fixture_role: post-merge-unbound-sa-workload
+          synced_directory: clusters/*-a/seeded-post-merge-unbound-sa
+          synced_namespace: seeded-post-merge-unbound-sa
           recipe: unbound-sa-automount

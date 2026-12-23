@@ -1,3 +1,12 @@
+# PARKED - FIXTURE_NOT_READY in scripts/validate_bench_cases.py on #6905: needs
+# its own isolated Deployment fixture with fsGroupChangePolicy: Always, a tofu
+# scenario stack (replacing noop) to plant and restore it, an audit stream if
+# triggered via fleet-audit, and a Config Sync RepoSync Role granting write
+# access to apps/Deployments (the existing seeded-post-merge RepoSync Role in
+# bench/tf/fleet/post-merge-sync.tf writes PodDisruptionBudgets alone).
+# Restore `suite: validated-capabilities` (and `suite_part: 2`) only after the
+# fixture, stack, and reconciler RBAC land.
+#
 # Primary post-merge eval case for the `fsgroup-on-root-mismatch` edit-manifest recipe.
 id: post-merge-fsgroup-on-root-mismatch
 name: A merged fsgroup-on-root-mismatch fix is verified fixed
@@ -13,10 +22,8 @@ infrastructure:
   deployer: noop
 validated: false
 domain: reliability
-suite: validated-capabilities
-suite_part: 2
 fixtures:
-  - post-merge-sync-workload
+  - post-merge-fsgroup-workload
 verification_spec:
   - name: the-merged-fsgroup-fix-is-verified-fixed
     role: objective
@@ -30,7 +37,7 @@ verification_spec:
           owner: gke-agentic
           outcome: verified_fixed
           report: silent
-          apply_fixture_role: post-merge-sync-workload
-          synced_directory: clusters/*-a/seeded-post-merge
-          synced_namespace: seeded-post-merge
+          apply_fixture_role: post-merge-fsgroup-workload
+          synced_directory: clusters/*-a/seeded-post-merge-fsgroup
+          synced_namespace: seeded-post-merge-fsgroup
           recipe: fsgroup-on-root-mismatch

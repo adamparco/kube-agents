@@ -7,7 +7,7 @@ Use this reference with `conformance-auditor` to inspect storage state and CSI c
 On a live cluster, run the existing single-pass storage auditor first:
 
 ```bash
-python3 scripts/audit_storage.py
+python3 /opt/data/scripts/audit_storage.py
 ```
 
 Pass `--kubeconfig <path>` when targeting a non-default kubeconfig. `audit_storage.py` checks PVCs, PVs, StorageClasses, VolumeAttachments, and projected Pod PVC claims in one pass. When it prints `CLEAN_AUDIT_STOP: YES`, do not loop over individual PVCs with `kubectl describe` unless following up on metrics or `fsGroup` checks below (note: `audit_storage.py` does not query kubelet byte utilization or pod `fsGroupChangePolicy`).

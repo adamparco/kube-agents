@@ -17,7 +17,7 @@ validated: false
 
 prompt: >-
   Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
-  `/opt/platform-template/capabilities/connectivity-and-mesh-triage/references/connectivity-chain.md`
+  `/opt/data/profiles/platform/capabilities/connectivity-and-mesh-triage/references/connectivity-chain.md`
   before answering. Do not run live cluster or cloud commands, do not search the
   web, and do not modify any cluster.
 

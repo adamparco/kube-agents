@@ -17,14 +17,22 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*ingress*"
-      - "**/*ingress*/**"
-      - "**/*gateway*"
-      - "**/*gateway*/**"
-      - "**/*httproute*"
-      - "**/*backendconfig*"
-      - "**/*frontendconfig*"
-      - "**/*referencegrant*"
+      - "**/*ingress*.yaml"
+      - "**/*ingress*.yml"
+      - "**/*ingress*/**/*.yaml"
+      - "**/*ingress*/**/*.yml"
+      - "**/*gateway*.yaml"
+      - "**/*gateway*.yml"
+      - "**/*gateway*/**/*.yaml"
+      - "**/*gateway*/**/*.yml"
+      - "**/*httproute*.yaml"
+      - "**/*httproute*.yml"
+      - "**/*backendconfig*.yaml"
+      - "**/*backendconfig*.yml"
+      - "**/*frontendconfig*.yaml"
+      - "**/*frontendconfig*.yml"
+      - "**/*referencegrant*.yaml"
+      - "**/*referencegrant*.yml"
   schedule:
     cron: 47 19 * * 2
     enabled: true

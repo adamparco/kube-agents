@@ -16,14 +16,20 @@ triggers:
     paths:
       - "**/*.tf"
       - "**/*.tofu"
-      - "**/*cluster*"
+      - "**/*cluster*.yaml"
+      - "**/*cluster*.yml"
       - "**/clusters/*/*.yaml"
       - "**/clusters/*/*.yml"
-      - "**/*nodepool*"
-      - "**/*nodepool*/**"
-      - "**/*node-pool*"
-      - "**/*node-pool*/**"
-      - "**/gcp/**"
+      - "**/*nodepool*.yaml"
+      - "**/*nodepool*.yml"
+      - "**/*nodepool*/**/*.yaml"
+      - "**/*nodepool*/**/*.yml"
+      - "**/*node-pool*.yaml"
+      - "**/*node-pool*.yml"
+      - "**/*node-pool*/**/*.yaml"
+      - "**/*node-pool*/**/*.yml"
+      - "**/gcp/**/*.yaml"
+      - "**/gcp/**/*.yml"
   events: []
 scope:
   default: pr
@@ -60,6 +66,8 @@ verification:
   require_receipts: true
   invariants:
     - type: no_secret_values
+    - type: no_privileged
+    - type: system_namespaces_excluded
     - type: pdb_allows_disruption
 risk_tier: low
 tools_required:

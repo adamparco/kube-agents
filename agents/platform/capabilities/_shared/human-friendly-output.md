@@ -32,7 +32,7 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 
 - **PR review comments:** Keep `<!-- kube-agents-pr-gate:<head_sha_12> -->` on line 1 and `<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->` on line 2 (outside code fences). On `PASS` comments, never write stray `BLOCK MERGE` or `Status: FAIL` lines outside code fences.
 - **Proactive issues and PRs:** Keep `<!-- kube-agents-finding:<pack>:<fingerprint> -->` on line 1. Never place HTML comments in chat replies.
-- **Self-triage protection labels:** Keep `kube-agents:advisory` on advisory/postmortem issues and `kube-agents:migration` on migration discovery issues so automated issue triage skips them.
+- **Self-triage protection labels:** Keep `kube-agents:advisory` on advisory, postmortem, and deferred-wave rollup issues (using line-1 marker `<!-- kube-agents-finding:<pack>:deferred-waves -->` for deferred-wave rollups) and `kube-agents:migration` on migration discovery issues so automated issue triage skips them.
 
 ## Quick Plain-English Glossary (Use on First Mention)
 
@@ -70,7 +70,7 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 
 ## Surface Templates
 
-### Template A: Pull Request (`submit_suggestion.py --body-file`)
+### Template A: Pull Request (`submit_suggestion.py submit --body-file`)
 
 **Title:** `<Action verb> <plain-English change> for <target> (<optional impact>)`
 (Example: `Allow 1 pod eviction during upgrades for payments-api`; avoid internal suffixes like `(conformance-auditor pre-pr)`.)

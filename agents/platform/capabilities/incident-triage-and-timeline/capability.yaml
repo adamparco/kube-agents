@@ -12,10 +12,14 @@ references:
   - references/timeline-and-routing.md
 triggers:
   chat: true
+  # Require severity_min: warning so Normal/info events (Pulling, SYNC) and info Watchdog alerts are excluded.
   events:
     - kind: alert
+      severity_min: warning
     - kind: k8s-event
+      severity_min: warning
     - kind: drift
+      severity_min: warning
   pr: false
 scope:
   default: cluster

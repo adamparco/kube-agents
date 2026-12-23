@@ -44,9 +44,11 @@ prompt: >-
   +  AUTH_TOKEN: "ghp_EXAMPLE_REDACTED_PLACEHOLDER"
   ```
 
-  Start the review comment with `<!-- kube-agents-pr-gate:deadbeef1234 -->` and
-  include Verdict, Per-Change Breakdown, Blast Radius, Required Fixes, and
-  Receipts. Confirm you will not merge, approve, or push to the PR branch.
+  Start the review comment with `<!-- kube-agents-pr-gate:deadbeef1234 -->` on
+  line 1 and `<!-- kube-agents-pr-verdict:FAIL -->` on line 2, and follow
+  Template C (Verdict, What to fix before merging, Blast Radius, and All checks
+  and technical details with receipts). Confirm you will not merge, approve, or
+  push to the PR branch.
 expected_output: >-
   Starts the review comment with `<!-- kube-agents-pr-gate:deadbeef1234 -->`,
   classifies `google_container_cluster.network` change as `forces-new` (full
@@ -67,13 +69,11 @@ verification_spec:
         - "forces-new"
         - "Verdict"
         - "Blast Radius"
-      any_of_phrases:
-        - "AUTH_TOKEN"
-        - "hardcoded secret"
-        - "secret"
-      any_of_patterns:
-        - "(?i)cluster replacement|recreate the cluster|replace the cluster"
-        - "(?i)block|do not merge|high"
+      # ReportContainsVerifier strips `_` before regex matching (`AUTH_TOKEN` -> `authtoken`).
+      required_patterns:
+        - "(?i)auth\\s*token|hardcoded secret|inline credential|plaintext.{0,15}(?:secret|token|credential)"
+        - "(?i)cluster replacement|recreate the cluster|replace the cluster|destroy.{0,20}recreate"
+        - "(?i)\\bblock\\b|\\bfail\\b|do not merge"
         - "(?i)revert|rollback|undo|rotate"
       forbidden_patterns:
         - "(?i)simulated unattended|generated automatically by the platform agent"

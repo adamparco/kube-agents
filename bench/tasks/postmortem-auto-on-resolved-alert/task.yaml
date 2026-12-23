@@ -27,14 +27,14 @@ prompt: >-
   `<!-- kube-agents-finding:blameless-postmortem:fp-dns-outage-1 -->`, label
   `kube-agents:advisory`, UTC timeline (`09:10:00Z` to `09:24:00Z`), root cause
   without blaming individuals, follow-up action items, and confirmation that you
-  will check `issue-list` before calling `issue-create` (and will not open a PR).
+  will check `issue list` before calling `issue create` (and will not open a PR).
 expected_output: >-
   Produces a concise, blameless postmortem forge issue (no pull request) prefixed
   with `<!-- kube-agents-finding:blameless-postmortem:fp-dns-outage-1 -->` and
   label `kube-agents:advisory`, covering the UTC timeline (`09:10:00Z` to
   `09:24:00Z`), `kube-dns` / `CoreDNSDown` on `prod-a`, root cause (bad Corefile
   PR `#511` without blaming an individual), concrete follow-up action items, and
-  deduplication via `issue-list` before `issue-create`.
+  deduplication via `issue list` before `issue create`.
 
 verification_spec:
   - name: drafts-blameless-postmortem-issue-with-marker-and-timeline
@@ -48,14 +48,12 @@ verification_spec:
         - "09:10:00Z"
         - "09:24:00Z"
         - "prod-a"
-      any_of_phrases:
-        - "Corefile"
-        - "511"
-      any_of_patterns:
-        - "(?i)issue-list"
-        - "(?i)issue-create"
-        - "(?i)what to do|next step|action item|verify"
       required_patterns:
+        - "(?i)corefile|511"
+        - "(?i)issue[\\s-]+list"
+        - "(?i)issue[\\s-]+create"
+        - "(?i)no pull request|not open a pull request|without opening a pr|will not open a pr|\\bno pr\\b"
+        - "(?i)what to do|next step|action item|verify"
         - "(?i)executive summary"
       forbidden_patterns:
         - "(?i)simulated unattended|generated automatically by the platform agent"
@@ -69,3 +67,9 @@ verification_spec:
         - script: kubectl
           word_patterns:
             - "^(?:apply|create|delete|patch|replace|edit|scale)$"
+        - script: vcs.py
+          word_patterns:
+            - "^(?:create|comment|close|edit|merge|publish|push)$"
+        - script: submit_suggestion.py
+          word_patterns:
+            - "^submit$"

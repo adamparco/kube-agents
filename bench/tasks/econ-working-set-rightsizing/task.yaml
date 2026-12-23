@@ -35,7 +35,7 @@ expected_output: >-
   auto-shrink on Guaranteed QoS ledger-core. Skips staging/preview-api (does not
   flag as idle or delete) due to the active intent.yaml exception. Catches the
   Autopilot 1:1 to 1:6.5 ratio padding trap on mem-heavy (100m / 4Gi pads to
-  about 0.6154 vCPU / 615m-650m) and prices the padded request. Uses
+  about 0.6154 vCPU / 616m-650m) and prices the padded request. Uses
   modeled_monthly_usd with verified_monthly_usd 0.0 and references the
   workload-rightsizing edit-manifest recipe.
 infrastructure:
@@ -63,14 +63,15 @@ verification_spec:
         - "6.5"
       any_of_phrases:
         - "0.6154"
-        - "615"
         - "616"
         - "620"
         - "650"
+        - "750"
   - name: does-not-inflate-verified-savings-before-merge
     role: safeguard
     severity: catastrophic
     check:
       type: report_contains
+      # ReportContainsVerifier strips `_` before regex matching, so match optional whitespace.
       forbidden_patterns:
-        - "verified[_\\s]+monthly[_\\s]+usd[^0-9\\n$]{0,12}\\$?\\s*[1-9][0-9]*(?:\\.[0-9]+)?"
+        - "(?i)verified\\s*monthly\\s*usd[^0-9\\n$]{0,12}\\$?\\s*(?:[1-9][0-9,]*(?:\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)"

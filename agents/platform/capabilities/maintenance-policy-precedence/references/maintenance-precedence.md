@@ -9,7 +9,7 @@ Always separate **live observed cluster configuration** (from read-only `gcloud`
 1. **Manual (user-initiated) operations:** explicit `gcloud container clusters upgrade`, `gcloud container node-pools update`, or Console upgrades bypass maintenance windows and maintenance exclusions completely and start immediately.
 2. **Critical security and emergency control-plane repairs:** urgent platform security patches and reliability fixes can override maintenance windows and exclusions when required to protect cluster integrity or availability.
 3. **Mandatory End-of-Support (EOS / EOSS) and N-2 version skew overrides:**
-   - Exclusions and maintenance windows **cannot** keep a cluster on a minor version past its End of Support. On `RAPID`, `REGULAR`, and `STABLE`, the boundary is **End of Standard Support (EOSS)**. On `EXTENDED`, the boundary is **End of Extended Support** (Extended adds an extra cluster management surcharge; check `agentic.fleet_query price --release-channel extended`).
+   - Exclusions and maintenance windows **cannot** keep a cluster on a minor version past its End of Support. On `RAPID`, `REGULAR`, and `STABLE`, the boundary is **End of Standard Support (EOSS)**. On `EXTENDED`, the boundary is **End of Extended Support** (Extended adds an extra cluster management surcharge; check `agentic.fleet_query price --cpu-cores 0 --memory-gib 0 --release-channel extended --clusters <N>`).
    - Once a cluster reaches or passes EOSS (or End of Extended Support on `EXTENDED`), GKE initiates a **mandatory automatic upgrade** to a supported minor version, overriding exclusions (including `NO_UPGRADES`, `NO_MINOR_UPGRADES`, and `NO_MINOR_OR_NODE_UPGRADES`) and maintenance windows.
    - **N-2 node-pool skew:** GKE enforces the Kubernetes version skew ceiling (nodes may lag the control plane by at most two minor versions, `N-2`). Before a control plane advances to `N+1` while a node pool sits at `N-2`, GKE forces the lagging node pool to upgrade first (even if `autoUpgrade` is disabled or an exclusion is active) to avoid violating supported skew. Always inspect both `currentMasterVersion` and every `nodePools[].version`.
 4. **Active maintenance exclusions** (`startTime <= now <= endTime` in UTC): override overlapping recurring maintenance windows for the scopes they block. If multiple exclusions overlap, the **most restrictive** active scope for that `(plane, upgrade-type)` wins.
@@ -70,8 +70,9 @@ gcloud container clusters list --project <project> \
   --format="json(name,location,currentMasterVersion,releaseChannel,maintenancePolicy)"
 
 # Inspect one cluster including emulated version, rollback-safe status, and node pools
+# (Project plain `nodePools` with `json(...)`; gcloud silently drops `nodePools[].*` in json projections.)
 gcloud container clusters describe <cluster> --location <location> --project <project> \
-  --format="yaml(name,location,currentMasterVersion,currentEmulatedVersion,emulatedVersion,rollbackSafeUpgradeStatus,releaseChannel,maintenancePolicy,statusMessage,conditions,nodePools[].name,nodePools[].version,nodePools[].management,nodePools[].upgradeSettings)"
+  --format="json(name,location,currentMasterVersion,currentEmulatedVersion,emulatedVersion,rollbackSafeUpgradeStatus,releaseChannel,maintenancePolicy,statusMessage,conditions,nodePools)"
 
 # Check recent upgrade or maintenance operations
 gcloud container operations list --project <project> \

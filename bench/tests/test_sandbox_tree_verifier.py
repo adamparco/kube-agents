@@ -112,6 +112,8 @@ def pod(tmp_path) -> Path:
     (defaults / "scripts" / "forge.py").write_text("print('forge')\n")
     (defaults / "governance").mkdir()
     (defaults / "governance" / "sop.md").write_text("sop\n")
+    (defaults / "capabilities" / "demo").mkdir(parents=True)
+    (defaults / "capabilities" / "demo" / "capability.yaml").write_text("name: demo\n")
     data = root / "opt" / "data"
     for home in (data, data / "profiles" / "platform"):
         home.mkdir(parents=True, exist_ok=True)
@@ -179,7 +181,7 @@ BOTH_TARGETS = [
 def test_matching_trees_pass(kubectl, pod):
     result = _check().verify(0.0)
     assert result.status == "pass", result.reason
-    assert "all 6 image trees" in result.reason
+    assert "all 8 image trees" in result.reason
 
 
 def test_the_exec_targets_the_agents_shell_sandbox_pod(kubectl, pod, monkeypatch):
@@ -195,7 +197,7 @@ def test_the_exec_targets_the_agents_shell_sandbox_pod(kubectl, pod, monkeypatch
     ]
     tail = argv[argv.index("--") + 1 :]
     assert tail[:2] == ["sh", "-c"]
-    assert tail[4:] == ["/opt/defaults", "/opt/data", "skills scripts governance", ". profiles/platform"]
+    assert tail[4:] == ["/opt/defaults", "/opt/data", "skills scripts governance capabilities", ". profiles/platform"]
 
 
 def test_the_default_pod_is_platform_agents(kubectl, pod):

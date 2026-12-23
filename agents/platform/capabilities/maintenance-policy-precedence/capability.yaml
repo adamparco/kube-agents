@@ -15,17 +15,30 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*maintenance*"
-      - "**/*exclusion*"
-      - "**/*upgrade*"
-      - "**/*cluster*"
+      - "**/*maintenance*.yaml"
+      - "**/*maintenance*.yml"
+      - "**/*maintenance*.tf"
+      - "**/*maintenance*.tofu"
+      - "**/*exclusion*.yaml"
+      - "**/*exclusion*.yml"
+      - "**/*exclusion*.tf"
+      - "**/*exclusion*.tofu"
+      - "**/*upgrade*.yaml"
+      - "**/*upgrade*.yml"
+      - "**/*upgrade*.tf"
+      - "**/*upgrade*.tofu"
+      - "**/*cluster*.yaml"
+      - "**/*cluster*.yml"
+      - "**/*cluster*.tf"
+      - "**/*cluster*.tofu"
+      - "**/*gke*.tf"
+      - "**/*gke*.tofu"
       - "**/clusters/*/*.yaml"
       - "**/clusters/*/*.yml"
-      - "**/*.tf"
-      - "**/*.tofu"
   events:
     - kind: advisory
     - kind: drift
+      severity_min: warning
   schedule:
     cron: 42 12 * * 3
     enabled: true
@@ -36,6 +49,16 @@ criteria:
   inspect_live_cluster_when_named: true
   flag_missing_maintenance_window: true
   check_eoss_and_skew_overrides: true
+criteria_bounds:
+  inspect_live_cluster_when_named:
+    type: bool
+    description: Inspect the live cluster configuration read-only when a real project and cluster are named.
+  flag_missing_maintenance_window:
+    type: bool
+    description: Flag clusters with no configured maintenancePolicy.window (upgrades may start anytime).
+  check_eoss_and_skew_overrides:
+    type: bool
+    description: Evaluate End of Standard Support and N-2 node-pool skew overrides alongside exclusions.
 red_lines:
   - id: read-only-infrastructure
     description:
