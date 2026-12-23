@@ -62,6 +62,10 @@ READS_PER_TICK_ENV = "POST_MERGE_READS_PER_TICK"
 #: forge reads at :data:`VIEW_TIMEOUT_SECONDS` each is under 4.5 minutes even when
 #: every read times out.
 READS_PER_TICK_MAX = 25
+# Extra lifecycle-only observations share the notice budget, including identity.
+VALUE_OPENING_READ_LIMIT = 6
+STATE_OPEN = "open"
+GITHUB_REPO_BASE = "https://github.com/"
 #: The forge read's ceiling, per record, on the agent pod's hop to the sandbox
 #: (``forge.call``); a run with no sandbox reaches the broker without one.
 VIEW_TIMEOUT_SECONDS = 10.0
@@ -409,6 +413,60 @@ def waiting(conn: sqlite3.Connection, now: datetime, limit: int = READS_PER_TICK
     return [(url, repo, number) for _, _, _, url, repo, number in picked[:limit]]
 
 
+def forge_login(repo: str) -> str:
+    """Use the same scoped broker identity as the post-merge report step."""
+    import forge
+
+    result = forge.call("identity", {}, repo, retry_transient=True, timeout_s=VIEW_TIMEOUT_SECONDS)
+    return forge.normalise_login((result.get("identity") or {}).get("login") or "")
+
+
+def _notice_value_openings(conn: sqlite3.Connection, view: View, now: datetime, budget: int) -> None:
+    """Observe non-fix openings only. Never classify, promote, or trigger follow-ups."""
+    from agentic.ledger import activity
+    import forge
+
+    viewers: dict[str, str] = {}
+    for url, slug, number in activity.waiting(conn, now):
+        repo = GITHUB_REPO_BASE + slug
+        if budget < 1 + int(repo not in viewers):
+            break
+        state = activity.UNKNOWN
+        done = False
+        try:
+            if repo not in viewers:
+                budget -= 1
+                viewers[repo] = ""
+                viewers[repo] = forge_login(repo)
+            if not viewers[repo]:
+                continue
+            budget -= 1
+            answer = view(repo, number)
+            if type(answer.get("number")) is not int or answer["number"] != number or answer.get("url") != url:
+                continue
+            pr = forge.PullRequest(
+                number=number, head_ref=answer.get("source") or "", author=answer.get("author") or "",
+                head_repo=answer.get("sourceRepo") or "", url=url, labels=tuple(answer.get("labels") or ()),
+            )
+            if pr.is_ignored or not forge.is_agent_pull_request(pr, slug, viewers[repo], hostless=True):
+                continue
+            if answer.get("state") not in (STATE_OPEN, STATE_CLOSED, STATE_MERGED):
+                continue
+            state = answer["state"]
+            closed = _parse_time(answer.get("closed"))
+            times = {}
+            if closed and state != STATE_OPEN:
+                times["merged_at" if state == STATE_MERGED else "closed_at"] = _now_text(closed)
+            delivered = sync_value_pr_state(repo, number, state, **times)
+            done = delivered and (state == STATE_MERGED or (
+                state == STATE_CLOSED and closed is not None and now - closed > CLOSED_GRACE
+            ))
+        except Exception as exc:  # One failed broker read must not stop the queue.
+            logger.warning("value proposal observation unavailable: %s", type(exc).__name__)
+        finally:
+            activity.record_check(conn, url, now, state, done)
+
+
 def notice_merges(
     conn: sqlite3.Connection,
     view: View = forge_view,
@@ -535,6 +593,12 @@ def notice_merges(
             elif bucket == "open" and candidate_meta.get(url, (None, None))[1] is not None:
                 sync_value_pr_state(repo, number, "open")
         seen[bucket].append(url)
+    budget = min(VALUE_OPENING_READ_LIMIT, limit - len(candidates))
+    if budget > 1:
+        try:
+            _notice_value_openings(conn, view, now, budget)
+        except sqlite3.Error as exc:
+            logger.warning("value proposal queue unavailable: %s", type(exc).__name__)
     return seen
 
 

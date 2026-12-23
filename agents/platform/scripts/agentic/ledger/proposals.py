@@ -10,6 +10,8 @@ import re
 import sqlite3
 from typing import Any
 
+import repo_ref
+
 from . import schema
 
 GITHUB_FORGE = "github"
@@ -25,6 +27,14 @@ CREATE TABLE IF NOT EXISTS outcome_proposal_refs (
     is_primary INTEGER NOT NULL,
     PRIMARY KEY (run_id, forge, repo, number)
 ) WITHOUT ROWID
+"""
+CREATE_IDENTITY_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_proposal_identity
+ON outcome_proposal_refs (forge, repo, number, is_primary, run_id)
+"""
+SELECT_PRIMARY_SQL = """
+SELECT run_id FROM outcome_proposal_refs
+WHERE forge = ? AND repo = ? AND number = ? AND is_primary = 1
 """
 DELETE_REFS_SQL = "DELETE FROM outcome_proposal_refs WHERE run_id = ?"
 INSERT_REFS_SQL = "INSERT INTO outcome_proposal_refs VALUES (?, ?, ?, ?, ?)"
@@ -76,7 +86,7 @@ def index_refs(conn: sqlite3.Connection, run_id: str, record: dict[str, Any]) ->
         return
     numbers = {number}
     if forge == GITHUB_FORGE:
-        repo = repo.lower()
+        repo = (repo_ref.try_github_slug(repo) or repo).lower()
         # Only use canonical proposal links listed alongside the primary URL.
         # Never scrape free text, issue links, other repos or review comments.
         refs = record.get("evidence_refs")
@@ -92,6 +102,20 @@ def index_refs(conn: sqlite3.Connection, run_id: str, record: dict[str, Any]) ->
         INSERT_REFS_SQL,
         ((run_id, forge, repo, n, int(n == number)) for n in sorted(numbers)),
     )
+
+
+def github_primary_ids(conn: sqlite3.Connection, repo: str, number: int) -> set[str]:
+    """Match a post-merge repository URL to GitHub runs, never to other forges.
+
+    Webhook delivery may use a bare slug, which still uses the existing exact
+    binding. An extra identity match requires a public GitHub host. A linked
+    companion must never receive the primary's status, verification or cost.
+    """
+    slug = repo_ref.try_github_slug(repo, require_host=True)
+    if not slug:
+        return set()
+    args = (GITHUB_FORGE, slug.lower(), number)
+    return {row[0] for row in conn.execute(SELECT_PRIMARY_SQL, args)}
 
 
 def summarize(

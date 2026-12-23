@@ -1398,6 +1398,35 @@ class AdversarialRegressionTests(unittest.TestCase):
         # Replaying late revert again is unchanged.
         self.assertEqual(store.record(reverted)["action"], "unchanged")
 
+    def test_post_merge_url_matches_only_the_github_primary_slug(self) -> None:
+        with closing(OutcomeStore(self.root / "post-merge.db")) as store:
+            for rid in ("first", "repeat"):
+                store.record(make_outcome(rid, status="proposed", pr_state="open"))
+            other = make_outcome("other", status="proposed", pr_state="open")
+            other["pr"].update(forge="gitlab", url="https://gitlab.com/acme/gitops/-/merge_requests/42")
+            store.record(other)
+            store.record(make_outcome("review", trigger_kind="pr", pr_state="open"))
+            # Post-merge has a repository URL; outcomes use bare owner/repo.
+            result = store.sync_pr_outcome("https://github.com/Acme/gitops", 42, "closed",
+                                           closed_at="2026-12-19T11:00:00Z")
+            self.assertEqual(result["updated_runs"], ["first", "repeat"])
+            self.assertEqual(store.get_run("first")["pr"]["state"], "closed")
+            self.assertEqual(store.get_run("other")["pr"]["state"], "open")
+            self.assertEqual(store.get_run("review")["pr"]["state"], "open")
+            self.assertEqual(store.sync_pr_outcome("https://github.com/acme/gitops", 42, "open")["updated"], 2)
+            self.assertNotIn("closed_at", store.get_run("first")["pr"])
+            self.assertEqual(store.sync_pr_outcome("https://git.example/acme/gitops", 42, "closed")["matched"], 0)
+
+    def test_post_merge_url_matches_pruned_github_proposal(self) -> None:
+        with closing(OutcomeStore(self.root / "pruned.db")) as store:
+            old = (FIXED_NOW - timedelta(days=100)).strftime(schema.UTC_ISO_FORMAT)
+            store.record(make_outcome("pruned", timestamp=old, status="proposed", pr_state="open"))
+            store.prune_old_runs(retention_days=90, now_iso=FIXED_NOW.strftime(schema.UTC_ISO_FORMAT))
+            result = store.sync_pr_outcome("https://github.com/acme/gitops", 42, "closed")
+            self.assertEqual(result["updated_tombstones"], ["pruned"])
+            report = summarize_outcomes(store, now=FIXED_NOW, days=180)
+            self.assertEqual(report["totals"]["prs_closed"], 1)
+
     def test_strict_roi_filtering_and_sync_pr_outcome_live_and_pruned(self) -> None:
         store = OutcomeStore(self.root / "roi.db")
         self.addCleanup(store.close)

@@ -818,6 +818,103 @@ class RuntimeBridgeScalePhase2Tests(unittest.TestCase):
                 self.assertEqual(runtime_bridge.resolve_signals_db_path(db_path), db_path.resolve())
                 self.assertEqual(runtime_bridge.resolve_ledger_db_path(db_path), db_path.resolve())
 
+    def test_verified_openings_reported_separately_from_capability_runs(self) -> None:
+        from datetime import timedelta
+        from agentic.ledger import evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            now = datetime.now(timezone.utc)
+            opened = (now - timedelta(minutes=3)).isoformat()
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE proposals_opened(url TEXT PRIMARY KEY, origin TEXT, opened_at TEXT)")
+                conn.executemany("INSERT INTO proposals_opened VALUES (?, ?, ?)", [
+                    ("https://github.com/acme/gitops/pull/7", "audit", opened),
+                    ("https://github.com/acme/gitops/pull/8", "console", opened),
+                    ("https://github.com/acme/gitops/pull/9", "other", opened),
+                    ("https://github.com/acme/gitops/issues/10", "console", opened),
+                    ("https://github.com/acme/gitops/pull/11", "chat", (now - timedelta(days=8)).isoformat()),
+                    ("https://github.com/acme/gitops/pull/12", "unknown", opened),
+                ])
+                conn.commit()
+            runtime_bridge.value_record(db_path, _sample_outcome("only-capability-run"))
+            summary = runtime_bridge.value_summary(db_path, days=7)
+            self.assertEqual(summary["totals"]["runs_total"], 1)
+            self.assertEqual(summary["totals"]["prs_opened"], 1)
+            self.assertEqual(summary["totals"]["verified_monthly_usd"], 0)
+            self.assertIn("proposal_activity", summary)
+            observed = summary["proposal_activity"]
+            self.assertEqual(observed["opened"], 2)
+            self.assertEqual(observed["by_origin"], {"audit": 1, "console": 1})
+            self.assertEqual(observed["by_state"]["unknown"], 2)
+            self.assertEqual(summary["report_sha256"], evidence.compute_report_sha256(summary))
+            self.assertNotIn("proposal_activity", runtime_bridge.value_summary(db_path, days=7, pack="storage-csi-guard"))
+            _, md = runtime_bridge.value_export(db_path, "md", days=7)
+            self.assertIn("2 confirmed GitHub openings", md)
+            self.assertIn("2 unknown", md)
+            _, csv_text = runtime_bridge.value_export(db_path, "csv", days=7)
+            self.assertIn("confirmed_github_openings", csv_text)
+
+    def test_watcher_closure_reaches_existing_run_without_synthesizing_a_run(self) -> None:
+        from datetime import timedelta
+        import post_merge_check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            now = datetime.now(timezone.utc)
+            repo = "https://github.com/acme/gitops"
+            runtime_bridge.value_record(db_path, _sample_outcome("existing"))
+            for number in (9, 10, 11):
+                extra = _sample_outcome(f"unverified-{number}")
+                extra["pr"].update(number=number, url=f"{repo}/pull/{number}")
+                runtime_bridge.value_record(db_path, extra)
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE proposals_opened(url TEXT PRIMARY KEY, origin TEXT, opened_at TEXT)")
+                conn.execute("CREATE TABLE post_merge_records(url TEXT PRIMARY KEY, repo TEXT, number INTEGER, "
+                             "kind TEXT, opened_at TEXT, closed_at TEXT, merged_at TEXT, merge_checked_at TEXT, outcome TEXT)")
+                conn.executemany("INSERT INTO proposals_opened VALUES (?, ?, ?)", [
+                    (f"{repo}/pull/7", "other", (now - timedelta(days=2)).isoformat()),
+                    (f"{repo}/pull/8", "console", (now - timedelta(minutes=3)).isoformat()),
+                    (f"{repo}/pull/9", "other", (now - timedelta(days=1)).isoformat()),
+                    (f"{repo}/pull/10", "other", (now - timedelta(days=1)).isoformat()),
+                    (f"{repo}/pull/12", "other", (now - timedelta(days=1)).isoformat()),
+                ])
+                conn.commit()
+
+                def sync(repo_url, number, state, **kwargs):
+                    self.assertNotIn("status", kwargs)
+                    self.assertNotIn("verified_monthly_usd", kwargs)
+                    runtime_bridge.value_sync_pr_outcome(db_path, repo_url, number, state, **kwargs)
+                    return True
+
+                checked = []
+
+                def view(repo_url, number):
+                    checked.append(number)
+                    return {
+                        "url": f"{repo_url}/pull/{number}", "number": number,
+                        "author": "unrelated" if number == 9 else "agent[bot]",
+                        "sourceRepo": "fork/gitops" if number == 10 else "acme/gitops",
+                        "source": "platform-agent/change", "closed": now.isoformat(),
+                        "state": "merged" if number == 8 else "closed",
+                    }
+
+                with (
+                    mock.patch.object(post_merge_check, "sync_value_pr_state", side_effect=sync) as send,
+                    mock.patch.object(post_merge_check, "forge_login", create=True, return_value="agent") as viewer,
+                ):
+                    post_merge_check.notice_merges(conn, view, now)
+                self.assertCountEqual(checked, [7, 8, 9, 10])
+                self.assertCountEqual([call.args[1] for call in send.call_args_list], [7, 8])
+                viewer.assert_called_once_with(repo)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM post_merge_records").fetchone()[0], 0)
+            summary = runtime_bridge.value_summary(db_path, days=7)
+            self.assertEqual(summary["totals"]["prs_closed"], 1)
+            self.assertEqual(summary["totals"]["runs_total"], 4)
+            self.assertEqual(summary["totals"]["runs_by_status"]["verified"], 0)
+            self.assertEqual(summary["proposal_activity"]["by_state"]["merged"], 1)
+            self.assertEqual(summary["proposal_activity"]["by_state"]["closed"], 0)
+
     def test_value_summary_and_refinements_ttl_cache_and_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "session_kv.db"

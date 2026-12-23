@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from agentic.capabilities import loader as cap_loader, runner as cap_runner, schema as cap_schema
-from agentic.ledger import aggregator, evidence, refinement, schema as ledger_schema, store as ledger_store
+from agentic.ledger import activity, aggregator, evidence, refinement, schema as ledger_schema, store as ledger_store
 from agentic.ledger.store import OutcomeStore
 from agentic.signals.adapters import AdapterError, list_adapters, normalize_payload_with_meta
 from agentic.signals.recorder import command_runner_from_sandbox_exec, list_snapshots
@@ -936,6 +936,10 @@ def value_summary(
     result = aggregator.summarize_outcomes(
         store, days=window, host_monthly_usd=host_cost, pack=pack_filter
     )
+    # Verified openings are a separate observation, never a pack or a run.
+    if pack_filter is None:
+        result["proposal_activity"] = activity.summary(db_path, result["window"])
+        result["report_sha256"] = evidence.compute_report_sha256(result)
     with _CACHE_LOCK:
         if _VALUE_CACHE_GEN.get(ledger_key, 0) == gen:
             if len(_VALUE_SUMMARY_CACHE) >= 256:
