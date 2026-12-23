@@ -527,12 +527,26 @@ def _host_of(repo: str) -> str:
 
 def _viewer_scope_key(repo: str) -> Optional[tuple[str, str]]:
     """Return `(host, owner)` quota/forge scope for caching `viewer_login`, or None."""
+    import gitops_workspace
+
+    cleaned = str(repo or "").strip()
+    if not cleaned:
+        return None
     try:
-        parsed = repo_ref.parse(repo)
+        parsed = repo_ref.parse(cleaned)
     except repo_ref.RepoRefError:
         return None
-    host = (parsed.host or repo_ref.GITHUB_CANONICAL_HOST).lower()
-    path = (parsed.path or "").strip("/")
+    if parsed.host:
+        host = parsed.host.lower()
+        path = (parsed.path or "").strip("/")
+    else:
+        split_host, split_path = gitops_workspace.split_host(cleaned)
+        if split_host:
+            host = split_host.lower()
+            path = split_path.strip("/")
+        else:
+            host = repo_ref.GITHUB_CANONICAL_HOST
+            path = (parsed.path or "").strip("/")
     if "/" not in path:
         return None
     owner = path.split("/", 1)[0].lower()

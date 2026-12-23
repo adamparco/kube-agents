@@ -2672,8 +2672,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         cp = h.credential_proxy
         broker = cp.vcs_broker
         chat, session_kv = cp.CALLER_ROLE_CHAT, cp.CALLER_ROLE_SESSION_KV
-        routes = (cp.DIAL_PATH, cp.TRACK_RECORD_PATH)
-        self.assertEqual(("/v1/dial", "/v1/track-record"), routes)
+        routes = (cp.REVOKE_AUTO_MARKS_PATH, cp.DIAL_PATH, cp.TRACK_RECORD_PATH)
+        self.assertEqual(("/v1/vcs/revoke-auto-marks", "/v1/dial", "/v1/track-record"), routes)
         self.assertEqual(frozenset(routes), cp.SESSION_KV_ROLE_ROUTES)
         self.assertEqual("POST", cp.SESSION_KV_ROLE_METHOD)
         self.assertIn(session_kv, cp.CALLER_ROLES)

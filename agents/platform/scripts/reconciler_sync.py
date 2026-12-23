@@ -124,6 +124,7 @@ FLUX_OCI_SOURCE_KIND = "OCIRepository"
 FLUX_HELM_REPO_SOURCE_KIND = "HelmRepository"
 FLUX_ARTIFACT_SOURCE_KINDS = frozenset({FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND})
 OCI_REVISION_ANNOTATION = "org.opencontainers.image.revision"
+OCI_SOURCE_ANNOTATION = "org.opencontainers.image.source"
 QUALIFIED_CLUSTER_PARTS = 3
 
 CONFIGSYNC_GIT_SOURCE = "git"
@@ -418,14 +419,23 @@ def _read_argo(obj: Mapping, merge: str, is_ancestor: IsAncestor | None, repo: s
     if sources:
         matching_indices, source_err = _argo_git_indices(sources, repo_filter)
         if source_err is not None:
-            raw_non_git = [str(r) for r in _list(sync.get("revisions")) if r] or (
-                [str(sync["revision"])] if sync.get("revision") else []
-            )
-            linked = _resolve_short_commit(_argo_artifact_commit(obj, raw_non_git), (merge,))
-            if linked and sync.get("status") == ARGO_SYNCED:
-                settled_art = _settled(ARGOCD, [linked], merge, is_ancestor, health)
-                if settled_art is not None:
-                    return settled_art
+            has_git_source = any(isinstance(s, dict) and _argo_is_git_source(s) for s in sources)
+            if not has_git_source:
+                annotations = _dict(_dict(obj.get("metadata")).get("annotations"))
+                art_repo_ok = True
+                if repo_filter:
+                    src_ann = _repo_key(annotations.get(OCI_SOURCE_ANNOTATION))
+                    non_git_repos = {_repo_key(s.get("repoURL")) for s in sources if isinstance(s, dict)}
+                    art_repo_ok = bool(src_ann == repo_filter or repo_filter in non_git_repos)
+                if art_repo_ok:
+                    raw_non_git = [str(r) for r in _list(sync.get("revisions")) if r] or (
+                        [str(sync["revision"])] if sync.get("revision") else []
+                    )
+                    linked = _resolve_short_commit(_argo_artifact_commit(obj, raw_non_git), (merge,))
+                    if linked and sync.get("status") == ARGO_SYNCED:
+                        settled_art = _settled(ARGOCD, [linked], merge, is_ancestor, health)
+                        if settled_art is not None:
+                            return settled_art
             return SyncReading(UNKNOWN, ARGOCD, "", source_err, health)
     elif repo_filter:
         return SyncReading(UNKNOWN, ARGOCD, "", "the Application declares no source", health)
@@ -646,8 +656,9 @@ def _read_flux_helmrelease(
     deployed_commit = _resolve_short_commit(raw_deployed_commit, (git_commit, merge))
     if not deployed_commit and (actual_kind == FLUX_HELM_CHART_KIND or artifact_source_ok) and git_commit:
         latest_digest = str(latest.get("digest") or "")
-        if latest_digest and chart_artifact_digest and latest_digest == chart_artifact_digest:
-            deployed_commit = git_commit
+        if latest_digest and chart_artifact_digest:
+            if latest_digest == chart_artifact_digest:
+                deployed_commit = git_commit
         elif chart_artifact_rev and applied_chart_rev == chart_artifact_rev:
             artifact_commit = _flux_helm_chart_commit(chart_artifact_rev)
             if artifact_commit and git_commit.startswith(artifact_commit):

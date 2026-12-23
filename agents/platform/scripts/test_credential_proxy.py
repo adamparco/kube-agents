@@ -6549,7 +6549,7 @@ class VcsRouteTest(unittest.TestCase):
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-listing", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
              "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
-             "revision-contains", "batch-list"},
+             "revision-contains", "batch-list", "commit-status-get"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -8914,11 +8914,15 @@ class RolePermitsTest(unittest.TestCase):
         calls with its own token: POST on the dial route and POST on the
         track-record route, each on the exact path."""
         role = credential_proxy.CALLER_ROLE_SESSION_KV
-        dial, track_record = credential_proxy.DIAL_PATH, credential_proxy.TRACK_RECORD_PATH
-        self.assertEqual(("/v1/dial", "/v1/track-record"), (dial, track_record))
-        self.assertEqual(frozenset({dial, track_record}), credential_proxy.SESSION_KV_ROLE_ROUTES)
+        dial, track_record, revoke = (
+            credential_proxy.DIAL_PATH,
+            credential_proxy.TRACK_RECORD_PATH,
+            credential_proxy.REVOKE_AUTO_MARKS_PATH,
+        )
+        self.assertEqual(("/v1/dial", "/v1/track-record", "/v1/vcs/revoke-auto-marks"), (dial, track_record, revoke))
+        self.assertEqual(frozenset({dial, track_record, revoke}), credential_proxy.SESSION_KV_ROLE_ROUTES)
         self.assertEqual("POST", credential_proxy.SESSION_KV_ROLE_METHOD)
-        for path in (dial, track_record):
+        for path in (dial, track_record, revoke):
             with self.subTest(admitted=path):
                 handler, principal = self._handler(path, role)
                 handler.command = "POST"
@@ -9976,6 +9980,18 @@ class MCPVcsVerbGateTest(unittest.TestCase):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):
                 with self.subTest(role=role, verb=verb):
+                    if role == credential_proxy.CALLER_ROLE_SHELL and verb in credential_proxy.SESSION_KV_VCS_VERBS:
+                        self.assertFalse(credential_proxy.vcs_verb_permitted(role, verb))
+                        handler = self._handler(verb, role, None)
+                        route = mock.Mock(return_value={})
+                        with mock.patch.object(
+                            credential_proxy.vcs_broker, "route_table", return_value={verb: route}
+                        ):
+                            handler._handle_vcs_post()
+                        self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0], handler.replies)
+                        self.assertEqual("CALLER_VERB_FORBIDDEN", handler.replies[0][1]["code"])
+                        route.assert_not_called()
+                        continue
                     self.assertTrue(credential_proxy.vcs_verb_permitted(role, verb))
                     body = None
                     tokens = credential_proxy.ClaimTokens()
@@ -9995,6 +10011,34 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         handler._handle_vcs_post()
                     self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
                     route.assert_called_once()
+
+    def test_revoke_auto_marks_allows_dial_roles_under_write_mode_none_and_blocks_shell(self):
+        verb = vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB
+        path = credential_proxy.REVOKE_AUTO_MARKS_PATH
+        self.assertEqual(f"/v1/vcs/{verb}", path)
+        self.assertEqual(credential_proxy.SESSION_KV_REPORT_ROLES, credential_proxy.required_roles(path))
+        self.assertNotIn(credential_proxy.CALLER_ROLE_SHELL, credential_proxy.required_roles(path))
+        for role in credential_proxy.SESSION_KV_REPORT_ROLES:
+            self.assertTrue(credential_proxy.vcs_verb_permitted(role, verb))
+            self.assertFalse(credential_proxy.vcs_verb_permitted(role, "proposal-view"))
+            self.assertNotIn(role, credential_proxy.required_roles("/v1/vcs/proposal-view"))
+            self.assertNotIn(role, credential_proxy.required_roles(path + "/extra"))
+            handler = self._handler(verb, role, None)
+            route = mock.Mock(return_value={"proposals_scanned": 0})
+            with mock.patch.dict(os.environ, {vcs_broker.WRITE_MODE_ENV: "none"}), mock.patch.object(
+                credential_proxy.vcs_broker, "route_table", return_value={verb: route}
+            ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True):
+                handler._handle_vcs_post()
+            self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
+            route.assert_called_once()
+        # Underscore spelling is normalized and still blocked for shell.
+        handler = self._handler(verb.replace("-", "_"), credential_proxy.CALLER_ROLE_SHELL, None)
+        route = mock.Mock(return_value={})
+        with mock.patch.object(credential_proxy.vcs_broker, "route_table", return_value={verb: route}):
+            handler._handle_vcs_post()
+        self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+        self.assertEqual("CALLER_VERB_FORBIDDEN", handler.replies[0][1]["code"])
+        route.assert_not_called()
 
 
 class VcsCapabilitiesCountTest(unittest.TestCase):
