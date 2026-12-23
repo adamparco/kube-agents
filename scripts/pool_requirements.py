@@ -77,6 +77,8 @@ PLATFORM_GSA_ROLES = {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/gkebackup.viewer",
+    "roles/containeranalysis.occurrences.viewer",
     "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",

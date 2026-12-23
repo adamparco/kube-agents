@@ -5923,5 +5923,95 @@ class PostUpgradeHealthVerificationTest(unittest.TestCase):
         self.assertIn('verify_post_upgrade_health "$target_namespace" "$restarted_agent" "$repo_dir"', main)
 
 
+class HarnessSandboxCapabilitiesGuardTest(unittest.TestCase):
+    """Harness-only retags refuse when the live shell StatefulSet lacks capabilities mounts."""
+
+    def _run(self, sts_obj, *, kubectl_rc=0, with_caps_target=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / "repo"
+            if with_caps_target:
+                manifests = repo / "k8s-operator" / "internal" / "controller"
+                manifests.mkdir(parents=True)
+                (manifests / "shell_sandbox_manifests.go").write_text(
+                    'var shellSandboxImageTrees = []string{"skills", "scripts", "governance", "capabilities"}\n',
+                    encoding="utf-8",
+                )
+            else:
+                repo.mkdir()
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            kubectl = bin_dir / "kubectl"
+            payload = "" if sts_obj is None else json.dumps(sts_obj)
+            kubectl.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s' {shlex.quote(payload)}\nexit {kubectl_rc}\n",
+                encoding="utf-8",
+            )
+            kubectl.chmod(0o755)
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+                f'check_harness_sandbox_capabilities_mount {shlex.quote(str(repo))} kubeagents-system\n'
+            )
+            return subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True,
+                text=True,
+                env=get_isolated_test_env(bin_dir=str(bin_dir)),
+            )
+
+    def _sts(self, mounts, *, mode="read-only-mounts"):
+        return {
+            "kind": "StatefulSet",
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "shell",
+                                "env": [{"name": "SANDBOX_IMAGE_TREES", "value": mode}],
+                                "volumeMounts": mounts,
+                            }
+                        ]
+                    }
+                }
+            },
+        }
+
+    def test_refuses_when_read_only_capabilities_mounts_are_missing_or_writable(self):
+        cases = [
+            [],
+            [{"mountPath": "/opt/data/capabilities", "readOnly": True}],
+            [
+                {"mountPath": "/opt/data/capabilities", "readOnly": True},
+                {"mountPath": "/opt/data/profiles/platform/capabilities", "readOnly": False},
+            ],
+        ]
+        for mounts in cases:
+            with self.subTest(mounts=mounts):
+                proc = self._run(self._sts(mounts))
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("--upgrade-mode=operator", proc.stdout)
+
+    def test_allows_when_both_mounts_present_or_target_predates_tree_or_unreadable(self):
+        both = [
+            {"mountPath": "/opt/data/capabilities", "readOnly": True},
+            {"mountPath": "/opt/data/profiles/platform/capabilities", "readOnly": True},
+        ]
+        for label, kwargs in (
+            ("both-ro", {"sts_obj": self._sts(both)}),
+            ("old-target", {"sts_obj": self._sts([]), "with_caps_target": False}),
+            ("kubectl-fail", {"sts_obj": None, "kubectl_rc": 1}),
+            ("non-sts-json", {"sts_obj": {"kind": "CustomResourceDefinition"}}),
+        ):
+            with self.subTest(label=label):
+                proc = self._run(**kwargs)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_main_warns_on_unset_litellm_budget(self):
+        text = _UPGRADE_SH.read_text(encoding="utf-8")
+        main = text[text.index("main() {"):]
+        self.assertIn('warn_litellm_budget_unset_from_env "false"', main)
+
+
 if __name__ == "__main__":
     unittest.main()

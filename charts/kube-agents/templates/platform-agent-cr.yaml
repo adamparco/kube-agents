@@ -868,18 +868,36 @@ spec:
         {{- end }}
       {{- end }}
     {{- end }}
-    {{- if $diskRedaction }}
+    {{- $signalsConfigMap := ((.Values.platformAgent.deployment | default dict).signalsConfigMap) | default "" }}
+    {{- if or $diskRedaction (ne $signalsConfigMap "") }}
     extraVolumes:
+      {{- if $diskRedaction }}
       - name: redaction-rules
         configMap:
           name: litellm-config
           items:
             - key: redaction.yaml
               path: redaction.yaml
+      {{- end }}
+      {{- if ne $signalsConfigMap "" }}
+      - name: signals-config
+        configMap:
+          name: {{ $signalsConfigMap | quote }}
+          items:
+            - key: signals.yaml
+              path: signals.yaml
+      {{- end }}
     extraVolumeMounts:
+      {{- if $diskRedaction }}
       - name: redaction-rules
         mountPath: /etc/kube-agents-redaction
         readOnly: true
+      {{- end }}
+      {{- if ne $signalsConfigMap "" }}
+      - name: signals-config
+        mountPath: /etc/kube-agents-signals
+        readOnly: true
+      {{- end }}
     {{- end }}
     {{- /*
       Checked here, on the operator's defaults with the override merged over

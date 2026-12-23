@@ -1014,7 +1014,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         command-not-found behind its `|| echo WARN` and the test would stay green.
         """
         block = _extract_shell_block('if [ -d "$CLUSTER_TEMPLATE" ]; then')
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
         script += block
@@ -1101,7 +1101,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         """When the real cluster SOUL.md template is synced onto a cluster profile,
         the startup loop stamps the target cluster identity from config.yaml."""
         block = _extract_shell_block('if [ -d "$CLUSTER_TEMPLATE" ]; then')
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
         script += block
@@ -1165,7 +1165,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         operator-mounted plugin is a symlink; the loop must leave both as they are.
         """
         block = _extract_shell_block('if [ -d "$CLUSTER_TEMPLATE" ]; then')
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
         # The two definitions sit above the block's opener. The shipped plugin list runs
@@ -1275,7 +1275,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         wrapper = venv / "python3"
         wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
         wrapper.chmod(0o755)
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         script += _extract_readonly("CLUSTER_BOOT_STAMP_FILE") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
@@ -1480,7 +1480,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         block = _extract_shell_block('if [ -d "$CLUSTER_TEMPLATE" ]; then')
         source = _ENTRYPOINT.read_text(encoding="utf-8")
         plugin_list = next(line for line in source.splitlines() if line.startswith("CLUSTER_IMAGE_PLUGINS="))
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
         script += plugin_list + "\n" + block
@@ -1548,7 +1548,7 @@ class RemoteMcpUserAgentRepairTest(unittest.TestCase):
         self.assertIn("CLUSTER_SHARED_PLUGINS", preamble, "the plugin refresh's definitions moved")
         # CLUSTER_TEMPLATE comes from the fixture through the environment, as in the sibling test.
         preamble = "\n".join(line for line in preamble.splitlines() if not line.startswith("CLUSTER_TEMPLATE="))
-        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n"
+        script = "set -e\n" + _extract_readonly("OLD_SHIPPED_STALE_TIMEOUT_SECONDS") + "\n" + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS") + "\n"
         for name in _CLUSTER_LOOP_FUNCTIONS:
             script += _extract_shell_function(name) + "\n"
         script += preamble + "\n" + block
@@ -2088,8 +2088,63 @@ _CLUSTER_LOOP_FUNCTIONS = (
     "sync_profile_skills",
     "backfill_config_from_template",
     "migrate_stale_timeout_from_template",
+    "migrate_context_file_max_chars_from_template",
     "repair_remote_mcp_user_agent",
 )
+
+
+class ContextFileMaxCharsMigrationTest(unittest.TestCase):
+    """Non-force-synced configs move from the old 100000 cap to the template's value."""
+
+    def _migrate(self, template, live):
+        script = (
+            _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS")
+            + "\n"
+            + _extract_shell_function("migrate_context_file_max_chars_from_template")
+            + '\nmigrate_context_file_max_chars_from_template "$1" "$2"\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            template_path = root / "template.yaml"
+            live_path = root / "live.yaml"
+            template_path.write_text(yaml.safe_dump(template, sort_keys=False), encoding="utf-8")
+            live_path.write_text(yaml.safe_dump(live, sort_keys=False), encoding="utf-8")
+            venv = root / "install" / ".venv" / "bin"
+            venv.mkdir(parents=True)
+            wrapper = venv / "python3"
+            wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o755)
+            before = live_path.read_bytes()
+            proc = subprocess.run(
+                ["sh", "-c", script, "sh", str(template_path), str(live_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env={"PATH": "/usr/bin:/bin", "INSTALL_DIR": str(root / "install")},
+            )
+            after = live_path.read_bytes()
+            return proc, yaml.safe_load(after), before == after
+
+    def test_old_shipped_cap_moves_to_template_value(self):
+        proc, migrated, unchanged = self._migrate(
+            {"context_file_max_chars": 120000},
+            {"context_file_max_chars": 100000, "monitoring": {"install_id": "keep"}},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(unchanged)
+        self.assertEqual(migrated["context_file_max_chars"], 120000)
+        self.assertEqual(migrated["monitoring"]["install_id"], "keep")
+
+    def test_custom_cap_is_preserved(self):
+        for custom in (80000, 150000):
+            with self.subTest(custom=custom):
+                proc, migrated, unchanged = self._migrate(
+                    {"context_file_max_chars": 120000},
+                    {"context_file_max_chars": custom},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(unchanged)
+                self.assertEqual(migrated["context_file_max_chars"], custom)
 
 
 class StaleTimeoutMigrationTest(unittest.TestCase):
@@ -2827,8 +2882,18 @@ class PlatformFrontDoorTest(unittest.TestCase):
             wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
             wrapper.chmod(0o755)
 
-            script = "set -e\n" + _extract_shell_function("platform_is_front_door") + "\n"
-            for name in ("backfill_config_from_template", "repair_remote_mcp_user_agent"):
+            script = (
+                "set -e\n"
+                + _extract_readonly("OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS")
+                + "\n"
+                + _extract_shell_function("platform_is_front_door")
+                + "\n"
+            )
+            for name in (
+                "backfill_config_from_template",
+                "migrate_context_file_max_chars_from_template",
+                "repair_remote_mcp_user_agent",
+            ):
                 script += _extract_shell_function(name) + "\n"
             script += block
             proc = subprocess.run(
