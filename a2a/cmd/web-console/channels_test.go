@@ -85,6 +85,90 @@ func TestChannelsListTheirOwnKindOnly(t *testing.T) {
 	}
 }
 
+func TestAlertSilentHandoffKeepsActivityNotAReply(t *testing.T) {
+	// A drift alert can have four rows but no answer: prompt, tool call,
+	// successful delegation and a silent planning turn.
+	const id = "k8s-evt-685ea526"
+	const subject = "Triage out-of-band change to qa/services/checkout on demo"
+	fake, h := setup(t)
+	fake.seed(id, "api_server", "Triage "+id)
+	fake.mu.Lock()
+	fake.post(id, "user", "- `title`: `"+subject+"`")
+	fake.post(id, "assistant", nil)
+	fake.postTool(id, "tool", "kanban_create", `{"ok":true,"task_id":"t_68ca84fd"}`)
+	last := fake.post(id, "assistant", "[SILENT]")
+	fake.mu.Unlock()
+
+	posts := postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+	if sum := posts[id].Summary; sum == nil || sum.Subject != subject || sum.Latest != "" || sum.Replies != 0 {
+		t.Errorf("alerts[%s] summary = %+v, want the subject and no reply", id, sum)
+	}
+	tr := decode[transcriptResponse](t, serve(h, transcriptReq(id)))
+	if len(tr.Messages) != 2 || tr.LatestID != last {
+		t.Fatalf("transcript(%s) = %+v, want prompt and handoff through %d", id, tr, last)
+	}
+	if m := tr.Messages[1]; m.Content != "" || len(m.Steps) != 1 || m.Steps[0].TaskID != "t_68ca84fd" {
+		t.Errorf("transcript(%s) handoff = %+v, want the delegation step without a reply", id, m)
+	}
+}
+
+func TestAlertShowsSpecialistReportUntilSynthesis(t *testing.T) {
+	const id = "k8s-evt-df026331"
+	const ack = "checking qa/deployments/checkout on demo."
+	const result = "The checkout pod can't mount its ConfigMap."
+	fake, h := setup(t)
+	fake.seed(id, "api_server", "Triage "+id)
+	fake.mu.Lock()
+	fake.post(id, "user", "Triage checkout")
+	fake.postTool(id, "tool", "kanban_create", `{"ok":true,"task_id":"t_f1180a0e"}`)
+	fake.post(id, "assistant", ack)
+	fake.post(id, "user", "[kanban] Task t_other completed.\nResult: Unrelated result")
+	fake.mu.Unlock()
+	posts := postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+	if sum := posts[id].Summary; sum == nil || sum.Latest != ack || sum.Replies != 1 {
+		t.Errorf("pending alerts[%s] summary = %+v, want only the acknowledgement", id, sum)
+	}
+
+	fake.mu.Lock()
+	fake.post(id, "user", "[kanban] Task t_f1180a0e completed.\nAssignee: @platform\nResult: "+result+"\nDetails")
+	last := fake.post(id, "assistant", " [silent]\n")
+	fake.mu.Unlock()
+	posts = postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+	if sum := posts[id].Summary; sum == nil || sum.Latest != result || sum.Replies != 2 {
+		t.Errorf("completed alerts[%s] summary = %+v, want acknowledgement and report, latest %q", id, sum, result)
+	}
+	tr := decode[transcriptResponse](t, serve(h, transcriptReq(id)))
+	if tr.LatestID != last || len(tr.Messages) != 4 || tr.Messages[3].Author != authorKanban {
+		t.Errorf("transcript(%s) = %+v, want report last and cursor %d", id, tr, last)
+	}
+
+	const answer = "Restore the missing ConfigMap."
+	fake.mu.Lock()
+	fake.post(id, "assistant", answer)
+	fake.post(id, "assistant", "[SILENT]")
+	fake.mu.Unlock()
+	posts = postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+	if sum := posts[id].Summary; sum == nil || sum.Latest != answer || sum.Replies != 3 {
+		t.Errorf("final alerts[%s] summary = %+v, want latest %q and 3 replies", id, sum, answer)
+	}
+}
+
+func TestPollHidesOnlyStandaloneAssistantSilence(t *testing.T) {
+	const id = "web-console-0123456789abcdef0123456789abcdef"
+	fake, h := setup(t)
+	fake.seed(id, "api_server", "Web console")
+	fake.mu.Lock()
+	fake.post(id, "user", "[SILENT]")
+	fake.post(id, "assistant", "[SILENT] is a marker.")
+	last := fake.post(id, "assistant", "[SILENT]")
+	fake.mu.Unlock()
+
+	poll := decode[sessionMessagesResponse](t, serve(h, messagesReq(id, "")))
+	if poll.LatestID != last || len(poll.Messages) != 2 || poll.Messages[0].Content != "[SILENT]" || poll.Messages[1].Content != "[SILENT] is a marker." {
+		t.Errorf("messages(%s) = %+v, want user text and explanation with cursor %d", id, poll, last)
+	}
+}
+
 func TestChannelsCapThePosts(t *testing.T) {
 	fake, h := setup(t)
 	for i := range channelPostsLimit + 5 {
