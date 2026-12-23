@@ -1430,6 +1430,10 @@ class HandleTransitionTest(ResolverTest):
             self.report(), state="escalation-needed", forge=forge
         )
         self.assertEqual(payload["new_state"], "escalation-needed")
+        body = forge.one("issue-comment")["body"]
+        self.assertTrue(body.startswith("# findings"))
+        self.assertIn("will not trigger", body)
+        self.assertIn("remove `status:escalation-needed`", body)
         self.assertNotIn("issue-close", forge.verbs())
         self.assertEqual(forge.issues["acme/toolkit"][0]["state"], "open")
         self.assertEqual(
