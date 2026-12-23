@@ -46,6 +46,7 @@ TRIGGER_CHAT = "chat"
 TRIGGER_SCHEDULE = "schedule"
 TRIGGER_EVENT = "event"
 TRIGGER_PR = "pr"
+LEGACY_POSTMERGE_PREFIX = "legacy-postmerge-"
 
 CAPABILITY_KIND_RESPONDER = "responder"
 
@@ -93,6 +94,14 @@ ALLOWED_PR_URL_SCHEMES = ("http://", "https://")
 
 class ValidationError(ValueError):
     """Raised when an outcome record violates ``kube-agents.outcome/v1``."""
+
+
+def is_pr_review(trigger_kind: str, run_id: str) -> bool:
+    return trigger_kind == TRIGGER_PR and not run_id.startswith(LEGACY_POSTMERGE_PREFIX)
+
+
+def is_verified(status: str, pr_state: str, is_review: bool) -> bool:
+    return not is_review and status == STATUS_VERIFIED and pr_state in (PR_STATE_MERGED, PR_STATE_NONE)
 
 
 def utc_now_iso() -> str:
