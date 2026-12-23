@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import schema
+from . import evidence, schema
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
 SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 134217728
@@ -32,9 +34,22 @@ LAZY_PRUNE_INTERVAL_SECONDS = 3600.0
 DEFAULT_MIN_REPEATED_OCCURRENCES = 3
 DEFAULT_LIMIT_PER_CAPABILITY = 10
 DEFAULT_MAX_SAMPLE_RUN_IDS = 10
+DEFAULT_EVIDENCE_PER_CAP_LIMIT = 10
+DEFAULT_EVIDENCE_MAX_RUNS = 50
+MAX_ROLLUP_INT = 1 << 62
 PERCENTILE_95 = 0.95
 LEGACY_POSTMERGE_PREFIX = "legacy-postmerge-"
 ALLOWED_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+SHARED_DB_ENV = "AGENTIC_SHARED_DB"
+ISOLATE_DBS_ENV = "AGENTIC_ISOLATE_DBS"
+SESSION_KV_DB_FILENAME = "session_kv.db"
+LEDGER_DB_FILENAME = "outcome_ledger.db"
+SQLITE_JOURNAL_MODE_ENV = "SQLITE_JOURNAL_MODE"
+DEFAULT_JOURNAL_MODE = "WAL"
+ALLOWED_JOURNAL_MODES = frozenset({"WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "OFF"})
+META_KEY_LEGACY_MIGRATED = "legacy_ledger_migrated"
+META_KEY_PRUNED_CUTOFF = "pruned_cutoff_iso"
+META_KEY_REFS_BACKFILLED = "run_refs_backfilled_v1"
 MIN_TIMESTAMP_SENTINEL = "0000-01-01T00:00:00Z"
 LEGACY_NO_FORGE_REPO = "no_forge/local"
 LEGACY_INTERNAL_DIRS = frozenset({"_declared", "_state", "_report", "run-starts"})
@@ -117,6 +132,59 @@ CREATE TABLE IF NOT EXISTS outcome_daily_rollups (
 )
 """
 
+CREATE_PRUNED_TOMBSTONES_SQL = """
+CREATE TABLE IF NOT EXISTS pruned_run_tombstones (
+    run_id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    capability_kind TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pr_state TEXT NOT NULL,
+    pr_edited_by_human INTEGER NOT NULL,
+    is_pr_review INTEGER NOT NULL,
+    findings_count INTEGER NOT NULL,
+    findings_fixed INTEGER NOT NULL,
+    incidents_triaged INTEGER NOT NULL,
+    incidents_avoided INTEGER NOT NULL,
+    modeled_monthly_usd REAL NOT NULL,
+    verified_monthly_usd REAL NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    token_cost_usd REAL NOT NULL,
+    runs_with_cost INTEGER NOT NULL,
+    pr_repo TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER,
+    session_id TEXT NOT NULL DEFAULT '',
+    pruned_at TEXT NOT NULL
+)
+"""
+
+CREATE_MIGRATION_META_SQL = """
+CREATE TABLE IF NOT EXISTS migration_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+
+CREATE_OUTCOME_RUN_PRS_SQL = """
+CREATE TABLE IF NOT EXISTS outcome_run_prs (
+    run_id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES outcome_runs(run_id) ON DELETE CASCADE
+)
+"""
+
+CREATE_OUTCOME_RUN_SESSIONS_SQL = """
+CREATE TABLE IF NOT EXISTS outcome_run_sessions (
+    run_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES outcome_runs(run_id) ON DELETE CASCADE
+)
+"""
+
 CREATE_INDEX_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_outcome_runs_timestamp_cov ON outcome_runs (
@@ -160,9 +228,164 @@ CREATE_INDEX_STATEMENTS = (
         capability, finding_key, timestamp, run_id
     )
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_daily_rollups_cap_day ON outcome_daily_rollups (
+        capability, day
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pruned_tombstones_pr ON pruned_run_tombstones (
+        pr_repo, pr_number, run_id
+    ) WHERE pr_repo != '' AND pr_number IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pruned_tombstones_session ON pruned_run_tombstones (
+        session_id, run_id
+    ) WHERE session_id != ''
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pruned_tombstones_day ON pruned_run_tombstones (
+        day
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_outcome_run_prs_repo_num ON outcome_run_prs (
+        repo, pr_number, run_id
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_outcome_run_sessions_sid ON outcome_run_sessions (
+        session_id, run_id
+    )
+    """,
 )
 
 SELECT_BY_RUN_ID_SQL = "SELECT record_json FROM outcome_runs WHERE run_id = ?"
+SELECT_TOMBSTONE_BY_RUN_ID_SQL = "SELECT * FROM pruned_run_tombstones WHERE run_id = ?"
+SELECT_TOMBSTONES_BY_PR_SQL = """
+SELECT * FROM pruned_run_tombstones
+WHERE pr_repo != '' AND pr_number IS NOT NULL AND pr_repo = ? AND pr_number = ?
+ORDER BY run_id ASC
+"""
+SELECT_TOMBSTONES_BY_SESSION_SQL = """
+SELECT * FROM pruned_run_tombstones
+WHERE session_id != '' AND session_id = ?
+ORDER BY run_id ASC
+"""
+SELECT_RUN_IDS_BY_PR_SQL = """
+SELECT run_id FROM outcome_run_prs
+WHERE repo = ? AND pr_number = ?
+ORDER BY run_id ASC
+"""
+SELECT_RUN_IDS_BY_SESSION_SQL = """
+SELECT run_id FROM outcome_run_sessions
+WHERE session_id = ?
+ORDER BY run_id ASC
+"""
+SELECT_RECENT_RUN_IDS_BY_CAP_WINDOW_SQL = """
+SELECT run_id, timestamp, capability, status
+FROM outcome_runs
+WHERE capability = ? AND timestamp >= ? AND timestamp <= ?
+ORDER BY timestamp DESC, run_id ASC
+LIMIT ?
+"""
+SELECT_META_SQL = "SELECT value FROM migration_meta WHERE key = ?"
+UPSERT_META_SQL = """
+INSERT INTO migration_meta (key, value, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT(key) DO UPDATE SET
+    value = excluded.value,
+    updated_at = excluded.updated_at
+"""
+DELETE_RUN_PR_SQL = "DELETE FROM outcome_run_prs WHERE run_id = ?"
+UPSERT_RUN_PR_SQL = """
+INSERT INTO outcome_run_prs (run_id, repo, pr_number)
+VALUES (?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+    repo = excluded.repo,
+    pr_number = excluded.pr_number
+"""
+DELETE_RUN_SESSION_SQL = "DELETE FROM outcome_run_sessions WHERE run_id = ?"
+UPSERT_RUN_SESSION_SQL = """
+INSERT INTO outcome_run_sessions (run_id, session_id)
+VALUES (?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+    session_id = excluded.session_id
+"""
+SELECT_ROLLUP_ROW_SQL = """
+SELECT
+    runs_count, findings_total, findings_fixed, incidents_triaged,
+    incidents_avoided, modeled_monthly_usd, verified_monthly_usd,
+    input_tokens, output_tokens, token_cost_usd, runs_with_cost
+FROM outcome_daily_rollups
+WHERE day = ? AND capability = ? AND capability_kind = ? AND trigger_kind = ?
+  AND status = ? AND pr_state = ? AND pr_edited_by_human = ? AND is_pr_review = ?
+"""
+UPSERT_TOMBSTONE_SQL = """
+INSERT INTO pruned_run_tombstones (
+    run_id, day, capability, capability_kind, trigger_kind, status,
+    pr_state, pr_edited_by_human, is_pr_review,
+    findings_count, findings_fixed, incidents_triaged, incidents_avoided,
+    modeled_monthly_usd, verified_monthly_usd,
+    input_tokens, output_tokens, token_cost_usd, runs_with_cost,
+    pr_repo, pr_number, session_id, pruned_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+    day = excluded.day,
+    capability = excluded.capability,
+    capability_kind = excluded.capability_kind,
+    trigger_kind = excluded.trigger_kind,
+    status = excluded.status,
+    pr_state = excluded.pr_state,
+    pr_edited_by_human = excluded.pr_edited_by_human,
+    is_pr_review = excluded.is_pr_review,
+    findings_count = excluded.findings_count,
+    findings_fixed = excluded.findings_fixed,
+    incidents_triaged = excluded.incidents_triaged,
+    incidents_avoided = excluded.incidents_avoided,
+    modeled_monthly_usd = excluded.modeled_monthly_usd,
+    verified_monthly_usd = excluded.verified_monthly_usd,
+    input_tokens = excluded.input_tokens,
+    output_tokens = excluded.output_tokens,
+    token_cost_usd = excluded.token_cost_usd,
+    runs_with_cost = excluded.runs_with_cost,
+    pr_repo = excluded.pr_repo,
+    pr_number = excluded.pr_number,
+    session_id = excluded.session_id,
+    pruned_at = excluded.pruned_at
+"""
+SELECT_PRUNE_CANDIDATES_SQL = """
+SELECT
+    r.run_id,
+    substr(r.timestamp, 1, 10) AS day,
+    r.capability,
+    r.capability_kind,
+    r.trigger_kind,
+    r.status,
+    r.pr_state,
+    r.pr_edited_by_human,
+    CASE WHEN r.trigger_kind = 'pr' AND substr(r.run_id, 1, 17) != 'legacy-postmerge-' THEN 1 ELSE 0 END AS is_pr_review,
+    r.findings_count,
+    r.findings_fixed,
+    CASE WHEN r.trigger_kind = 'event' OR r.capability_kind = 'responder' OR r.time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END AS incidents_triaged,
+    r.incidents_avoided,
+    r.modeled_monthly_usd,
+    r.verified_monthly_usd,
+    r.input_tokens,
+    r.output_tokens,
+    r.token_cost_usd,
+    CASE WHEN r.token_cost_usd > 0 THEN 1 ELSE 0 END AS runs_with_cost,
+    COALESCE(p.repo, '') AS pr_repo,
+    p.pr_number AS pr_number,
+    COALESCE(s.session_id, '') AS session_id
+FROM outcome_runs AS r
+LEFT JOIN outcome_run_prs AS p ON p.run_id = r.run_id
+LEFT JOIN outcome_run_sessions AS s ON s.run_id = r.run_id
+WHERE r.timestamp < ?
+ORDER BY r.timestamp ASC
+LIMIT ?
+"""
+DELETE_RUN_BY_ID_SQL = "DELETE FROM outcome_runs WHERE run_id = ?"
 
 SELECT_WINDOW_METRICS_SQL = """
 SELECT
@@ -330,12 +553,34 @@ SELECT
     SUM(CASE WHEN trigger_kind = 'event' OR capability_kind = 'responder' OR time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END) AS incidents_triaged,
     SUM(incidents_avoided) AS incidents_avoided,
     SUM(modeled_monthly_usd) AS modeled_monthly_usd,
-    SUM(CASE WHEN status != 'reverted' THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
+    SUM(CASE WHEN status = 'verified' AND (pr_state IS NULL OR pr_state NOT IN ('closed', 'open')) THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
     SUM(token_cost_usd) AS token_cost_usd,
     SUM(CASE WHEN token_cost_usd > 0 THEN 1 ELSE 0 END) AS runs_with_cost,
     SUM(CASE WHEN time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END) AS triage_count
 FROM outcome_runs
 WHERE timestamp >= ? AND timestamp <= ?
+GROUP BY capability, status, pr_state, pr_edited_by_human, is_pr_review
+"""
+
+SELECT_AGGREGATE_RUNS_BY_CAP_SQL = """
+SELECT
+    capability,
+    status,
+    pr_state,
+    pr_edited_by_human,
+    CASE WHEN trigger_kind = 'pr' AND substr(run_id, 1, 17) != 'legacy-postmerge-' THEN 1 ELSE 0 END AS is_pr_review,
+    COUNT(*) AS runs_count,
+    SUM(findings_count) AS findings_total,
+    SUM(findings_fixed) AS findings_fixed,
+    SUM(CASE WHEN trigger_kind = 'event' OR capability_kind = 'responder' OR time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END) AS incidents_triaged,
+    SUM(incidents_avoided) AS incidents_avoided,
+    SUM(modeled_monthly_usd) AS modeled_monthly_usd,
+    SUM(CASE WHEN status = 'verified' AND (pr_state IS NULL OR pr_state NOT IN ('closed', 'open')) THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
+    SUM(token_cost_usd) AS token_cost_usd,
+    SUM(CASE WHEN token_cost_usd > 0 THEN 1 ELSE 0 END) AS runs_with_cost,
+    SUM(CASE WHEN time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END) AS triage_count
+FROM outcome_runs
+WHERE capability = ? AND timestamp >= ? AND timestamp <= ?
 GROUP BY capability, status, pr_state, pr_edited_by_human, is_pr_review
 """
 
@@ -352,11 +597,32 @@ SELECT
     SUM(incidents_triaged) AS incidents_triaged,
     SUM(incidents_avoided) AS incidents_avoided,
     SUM(modeled_monthly_usd) AS modeled_monthly_usd,
-    SUM(CASE WHEN status != 'reverted' THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
+    SUM(CASE WHEN status = 'verified' AND (pr_state IS NULL OR pr_state NOT IN ('closed', 'open')) THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
     SUM(token_cost_usd) AS token_cost_usd,
     SUM(runs_with_cost) AS runs_with_cost
 FROM outcome_daily_rollups
 WHERE day >= ? AND day <= ?
+GROUP BY capability, status, pr_state, pr_edited_by_human, is_pr_review
+"""
+
+SELECT_AGGREGATE_ROLLUPS_BY_CAP_SQL = """
+SELECT
+    capability,
+    status,
+    pr_state,
+    pr_edited_by_human,
+    is_pr_review,
+    SUM(runs_count) AS runs_count,
+    SUM(findings_total) AS findings_total,
+    SUM(findings_fixed) AS findings_fixed,
+    SUM(incidents_triaged) AS incidents_triaged,
+    SUM(incidents_avoided) AS incidents_avoided,
+    SUM(modeled_monthly_usd) AS modeled_monthly_usd,
+    SUM(CASE WHEN status = 'verified' AND (pr_state IS NULL OR pr_state NOT IN ('closed', 'open')) THEN verified_monthly_usd ELSE 0.0 END) AS verified_monthly_usd,
+    SUM(token_cost_usd) AS token_cost_usd,
+    SUM(runs_with_cost) AS runs_with_cost
+FROM outcome_daily_rollups
+WHERE capability = ? AND day >= ? AND day <= ?
 GROUP BY capability, status, pr_state, pr_edited_by_human, is_pr_review
 """
 
@@ -365,6 +631,12 @@ SELECT capability, COUNT(*) AS cnt
 FROM outcome_runs
 WHERE timestamp >= ? AND timestamp <= ? AND time_to_triage_s IS NOT NULL
 GROUP BY capability
+"""
+
+SELECT_TRIAGE_COUNT_FOR_CAP_SQL = """
+SELECT COUNT(*) AS cnt
+FROM outcome_runs
+WHERE capability = ? AND timestamp >= ? AND timestamp <= ? AND time_to_triage_s IS NOT NULL
 """
 
 SELECT_TRIAGE_AT_OFFSET_SQL = """
@@ -421,6 +693,14 @@ CORE_QUERY_PLAN_SPECS: tuple[tuple[str, str, tuple[Any, ...]], ...] = (
     ("query_by_status", SELECT_BY_STATUS_SQL, ("verified", "2026-01-01T00:00:00Z", 50)),
     ("query_by_pr_state", SELECT_BY_PR_STATE_SQL, ("merged", "2026-01-01T00:00:00Z", 50)),
     ("query_repeated_findings", SELECT_REPEATED_FINDINGS_SQL, ("2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z")),
+    ("get_tombstone", SELECT_TOMBSTONE_BY_RUN_ID_SQL, ("run-1",)),
+    ("tombstones_by_pr", SELECT_TOMBSTONES_BY_PR_SQL, ("acme/gitops", 42)),
+    ("tombstones_by_session", SELECT_TOMBSTONES_BY_SESSION_SQL, ("sess-1",)),
+    ("runs_by_pr", SELECT_RUN_IDS_BY_PR_SQL, ("acme/gitops", 42)),
+    ("runs_by_session", SELECT_RUN_IDS_BY_SESSION_SQL, ("sess-1",)),
+    ("aggregate_runs_by_cap", SELECT_AGGREGATE_RUNS_BY_CAP_SQL, ("audit-a", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z")),
+    ("aggregate_rollups_by_cap", SELECT_AGGREGATE_ROLLUPS_BY_CAP_SQL, ("audit-a", "2026-01-01", "2026-12-31")),
+    ("recent_runs_by_cap_window", SELECT_RECENT_RUN_IDS_BY_CAP_WINDOW_SQL, ("audit-a", "2026-01-01T00:00:00Z", "2026-12-31T23:59:59Z", 10)),
 )
 
 POST_MERGE_MARKER_KEYS = frozenset(
@@ -447,6 +727,39 @@ LEGACY_ORIGIN_TO_TRIGGER = {
 }
 
 
+def resolve_ledger_db_path(db_path: str | Path) -> Path:
+    """Return the SQLite path for the outcome ledger (sibling DB when isolated).
+
+    Matches ``agentic.runtime_bridge.resolve_ledger_db_path``: redirects
+    ``session_kv.db`` to sibling ``outcome_ledger.db`` unless
+    ``AGENTIC_SHARED_DB=1`` or ``AGENTIC_ISOLATE_DBS=0``.
+    """
+    base = Path(db_path).resolve()
+    if os.environ.get(SHARED_DB_ENV, "").strip() == "1":
+        return base
+    if os.environ.get(ISOLATE_DBS_ENV, "1").strip() == "0":
+        return base
+    if base.name == SESSION_KV_DB_FILENAME:
+        return base.parent / LEDGER_DB_FILENAME
+    return base
+
+
+def resolve_journal_mode() -> str:
+    """Return the validated SQLite journal mode from ``SQLITE_JOURNAL_MODE``."""
+    raw = os.environ.get(SQLITE_JOURNAL_MODE_ENV, "").strip().upper()
+    if not raw:
+        return DEFAULT_JOURNAL_MODE
+    if raw not in ALLOWED_JOURNAL_MODES:
+        raise schema.ValidationError(
+            f"{SQLITE_JOURNAL_MODE_ENV} must be one of {sorted(ALLOWED_JOURNAL_MODES)}, got {raw!r}"
+        )
+    return raw
+
+
+def _is_pr_review(trigger_kind: str, run_id: str) -> bool:
+    return trigger_kind == schema.TRIGGER_PR and not run_id.startswith(LEGACY_POSTMERGE_PREFIX)
+
+
 def _rollup_parts(
     rec: dict[str, Any],
 ) -> tuple[tuple[Any, ...], tuple[int | float, ...]]:
@@ -457,7 +770,7 @@ def _rollup_parts(
     pr = rec["pr"]
     impact = rec["impact"]
     usage = rec["token_usage"]
-    is_pr_review = 1 if (trigger_kind == schema.TRIGGER_PR and not run_id.startswith(LEGACY_POSTMERGE_PREFIX)) else 0
+    is_pr_review = 1 if _is_pr_review(trigger_kind, run_id) else 0
     incidents_triaged = (
         1
         if (
@@ -494,6 +807,135 @@ def _rollup_parts(
     return key, metrics
 
 
+def _tombstone_rollup_parts(
+    row: sqlite3.Row,
+) -> tuple[tuple[Any, ...], tuple[int | float, ...]]:
+    key = (
+        str(row["day"]),
+        str(row["capability"]),
+        str(row["capability_kind"]),
+        str(row["trigger_kind"]),
+        str(row["status"]),
+        str(row["pr_state"]),
+        int(row["pr_edited_by_human"]),
+        int(row["is_pr_review"]),
+    )
+    metrics: tuple[int | float, ...] = (
+        1,
+        int(row["findings_count"]),
+        int(row["findings_fixed"]),
+        int(row["incidents_triaged"]),
+        int(row["incidents_avoided"]),
+        float(row["modeled_monthly_usd"]),
+        float(row["verified_monthly_usd"]),
+        int(row["input_tokens"]),
+        int(row["output_tokens"]),
+        float(row["token_cost_usd"]),
+        int(row["runs_with_cost"]),
+    )
+    return key, metrics
+
+
+def _upsert_tombstone_from_parts(
+    conn: sqlite3.Connection,
+    run_id: str,
+    key: tuple[Any, ...],
+    metrics: tuple[int | float, ...],
+    pr_repo: str,
+    pr_number: int | None,
+    session_id: str,
+    pruned_at: str,
+) -> None:
+    conn.execute(
+        UPSERT_TOMBSTONE_SQL,
+        (
+            run_id,
+            key[0],
+            key[1],
+            key[2],
+            key[3],
+            key[4],
+            key[5],
+            int(key[6]),
+            int(key[7]),
+            int(metrics[1]),
+            int(metrics[2]),
+            int(metrics[3]),
+            int(metrics[4]),
+            float(metrics[5]),
+            float(metrics[6]),
+            int(metrics[7]),
+            int(metrics[8]),
+            float(metrics[9]),
+            int(metrics[10]),
+            pr_repo,
+            pr_number,
+            session_id,
+            pruned_at,
+        ),
+    )
+
+
+_ROLLUP_FLOAT_INDICES = frozenset({5, 6, 9})
+
+
+def _check_rollup_delta_safe(
+    conn: sqlite3.Connection,
+    key: tuple[Any, ...],
+    delta: tuple[int | float, ...],
+) -> None:
+    for idx, val in enumerate(delta):
+        if idx in _ROLLUP_FLOAT_INDICES:
+            if not math.isfinite(float(val)):
+                raise schema.ValidationError("rollup USD delta must be finite")
+        elif abs(int(val)) > MAX_ROLLUP_INT:
+            raise schema.ValidationError("rollup integer delta exceeds safe bounds")
+    existing = conn.execute(SELECT_ROLLUP_ROW_SQL, key).fetchone()
+    if existing is None:
+        for idx in _ROLLUP_FLOAT_INDICES:
+            if abs(float(delta[idx])) > schema.MAX_USD_ROLLUP:
+                raise schema.ValidationError("rollup USD sum exceeds safe maximum")
+        return
+    for idx, dval in enumerate(delta):
+        cur = existing[idx]
+        if idx in _ROLLUP_FLOAT_INDICES:
+            cur_f = float(cur)
+            if not math.isfinite(cur_f):
+                raise schema.ValidationError("existing rollup row contains non-finite USD value")
+            total_f = cur_f + float(dval)
+            if not math.isfinite(total_f) or abs(total_f) > schema.MAX_USD_ROLLUP:
+                raise schema.ValidationError("rollup USD sum overflowed safe bounds")
+        else:
+            total_i = int(cur) + int(dval)
+            if abs(total_i) > MAX_ROLLUP_INT:
+                raise schema.ValidationError("rollup integer sum overflowed safe bounds")
+
+
+def _apply_rollup_key_delta(
+    conn: sqlite3.Connection,
+    old_key: tuple[Any, ...] | None,
+    old_metrics: tuple[int | float, ...] | None,
+    new_key: tuple[Any, ...],
+    new_metrics: tuple[int | float, ...],
+) -> None:
+    if old_key is None or old_metrics is None:
+        _check_rollup_delta_safe(conn, new_key, new_metrics)
+        conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *new_metrics))
+        return
+    if old_key == new_key:
+        delta = tuple(n - o for n, o in zip(new_metrics, old_metrics))
+        if any(val != 0 for val in delta):
+            _check_rollup_delta_safe(conn, new_key, delta)
+            conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *delta))
+        return
+    neg_old = tuple(-o for o in old_metrics)
+    _check_rollup_delta_safe(conn, old_key, neg_old)
+    _check_rollup_delta_safe(conn, new_key, new_metrics)
+    conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*old_key, *neg_old))
+    conn.execute(DELETE_EMPTY_ROLLUP_SQL, old_key)
+    conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *new_metrics))
+
+
 def _apply_rollup_update(
     conn: sqlite3.Connection,
     old_rec: dict[str, Any] | None,
@@ -501,18 +943,80 @@ def _apply_rollup_update(
 ) -> None:
     new_key, new_metrics = _rollup_parts(new_rec)
     if old_rec is None:
-        conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *new_metrics))
+        _apply_rollup_key_delta(conn, None, None, new_key, new_metrics)
         return
     old_key, old_metrics = _rollup_parts(old_rec)
-    if old_key == new_key:
-        delta = tuple(n - o for n, o in zip(new_metrics, old_metrics))
-        if any(val != 0 for val in delta):
-            conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *delta))
-        return
-    neg_old = tuple(-o for o in old_metrics)
-    conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*old_key, *neg_old))
-    conn.execute(DELETE_EMPTY_ROLLUP_SQL, old_key)
-    conn.execute(UPSERT_ROLLUP_DELTA_SQL, (*new_key, *new_metrics))
+    _apply_rollup_key_delta(conn, old_key, old_metrics, new_key, new_metrics)
+
+
+def _sync_run_refs(conn: sqlite3.Connection, normalized: dict[str, Any]) -> None:
+    run_id = str(normalized["run_id"])
+    conn.execute(DELETE_RUN_PR_SQL, (run_id,))
+    pr = normalized["pr"]
+    if (
+        pr["repo"]
+        and pr["number"] is not None
+        and pr["state"] != schema.PR_STATE_NONE
+        and not _is_pr_review(str(normalized["trigger_kind"]), run_id)
+    ):
+        conn.execute(UPSERT_RUN_PR_SQL, (run_id, str(pr["repo"]), int(pr["number"])))
+    conn.execute(DELETE_RUN_SESSION_SQL, (run_id,))
+    session_id = str(normalized.get("session_id") or "").strip()
+    if session_id:
+        conn.execute(UPSERT_RUN_SESSION_SQL, (run_id, session_id))
+
+
+def _merge_tombstone_defaults(tombstone: sqlite3.Row, raw: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(raw)
+    impact_defaults = {
+        "modeled_monthly_usd": float(tombstone["modeled_monthly_usd"]),
+        "verified_monthly_usd": float(tombstone["verified_monthly_usd"]),
+        "findings_count": int(tombstone["findings_count"]),
+        "findings_fixed": int(tombstone["findings_fixed"]),
+        "incidents_avoided": int(tombstone["incidents_avoided"]),
+        "unit_notes": "",
+    }
+    raw_impact = raw.get("impact")
+    if isinstance(raw_impact, dict):
+        combined_impact = dict(impact_defaults)
+        combined_impact.update(raw_impact)
+        merged["impact"] = combined_impact
+    elif raw_impact is None:
+        merged["impact"] = impact_defaults
+
+    usage_defaults = {
+        "input_tokens": int(tombstone["input_tokens"]),
+        "output_tokens": int(tombstone["output_tokens"]),
+        "model": "",
+        "cost_usd": float(tombstone["token_cost_usd"]),
+    }
+    raw_usage = raw.get("token_usage")
+    if isinstance(raw_usage, dict):
+        combined_usage = dict(usage_defaults)
+        combined_usage.update(raw_usage)
+        merged["token_usage"] = combined_usage
+    elif raw_usage is None:
+        merged["token_usage"] = usage_defaults
+
+    pr_defaults = {
+        "forge": "",
+        "repo": str(tombstone["pr_repo"] or ""),
+        "number": tombstone["pr_number"],
+        "url": "",
+        "state": str(tombstone["pr_state"]),
+        "edited_by_human": bool(tombstone["pr_edited_by_human"]),
+        "risk_level": "",
+    }
+    raw_pr = raw.get("pr")
+    if isinstance(raw_pr, dict):
+        combined_pr = dict(pr_defaults)
+        combined_pr.update(raw_pr)
+        merged["pr"] = combined_pr
+    elif raw_pr is None:
+        merged["pr"] = pr_defaults
+    if "session_id" not in raw and tombstone["session_id"]:
+        merged["session_id"] = str(tombstone["session_id"])
+    return merged
 
 
 def _query_triage_percentiles(
@@ -582,25 +1086,42 @@ class OutcomeStore:
                     self._conn = None
 
     def init_db(self) -> None:
-        """Create parent directory, enable WAL mode, and initialize tables and indexes."""
+        """Create parent directory, configure journal mode, and initialize schema."""
+        mode = resolve_journal_mode()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             conn = self._get_conn()
-            conn.execute(PRAGMA_JOURNAL_WAL)
+            conn.execute(f"PRAGMA journal_mode={mode}")
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(CREATE_OUTCOME_RUNS_SQL)
                 conn.execute(CREATE_RUN_FINDINGS_SQL)
                 conn.execute(CREATE_DAILY_ROLLUPS_SQL)
+                conn.execute(CREATE_PRUNED_TOMBSTONES_SQL)
+                conn.execute(CREATE_MIGRATION_META_SQL)
+                conn.execute(CREATE_OUTCOME_RUN_PRS_SQL)
+                conn.execute(CREATE_OUTCOME_RUN_SESSIONS_SQL)
                 for stmt in CREATE_INDEX_STATEMENTS:
                     conn.execute(stmt)
+                has_run = conn.execute("SELECT 1 FROM outcome_runs LIMIT 1").fetchone()
                 has_rollup = conn.execute(
                     "SELECT 1 FROM outcome_daily_rollups LIMIT 1"
                 ).fetchone()
-                if has_rollup is None:
-                    has_run = conn.execute("SELECT 1 FROM outcome_runs LIMIT 1").fetchone()
+                if has_rollup is None and has_run is not None:
+                    conn.execute(BACKFILL_ROLLUPS_SQL)
+                refs_done = conn.execute(SELECT_META_SQL, (META_KEY_REFS_BACKFILLED,)).fetchone()
+                if refs_done is None:
                     if has_run is not None:
-                        conn.execute(BACKFILL_ROLLUPS_SQL)
+                        _backfill_run_refs(conn)
+                    conn.execute(
+                        UPSERT_META_SQL,
+                        (META_KEY_REFS_BACKFILLED, "1", schema.utc_now_iso()),
+                    )
+                cutoff_row = conn.execute(SELECT_META_SQL, (META_KEY_PRUNED_CUTOFF,)).fetchone()
+                if cutoff_row and cutoff_row["value"]:
+                    cutoff_val = str(cutoff_row["value"])
+                    if self._last_prune_cutoff_iso is None or cutoff_val > self._last_prune_cutoff_iso:
+                        self._last_prune_cutoff_iso = cutoff_val
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -628,11 +1149,21 @@ class OutcomeStore:
         raw: Any,
         *,
         jsonl_path: str | Path | None = None,
+        allow_verified: bool = True,
+        untrusted: bool = False,
     ) -> dict[str, Any]:
-        """Validate and idempotently upsert an outcome record by ``run_id``."""
+        """Validate and idempotently upsert an outcome record by ``run_id``.
+
+        When ``untrusted=True`` (or ``allow_verified=False``), payloads setting
+        ``status == 'verified'`` or ``impact.verified_monthly_usd > 0`` are
+        rejected. Untrusted callers also cannot overwrite an existing run with a
+        conflicting status, modified ``command_receipts``, or a different
+        ``session_id``, nor mutate an already-verified or pruned run.
+        """
         if not isinstance(raw, dict):
             raise schema.ValidationError("outcome record must be a JSON object")
         run_id = schema.validate_run_id(raw.get("run_id"))
+        effective_allow_verified = False if untrusted else bool(allow_verified)
         mirror = Path(jsonl_path) if jsonl_path is not None else None
         if mirror is not None:
             mirror.parent.mkdir(parents=True, exist_ok=True)
@@ -643,64 +1174,90 @@ class OutcomeStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing_row = conn.execute(SELECT_BY_RUN_ID_SQL, (run_id,)).fetchone()
-                candidate_raw = raw
-                existing_canonical: str | None = None
-                existing_obj: dict[str, Any] | None = None
+                tombstone_row = (
+                    None
+                    if existing_row is not None
+                    else conn.execute(SELECT_TOMBSTONE_BY_RUN_ID_SQL, (run_id,)).fetchone()
+                )
+                now_iso = schema.utc_now_iso()
+
                 if existing_row is not None:
                     existing_canonical = str(existing_row["record_json"])
                     existing_obj = json.loads(existing_canonical)
                     candidate_raw = schema.merge_lifecycle_update(existing_obj, raw)
-
-                normalized = schema.validate_and_normalize_outcome(candidate_raw)
-                encoded = schema.canonical_json(normalized)
-
-                if existing_canonical is not None and existing_canonical == encoded:
-                    conn.execute("COMMIT")
-                    return {"run_id": run_id, "action": ACTION_UNCHANGED, "record": normalized}
-
-                action = ACTION_INSERTED if existing_canonical is None else ACTION_UPDATED
-                now_iso = schema.utc_now_iso()
-                usage = normalized["token_usage"]
-                pr = normalized["pr"]
-                impact = normalized["impact"]
-                conn.execute(
-                    UPSERT_RUN_SQL,
-                    (
-                        normalized["run_id"],
-                        normalized["timestamp"],
-                        normalized["capability"],
-                        normalized["capability_kind"],
-                        normalized["criteria_revision"],
-                        normalized["trigger_kind"],
-                        normalized["trigger_id"],
-                        normalized["status"],
-                        pr["state"],
-                        1 if pr["edited_by_human"] else 0,
-                        normalized["latency_ms"],
-                        normalized["time_to_triage_s"],
-                        usage["input_tokens"],
-                        usage["output_tokens"],
-                        usage["cost_usd"],
-                        impact["modeled_monthly_usd"],
-                        impact["verified_monthly_usd"],
-                        impact["findings_count"],
-                        impact["findings_fixed"],
-                        impact["incidents_avoided"],
-                        encoded,
-                        now_iso,
-                    ),
-                )
-                conn.execute(DELETE_RUN_FINDINGS_SQL, (run_id,))
-                finding_keys = schema.extract_unresolved_finding_keys(normalized)
-                if finding_keys:
-                    conn.executemany(
-                        INSERT_RUN_FINDING_SQL,
-                        [
-                            (run_id, normalized["capability"], normalized["timestamp"], key)
-                            for key in finding_keys
-                        ],
+                    normalized = schema.validate_and_normalize_outcome(candidate_raw)
+                    _enforce_record_policy(
+                        run_id,
+                        normalized,
+                        allow_verified=effective_allow_verified,
+                        untrusted=untrusted,
+                        existing_status=str(existing_obj["status"]),
+                        existing_verified=float(existing_obj["impact"]["verified_monthly_usd"]),
+                        existing_receipts=existing_obj["command_receipts"],
+                        existing_session_id=str(existing_obj.get("session_id") or ""),
                     )
-                _apply_rollup_update(conn, existing_obj, normalized)
+                    encoded = schema.canonical_json(normalized)
+                    if existing_canonical == encoded:
+                        conn.execute("COMMIT")
+                        return {"run_id": run_id, "action": ACTION_UNCHANGED, "record": normalized}
+                    action = ACTION_UPDATED
+                    _write_live_run(conn, normalized, encoded, now_iso)
+                    _apply_rollup_update(conn, existing_obj, normalized)
+                elif tombstone_row is not None:
+                    candidate_raw = _merge_tombstone_defaults(tombstone_row, raw)
+                    normalized = schema.validate_and_normalize_outcome(candidate_raw)
+                    _enforce_record_policy(
+                        run_id,
+                        normalized,
+                        allow_verified=effective_allow_verified,
+                        untrusted=untrusted,
+                        existing_status=str(tombstone_row["status"]),
+                        existing_verified=float(tombstone_row["verified_monthly_usd"]),
+                        existing_receipts=None,
+                        existing_session_id=str(tombstone_row["session_id"] or ""),
+                    )
+                    old_key, old_metrics = _tombstone_rollup_parts(tombstone_row)
+                    new_key, new_metrics = _rollup_parts(normalized)
+                    if old_key == new_key and old_metrics == new_metrics:
+                        conn.execute("COMMIT")
+                        return {"run_id": run_id, "action": ACTION_UNCHANGED, "record": normalized}
+                    if untrusted:
+                        raise schema.ValidationError(
+                            f"untrusted caller cannot modify pruned run {run_id!r}"
+                        )
+                    encoded = schema.canonical_json(normalized)
+                    action = ACTION_UPDATED
+                    _apply_rollup_key_delta(conn, old_key, old_metrics, new_key, new_metrics)
+                    pr = normalized["pr"]
+                    pr_repo = str(pr["repo"] or tombstone_row["pr_repo"] or "")
+                    pr_number = pr["number"] if pr["number"] is not None else tombstone_row["pr_number"]
+                    session_id = str(normalized.get("session_id") or tombstone_row["session_id"] or "")
+                    _upsert_tombstone_from_parts(
+                        conn,
+                        run_id,
+                        new_key,
+                        new_metrics,
+                        pr_repo,
+                        pr_number,
+                        session_id,
+                        str(tombstone_row["pruned_at"]),
+                    )
+                else:
+                    normalized = schema.validate_and_normalize_outcome(raw)
+                    _enforce_record_policy(
+                        run_id,
+                        normalized,
+                        allow_verified=effective_allow_verified,
+                        untrusted=untrusted,
+                        existing_status=None,
+                        existing_verified=0.0,
+                        existing_receipts=None,
+                        existing_session_id="",
+                    )
+                    encoded = schema.canonical_json(normalized)
+                    action = ACTION_INSERTED
+                    _write_live_run(conn, normalized, encoded, now_iso)
+                    _apply_rollup_update(conn, None, normalized)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -720,6 +1277,8 @@ class OutcomeStore:
                 self.checkpoint(mode="PASSIVE")
 
         return {"run_id": run_id, "action": action, "record": normalized}
+
+    record_run = record
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         """Fetch a normalized outcome record by ``run_id``, or ``None`` if absent."""
@@ -750,6 +1309,12 @@ class OutcomeStore:
             return True
         start_day = start_iso[:10]
         end_day = end_iso[:10]
+        has_tombstone = conn.execute(
+            "SELECT 1 FROM pruned_run_tombstones WHERE day >= ? AND day <= ? LIMIT 1",
+            (start_day, end_day),
+        ).fetchone()
+        if has_tombstone is not None:
+            return True
         min_run_row = conn.execute("SELECT MIN(timestamp) AS min_ts FROM outcome_runs").fetchone()
         min_run_ts = str(min_run_row["min_ts"]) if min_run_row and min_run_row["min_ts"] else None
         if min_run_ts is None:
@@ -778,7 +1343,13 @@ class OutcomeStore:
                 return True
         return False
 
-    def aggregate_window(self, start_iso: str, end_iso: str) -> dict[str, Any]:
+    def aggregate_window(
+        self,
+        start_iso: str,
+        end_iso: str,
+        *,
+        capability: str | None = None,
+    ) -> dict[str, Any]:
         """Aggregate metrics over ``[start_iso, end_iso]`` via SQL ``GROUP BY``.
 
         Uses ``outcome_runs`` directly for exact timestamp semantics on unpruned
@@ -787,61 +1358,110 @@ class OutcomeStore:
         """
         with self._lock:
             conn = self._get_conn()
-            use_rollups = self._should_use_rollups(conn, start_iso, end_iso)
-            if use_rollups:
-                raw_rows = conn.execute(
-                    SELECT_AGGREGATE_ROLLUPS_SQL, (start_iso[:10], end_iso[:10])
-                ).fetchall()
-                source = "rollups"
-            else:
-                raw_rows = conn.execute(SELECT_AGGREGATE_RUNS_SQL, (start_iso, end_iso)).fetchall()
-                source = "runs"
+            conn.execute("BEGIN DEFERRED")
+            try:
+                use_rollups = self._should_use_rollups(conn, start_iso, end_iso)
+                if use_rollups:
+                    if capability is not None:
+                        raw_rows = conn.execute(
+                            SELECT_AGGREGATE_ROLLUPS_BY_CAP_SQL,
+                            (capability, start_iso[:10], end_iso[:10]),
+                        ).fetchall()
+                    else:
+                        raw_rows = conn.execute(
+                            SELECT_AGGREGATE_ROLLUPS_SQL, (start_iso[:10], end_iso[:10])
+                        ).fetchall()
+                    source = "rollups"
+                else:
+                    if capability is not None:
+                        raw_rows = conn.execute(
+                            SELECT_AGGREGATE_RUNS_BY_CAP_SQL, (capability, start_iso, end_iso)
+                        ).fetchall()
+                    else:
+                        raw_rows = conn.execute(
+                            SELECT_AGGREGATE_RUNS_SQL, (start_iso, end_iso)
+                        ).fetchall()
+                    source = "runs"
 
-            groups: list[dict[str, Any]] = []
-            triage_counts_by_cap: dict[str, int] = {}
-            total_triage_count = 0
-            for row in raw_rows:
-                entry = {
-                    "capability": str(row["capability"]),
-                    "status": str(row["status"]),
-                    "pr_state": str(row["pr_state"]),
-                    "pr_edited_by_human": int(row["pr_edited_by_human"]),
-                    "is_pr_review": int(row["is_pr_review"]),
-                    "runs_count": int(row["runs_count"] or 0),
-                    "findings_total": int(row["findings_total"] or 0),
-                    "findings_fixed": int(row["findings_fixed"] or 0),
-                    "incidents_triaged": int(row["incidents_triaged"] or 0),
-                    "incidents_avoided": int(row["incidents_avoided"] or 0),
-                    "modeled_monthly_usd": float(row["modeled_monthly_usd"] or 0.0),
-                    "verified_monthly_usd": float(row["verified_monthly_usd"] or 0.0),
-                    "token_cost_usd": float(row["token_cost_usd"] or 0.0),
-                    "runs_with_cost": int(row["runs_with_cost"] or 0),
-                }
-                groups.append(entry)
-                if not use_rollups:
-                    tc = int(row["triage_count"] or 0)
-                    if tc > 0:
-                        total_triage_count += tc
-                        cap = entry["capability"]
-                        triage_counts_by_cap[cap] = triage_counts_by_cap.get(cap, 0) + tc
+                groups: list[dict[str, Any]] = []
+                triage_counts_by_cap: dict[str, int] = {}
+                total_triage_count = 0
+                for row in raw_rows:
+                    modeled_val = float(row["modeled_monthly_usd"] or 0.0)
+                    verified_val = float(row["verified_monthly_usd"] or 0.0)
+                    cost_val = float(row["token_cost_usd"] or 0.0)
+                    if not (
+                        math.isfinite(modeled_val)
+                        and math.isfinite(verified_val)
+                        and math.isfinite(cost_val)
+                    ):
+                        raise schema.ValidationError("ledger contains non-finite USD rollup values")
+                    entry = {
+                        "capability": str(row["capability"]),
+                        "status": str(row["status"]),
+                        "pr_state": str(row["pr_state"]),
+                        "pr_edited_by_human": int(row["pr_edited_by_human"]),
+                        "is_pr_review": int(row["is_pr_review"]),
+                        "runs_count": int(row["runs_count"] or 0),
+                        "findings_total": int(row["findings_total"] or 0),
+                        "findings_fixed": int(row["findings_fixed"] or 0),
+                        "incidents_triaged": int(row["incidents_triaged"] or 0),
+                        "incidents_avoided": int(row["incidents_avoided"] or 0),
+                        "modeled_monthly_usd": modeled_val,
+                        "verified_monthly_usd": verified_val,
+                        "token_cost_usd": cost_val,
+                        "runs_with_cost": int(row["runs_with_cost"] or 0),
+                    }
+                    groups.append(entry)
+                    if not use_rollups:
+                        tc = int(row["triage_count"] or 0)
+                        if tc > 0:
+                            total_triage_count += tc
+                            cap = entry["capability"]
+                            triage_counts_by_cap[cap] = triage_counts_by_cap.get(cap, 0) + tc
 
-            if use_rollups:
-                for row in conn.execute(
-                    SELECT_TRIAGE_COUNTS_BY_CAP_SQL, (start_iso, end_iso)
-                ).fetchall():
-                    cnt = int(row["cnt"] or 0)
-                    if cnt > 0:
-                        triage_counts_by_cap[str(row["capability"])] = cnt
-                        total_triage_count += cnt
+                if use_rollups:
+                    if capability is not None:
+                        cnt_row = conn.execute(
+                            SELECT_TRIAGE_COUNT_FOR_CAP_SQL, (capability, start_iso, end_iso)
+                        ).fetchone()
+                        cnt = int(cnt_row["cnt"] or 0) if cnt_row else 0
+                        if cnt > 0:
+                            triage_counts_by_cap[capability] = cnt
+                            total_triage_count = cnt
+                    else:
+                        for row in conn.execute(
+                            SELECT_TRIAGE_COUNTS_BY_CAP_SQL, (start_iso, end_iso)
+                        ).fetchall():
+                            cnt = int(row["cnt"] or 0)
+                            if cnt > 0:
+                                triage_counts_by_cap[str(row["capability"])] = cnt
+                                total_triage_count += cnt
 
-            triage_percentiles = _query_triage_percentiles(
-                conn, total_triage_count, SELECT_TRIAGE_AT_OFFSET_SQL, (start_iso, end_iso)
-            )
-            triage_by_cap: dict[str, dict[str, float | None]] = {}
-            for cap, cnt in sorted(triage_counts_by_cap.items()):
-                triage_by_cap[cap] = _query_triage_percentiles(
-                    conn, cnt, SELECT_CAP_TRIAGE_AT_OFFSET_SQL, (cap, start_iso, end_iso)
-                )
+                if capability is not None:
+                    triage_percentiles = _query_triage_percentiles(
+                        conn,
+                        total_triage_count,
+                        SELECT_CAP_TRIAGE_AT_OFFSET_SQL,
+                        (capability, start_iso, end_iso),
+                    )
+                    triage_by_cap = (
+                        {capability: dict(triage_percentiles)} if total_triage_count > 0 else {}
+                    )
+                else:
+                    triage_percentiles = _query_triage_percentiles(
+                        conn, total_triage_count, SELECT_TRIAGE_AT_OFFSET_SQL, (start_iso, end_iso)
+                    )
+                    triage_by_cap = {}
+                    for cap, cnt in sorted(triage_counts_by_cap.items()):
+                        triage_by_cap[cap] = _query_triage_percentiles(
+                            conn, cnt, SELECT_CAP_TRIAGE_AT_OFFSET_SQL, (cap, start_iso, end_iso)
+                        )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
             return {
                 "source": source,
@@ -849,6 +1469,87 @@ class OutcomeStore:
                 "triage_percentiles": triage_percentiles,
                 "triage_percentiles_by_capability": triage_by_cap,
             }
+
+    def summarize_evidence_digests(
+        self,
+        start_iso: str,
+        end_iso: str,
+        *,
+        capabilities: list[str] | tuple[str, ...],
+        per_capability_limit: int = DEFAULT_EVIDENCE_PER_CAP_LIMIT,
+        max_runs: int = DEFAULT_EVIDENCE_MAX_RUNS,
+    ) -> dict[str, Any]:
+        """Collect bounded, deterministic SHA-256 content and receipt digests via index scans."""
+        cap_limit = max(1, int(per_capability_limit))
+        run_limit = max(1, int(max_runs))
+        by_cap: dict[str, dict[str, list[str]]] = {}
+        collected_runs: list[dict[str, Any]] = []
+        truncated = False
+        with self._lock:
+            conn = self._get_conn()
+            for cap in capabilities:
+                rows = conn.execute(
+                    SELECT_RECENT_RUN_IDS_BY_CAP_WINDOW_SQL,
+                    (cap, start_iso, end_iso, cap_limit + 1),
+                ).fetchall()
+                if len(rows) > cap_limit:
+                    truncated = True
+                    rows = rows[:cap_limit]
+                run_digests: list[str] = []
+                receipt_set: set[str] = set()
+                for row in rows:
+                    run_id = str(row["run_id"])
+                    rec_row = conn.execute(SELECT_BY_RUN_ID_SQL, (run_id,)).fetchone()
+                    if rec_row is None:
+                        continue
+                    raw_json = str(rec_row["record_json"] or "")
+                    if raw_json == "{}" or not raw_json:
+                        content_sha = schema.sha256_hex(
+                            f"{run_id}|{row['timestamp']}|{cap}|{row['status']}"
+                        )
+                        receipt_digests: list[str] = []
+                    else:
+                        try:
+                            rec_obj = json.loads(raw_json)
+                            packet = evidence.build_evidence_packet(
+                                rec_obj, generated_at=str(row["timestamp"])
+                            )
+                            content_sha = str(packet[evidence.CONTENT_DIGEST_KEY])
+                            receipt_digests = sorted(
+                                {
+                                    str(item.get("stdout_sha256") or "").strip().lower()
+                                    for item in packet.get("command_receipts", ())
+                                    if str(item.get("stdout_sha256") or "").strip()
+                                }
+                            )
+                        except (ValueError, TypeError, KeyError):
+                            content_sha = schema.sha256_hex(raw_json)
+                            receipt_digests = []
+                    run_digests.append(f"{run_id}:{content_sha}")
+                    receipt_set.update(receipt_digests)
+                    collected_runs.append(
+                        {
+                            "run_id": run_id,
+                            "capability": cap,
+                            "timestamp": str(row["timestamp"]),
+                            "status": str(row["status"]),
+                            "run_content_sha256": content_sha,
+                            "receipt_sha256s": receipt_digests,
+                        }
+                    )
+                by_cap[cap] = {
+                    "run_digests": sorted(run_digests),
+                    "receipt_sha256s": sorted(receipt_set),
+                }
+        collected_runs.sort(key=lambda item: (item["timestamp"], item["run_id"]), reverse=True)
+        if len(collected_runs) > run_limit:
+            truncated = True
+            collected_runs = collected_runs[:run_limit]
+        return {
+            "by_capability": by_cap,
+            "runs": collected_runs,
+            "truncated": truncated,
+        }
 
     def query_repeated_findings_sql(
         self,
@@ -945,11 +1646,63 @@ class OutcomeStore:
                 if removed < batch_size:
                     break
 
+            pruned_at_iso = schema.normalize_timestamp(now_dt.isoformat(), "now_iso")
             while True:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    cur = conn.execute(PRUNE_RUNS_BATCH_SQL, (runs_cutoff, batch_size))
-                    removed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                    candidates = conn.execute(
+                        SELECT_PRUNE_CANDIDATES_SQL, (runs_cutoff, batch_size)
+                    ).fetchall()
+                    if not candidates:
+                        conn.execute("COMMIT")
+                        break
+                    tombstone_params = [
+                        (
+                            str(row["run_id"]),
+                            str(row["day"]),
+                            str(row["capability"]),
+                            str(row["capability_kind"]),
+                            str(row["trigger_kind"]),
+                            str(row["status"]),
+                            str(row["pr_state"]),
+                            int(row["pr_edited_by_human"]),
+                            int(row["is_pr_review"]),
+                            int(row["findings_count"]),
+                            int(row["findings_fixed"]),
+                            int(row["incidents_triaged"]),
+                            int(row["incidents_avoided"]),
+                            float(row["modeled_monthly_usd"]),
+                            float(row["verified_monthly_usd"]),
+                            int(row["input_tokens"]),
+                            int(row["output_tokens"]),
+                            float(row["token_cost_usd"]),
+                            int(row["runs_with_cost"]),
+                            str(row["pr_repo"] or ""),
+                            row["pr_number"],
+                            str(row["session_id"] or ""),
+                            pruned_at_iso,
+                        )
+                        for row in candidates
+                    ]
+                    conn.executemany(UPSERT_TOMBSTONE_SQL, tombstone_params)
+                    conn.executemany(
+                        DELETE_RUN_BY_ID_SQL,
+                        [(str(row["run_id"]),) for row in candidates],
+                    )
+                    removed = len(candidates)
+                    conn.execute(
+                        UPSERT_META_SQL,
+                        (
+                            META_KEY_PRUNED_CUTOFF,
+                            runs_cutoff
+                            if (
+                                self._last_prune_cutoff_iso is None
+                                or runs_cutoff > self._last_prune_cutoff_iso
+                            )
+                            else self._last_prune_cutoff_iso,
+                            pruned_at_iso,
+                        ),
+                    )
                     conn.execute("COMMIT")
                 except Exception:
                     if conn.in_transaction:
@@ -971,6 +1724,359 @@ class OutcomeStore:
             "findings_cutoff": findings_cutoff,
             "retention_days": retention_days,
             "findings_retention_days": findings_retention_days,
+        }
+
+    def sync_pr_outcome(
+        self,
+        repo: str,
+        pr_number: int,
+        pr_state: str,
+        *,
+        status: str | None = None,
+        merged_at: str | None = None,
+        closed_at: str | None = None,
+        reverted_at: str | None = None,
+        verified_monthly_usd: float | None = None,
+        edited_by_human: bool | None = None,
+    ) -> dict[str, Any]:
+        """Atomically sync a PR lifecycle transition across runs, rollups, and tombstones."""
+        clean_repo = schema._require_str(repo, "repo", max_len=schema.MAX_ID_LEN, allow_empty=False)
+        clean_number = schema._require_non_negative_int(pr_number, "pr_number")
+        if clean_number < 1:
+            raise schema.ValidationError("pr_number must be >= 1")
+        clean_state = schema._require_str(
+            pr_state, "pr_state", max_len=schema.MAX_ID_LEN, allow_empty=False
+        ).lower()
+        if clean_state not in schema.ALLOWED_PR_STATES:
+            raise schema.ValidationError(
+                f"pr_state must be one of {sorted(schema.ALLOWED_PR_STATES)}, got {clean_state!r}"
+            )
+        target_status: str | None = None
+        if status is not None:
+            target_status = schema._require_str(
+                status, "status", max_len=schema.MAX_ID_LEN, allow_empty=False
+            ).lower()
+            if target_status not in schema.ALLOWED_STATUSES:
+                raise schema.ValidationError(
+                    f"status must be one of {sorted(schema.ALLOWED_STATUSES)}, got {target_status!r}"
+                )
+        norm_merged = schema.normalize_timestamp(merged_at, "merged_at") if merged_at else None
+        norm_closed = schema.normalize_timestamp(closed_at, "closed_at") if closed_at else None
+        norm_reverted = (
+            schema.normalize_timestamp(reverted_at, "reverted_at") if reverted_at else None
+        )
+        if norm_reverted is not None:
+            if target_status is None:
+                target_status = schema.STATUS_REVERTED
+            elif target_status != schema.STATUS_REVERTED:
+                raise schema.ValidationError("reverted_at requires status='reverted'")
+        norm_verified: float | None = None
+        if verified_monthly_usd is not None:
+            norm_verified = schema.validate_usd(verified_monthly_usd, "verified_monthly_usd")
+        if edited_by_human is not None and not isinstance(edited_by_human, bool):
+            raise schema.ValidationError("edited_by_human must be a boolean")
+
+        updated_runs: list[str] = []
+        updated_tombstones: list[str] = []
+        unchanged = 0
+        now_iso = schema.utc_now_iso()
+
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                live_ids = [
+                    str(r["run_id"])
+                    for r in conn.execute(
+                        SELECT_RUN_IDS_BY_PR_SQL, (clean_repo, clean_number)
+                    ).fetchall()
+                ]
+                for run_id in live_ids:
+                    row = conn.execute(SELECT_BY_RUN_ID_SQL, (run_id,)).fetchone()
+                    if row is None:
+                        continue
+                    existing_canonical = str(row["record_json"])
+                    existing_obj = json.loads(existing_canonical)
+                    if (
+                        existing_obj["status"] == schema.STATUS_REVERTED
+                        and target_status == schema.STATUS_VERIFIED
+                    ):
+                        raise schema.ValidationError(
+                            f"cannot transition reverted run {run_id!r} back to verified"
+                        )
+                    updated_obj = json.loads(existing_canonical)
+                    updated_obj["pr"]["state"] = clean_state
+                    if edited_by_human is not None:
+                        updated_obj["pr"]["edited_by_human"] = edited_by_human
+                    if norm_merged is not None:
+                        updated_obj["pr"]["merged_at"] = norm_merged
+                    if norm_closed is not None:
+                        updated_obj["pr"]["closed_at"] = norm_closed
+                    if norm_reverted is not None:
+                        updated_obj["pr"]["reverted_at"] = norm_reverted
+                    if target_status is not None:
+                        updated_obj["status"] = target_status
+                    if norm_verified is not None:
+                        updated_obj["impact"]["verified_monthly_usd"] = norm_verified
+                    elif (
+                        updated_obj["status"] == schema.STATUS_REVERTED
+                        or clean_state == schema.PR_STATE_CLOSED
+                    ):
+                        updated_obj["impact"]["verified_monthly_usd"] = 0.0
+                    normalized = schema.validate_and_normalize_outcome(updated_obj)
+                    encoded = schema.canonical_json(normalized)
+                    if encoded == existing_canonical:
+                        unchanged += 1
+                        continue
+                    _write_live_run(conn, normalized, encoded, now_iso)
+                    _apply_rollup_update(conn, existing_obj, normalized)
+                    updated_runs.append(run_id)
+
+                tomb_rows = conn.execute(
+                    SELECT_TOMBSTONES_BY_PR_SQL, (clean_repo, clean_number)
+                ).fetchall()
+                for tomb in tomb_rows:
+                    run_id = str(tomb["run_id"])
+                    old_key, old_metrics = _tombstone_rollup_parts(tomb)
+                    old_status = str(tomb["status"])
+                    if old_status == schema.STATUS_REVERTED and target_status == schema.STATUS_VERIFIED:
+                        raise schema.ValidationError(
+                            f"cannot transition reverted run {run_id!r} back to verified"
+                        )
+                    new_status = target_status if target_status is not None else old_status
+                    new_edited = (
+                        (1 if edited_by_human else 0)
+                        if edited_by_human is not None
+                        else int(tomb["pr_edited_by_human"])
+                    )
+                    if norm_verified is not None:
+                        new_verified = norm_verified
+                    elif new_status == schema.STATUS_REVERTED or clean_state == schema.PR_STATE_CLOSED:
+                        new_verified = 0.0
+                    else:
+                        new_verified = float(tomb["verified_monthly_usd"])
+                    new_key = (
+                        old_key[0],
+                        old_key[1],
+                        old_key[2],
+                        old_key[3],
+                        new_status,
+                        clean_state,
+                        new_edited,
+                        old_key[7],
+                    )
+                    new_metrics = (
+                        old_metrics[0],
+                        old_metrics[1],
+                        old_metrics[2],
+                        old_metrics[3],
+                        old_metrics[4],
+                        old_metrics[5],
+                        new_verified,
+                        old_metrics[7],
+                        old_metrics[8],
+                        old_metrics[9],
+                        old_metrics[10],
+                    )
+                    if new_key == old_key and new_metrics == old_metrics:
+                        unchanged += 1
+                        continue
+                    _apply_rollup_key_delta(conn, old_key, old_metrics, new_key, new_metrics)
+                    _upsert_tombstone_from_parts(
+                        conn,
+                        run_id,
+                        new_key,
+                        new_metrics,
+                        str(tomb["pr_repo"] or ""),
+                        tomb["pr_number"],
+                        str(tomb["session_id"] or ""),
+                        str(tomb["pruned_at"]),
+                    )
+                    updated_tombstones.append(run_id)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        matched = len(updated_runs) + len(updated_tombstones) + unchanged
+        return {
+            "repo": clean_repo,
+            "pr_number": clean_number,
+            "pr_state": clean_state,
+            "matched": matched,
+            "updated": len(updated_runs) + len(updated_tombstones),
+            "updated_runs": updated_runs,
+            "updated_tombstones": updated_tombstones,
+            "unchanged": unchanged,
+        }
+
+    def update_run_token_cost(
+        self,
+        run_id_or_session_id: str,
+        token_cost_usd: float,
+        *,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically reconcile ``token_usage.cost_usd`` for a ``run_id`` or ``session_id``.
+
+        Matches ``run_id`` first; if absent, matches all runs (and pruned
+        tombstones) sharing ``session_id`` and splits ``token_cost_usd`` evenly
+        across them so total session spend is never double-counted.
+        """
+        ident = schema._require_str(
+            run_id_or_session_id, "run_id_or_session_id", max_len=schema.MAX_ID_LEN, allow_empty=False
+        )
+        cost = schema.validate_usd(token_cost_usd, "token_cost_usd")
+        norm_in = (
+            schema._require_non_negative_int(input_tokens, "input_tokens")
+            if input_tokens is not None
+            else None
+        )
+        norm_out = (
+            schema._require_non_negative_int(output_tokens, "output_tokens")
+            if output_tokens is not None
+            else None
+        )
+        norm_model = (
+            schema._require_str(model, "model", max_len=schema.MAX_ID_LEN)
+            if model is not None
+            else None
+        )
+
+        updated_runs: list[str] = []
+        updated_tombstones: list[str] = []
+        matched_by: str | None = None
+        now_iso = schema.utc_now_iso()
+
+        def _split_float(total: float, count: int) -> list[float]:
+            if count <= 1:
+                return [total]
+            base = round(total / count, 6)
+            shares = [base] * (count - 1)
+            shares.append(max(0.0, round(total - sum(shares), 6)))
+            return shares
+
+        def _split_int(total: int, count: int) -> list[int]:
+            if count <= 1:
+                return [total]
+            base, rem = divmod(total, count)
+            return [base + (1 if idx < rem else 0) for idx in range(count)]
+
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                live_row = conn.execute(SELECT_BY_RUN_ID_SQL, (ident,)).fetchone()
+                tomb_row = (
+                    None
+                    if live_row is not None
+                    else conn.execute(SELECT_TOMBSTONE_BY_RUN_ID_SQL, (ident,)).fetchone()
+                )
+                targets: list[tuple[str, str, Any]] = []
+                if live_row is not None:
+                    matched_by = "run_id"
+                    targets.append(("live", ident, live_row))
+                elif tomb_row is not None:
+                    matched_by = "run_id"
+                    targets.append(("tombstone", ident, tomb_row))
+                else:
+                    sid_live = [
+                        str(r["run_id"])
+                        for r in conn.execute(SELECT_RUN_IDS_BY_SESSION_SQL, (ident,)).fetchall()
+                    ]
+                    sid_tombs = conn.execute(SELECT_TOMBSTONES_BY_SESSION_SQL, (ident,)).fetchall()
+                    for rid in sid_live:
+                        r = conn.execute(SELECT_BY_RUN_ID_SQL, (rid,)).fetchone()
+                        if r is not None:
+                            targets.append(("live", rid, r))
+                    for t in sid_tombs:
+                        targets.append(("tombstone", str(t["run_id"]), t))
+                    if targets:
+                        matched_by = "session_id"
+
+                if not targets:
+                    conn.execute("COMMIT")
+                    return {
+                        "matched": 0,
+                        "updated": 0,
+                        "matched_by": None,
+                        "updated_runs": [],
+                        "updated_tombstones": [],
+                    }
+
+                n = len(targets)
+                cost_shares = _split_float(cost, n)
+                in_shares = _split_int(norm_in, n) if norm_in is not None else [None] * n
+                out_shares = _split_int(norm_out, n) if norm_out is not None else [None] * n
+
+                for idx, (kind, rid, row_obj) in enumerate(targets):
+                    share_cost = cost_shares[idx]
+                    share_in = in_shares[idx]
+                    share_out = out_shares[idx]
+                    if kind == "live":
+                        existing_canonical = str(row_obj["record_json"])
+                        existing_obj = json.loads(existing_canonical)
+                        updated_obj = json.loads(existing_canonical)
+                        updated_obj["token_usage"]["cost_usd"] = share_cost
+                        if share_in is not None:
+                            updated_obj["token_usage"]["input_tokens"] = share_in
+                        if share_out is not None:
+                            updated_obj["token_usage"]["output_tokens"] = share_out
+                        if norm_model is not None:
+                            updated_obj["token_usage"]["model"] = norm_model
+                        normalized = schema.validate_and_normalize_outcome(updated_obj)
+                        encoded = schema.canonical_json(normalized)
+                        if encoded == existing_canonical:
+                            continue
+                        _write_live_run(conn, normalized, encoded, now_iso)
+                        _apply_rollup_update(conn, existing_obj, normalized)
+                        updated_runs.append(rid)
+                    else:
+                        old_key, old_metrics = _tombstone_rollup_parts(row_obj)
+                        new_in = share_in if share_in is not None else int(old_metrics[7])
+                        new_out = share_out if share_out is not None else int(old_metrics[8])
+                        new_metrics = (
+                            old_metrics[0],
+                            old_metrics[1],
+                            old_metrics[2],
+                            old_metrics[3],
+                            old_metrics[4],
+                            old_metrics[5],
+                            old_metrics[6],
+                            new_in,
+                            new_out,
+                            share_cost,
+                            1 if share_cost > 0.0 else 0,
+                        )
+                        if new_metrics == old_metrics:
+                            continue
+                        _apply_rollup_key_delta(conn, old_key, old_metrics, old_key, new_metrics)
+                        _upsert_tombstone_from_parts(
+                            conn,
+                            rid,
+                            old_key,
+                            new_metrics,
+                            str(row_obj["pr_repo"] or ""),
+                            row_obj["pr_number"],
+                            str(row_obj["session_id"] or ""),
+                            str(row_obj["pruned_at"]),
+                        )
+                        updated_tombstones.append(rid)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        return {
+            "matched": len(targets),
+            "updated": len(updated_runs) + len(updated_tombstones),
+            "matched_by": matched_by,
+            "updated_runs": updated_runs,
+            "updated_tombstones": updated_tombstones,
         }
 
     def checkpoint(self, mode: str = "PASSIVE") -> dict[str, int | str]:
@@ -1062,6 +2168,346 @@ class OutcomeStore:
             cap: {key: sorted(run_ids) for key, run_ids in sorted(findings.items())}
             for cap, findings in sorted(grouped.items())
         }
+
+
+def _enforce_record_policy(
+    run_id: str,
+    normalized: dict[str, Any],
+    *,
+    allow_verified: bool,
+    untrusted: bool,
+    existing_status: str | None,
+    existing_verified: float,
+    existing_receipts: list[dict[str, Any]] | None,
+    existing_session_id: str,
+) -> None:
+    new_status = str(normalized["status"])
+    new_verified = float(normalized["impact"]["verified_monthly_usd"])
+    if existing_status == schema.STATUS_REVERTED and new_status == schema.STATUS_VERIFIED:
+        raise schema.ValidationError(f"cannot transition reverted run {run_id!r} back to verified")
+    if not allow_verified and (new_status == schema.STATUS_VERIFIED or new_verified > 0.0):
+        raise schema.ValidationError(
+            "caller is not permitted to record status='verified' or verified_monthly_usd > 0"
+        )
+    if untrusted and existing_status is not None:
+        if existing_status != new_status:
+            raise schema.ValidationError(
+                f"untrusted caller cannot change status of existing run {run_id!r}"
+            )
+        if existing_receipts is not None and existing_receipts != normalized["command_receipts"]:
+            raise schema.ValidationError(
+                f"untrusted caller cannot modify command_receipts of existing run {run_id!r}"
+            )
+        if existing_status == schema.STATUS_VERIFIED or existing_verified > 0.0:
+            raise schema.ValidationError(
+                f"untrusted caller cannot overwrite verified run {run_id!r}"
+            )
+        new_session_id = str(normalized.get("session_id") or "")
+        if existing_session_id and new_session_id and existing_session_id != new_session_id:
+            raise schema.ValidationError(
+                f"untrusted caller cannot overwrite run {run_id!r} owned by another session"
+            )
+
+
+def _write_live_run(
+    conn: sqlite3.Connection,
+    normalized: dict[str, Any],
+    encoded: str,
+    now_iso: str,
+) -> None:
+    run_id = str(normalized["run_id"])
+    usage = normalized["token_usage"]
+    pr = normalized["pr"]
+    impact = normalized["impact"]
+    conn.execute(
+        UPSERT_RUN_SQL,
+        (
+            run_id,
+            normalized["timestamp"],
+            normalized["capability"],
+            normalized["capability_kind"],
+            normalized["criteria_revision"],
+            normalized["trigger_kind"],
+            normalized["trigger_id"],
+            normalized["status"],
+            pr["state"],
+            1 if pr["edited_by_human"] else 0,
+            normalized["latency_ms"],
+            normalized["time_to_triage_s"],
+            usage["input_tokens"],
+            usage["output_tokens"],
+            usage["cost_usd"],
+            impact["modeled_monthly_usd"],
+            impact["verified_monthly_usd"],
+            impact["findings_count"],
+            impact["findings_fixed"],
+            impact["incidents_avoided"],
+            encoded,
+            now_iso,
+        ),
+    )
+    conn.execute(DELETE_RUN_FINDINGS_SQL, (run_id,))
+    finding_keys = schema.extract_unresolved_finding_keys(normalized)
+    if finding_keys:
+        conn.executemany(
+            INSERT_RUN_FINDING_SQL,
+            [
+                (run_id, normalized["capability"], normalized["timestamp"], key)
+                for key in finding_keys
+            ],
+        )
+    _sync_run_refs(conn, normalized)
+
+
+def _backfill_run_refs(conn: sqlite3.Connection) -> None:
+    rows = conn.execute(
+        "SELECT run_id, trigger_kind, pr_state, record_json FROM outcome_runs WHERE record_json != '{}'"
+    ).fetchall()
+    for row in rows:
+        try:
+            obj = json.loads(str(row["record_json"]))
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        run_id = str(row["run_id"])
+        pr = obj.get("pr") if isinstance(obj.get("pr"), dict) else {}
+        repo = str(pr.get("repo") or "").strip()
+        number = pr.get("number")
+        if (
+            repo
+            and isinstance(number, int)
+            and not isinstance(number, bool)
+            and str(row["pr_state"]) != schema.PR_STATE_NONE
+            and not _is_pr_review(str(row["trigger_kind"]), run_id)
+        ):
+            conn.execute(UPSERT_RUN_PR_SQL, (run_id, repo, number))
+        session_id = str(obj.get("session_id") or "").strip()
+        if session_id:
+            conn.execute(UPSERT_RUN_SESSION_SQL, (run_id, session_id))
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_has_rows(conn: sqlite3.Connection, table: str) -> bool:
+    if not _table_exists(conn, table):
+        return False
+    return conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+
+
+def migrate_legacy_ledger(
+    base_path: str | Path,
+    target_path: str | Path,
+    store: OutcomeStore,
+) -> dict[str, Any]:
+    """Atomically migrate legacy ledger tables from ``base_path`` into ``store``.
+
+    Copies ``outcome_runs``, ``run_findings``, ``outcome_daily_rollups``, and
+    ``pruned_run_tombstones`` inside a single ``BEGIN IMMEDIATE`` transaction
+    and records a ``migration_meta`` marker so partial prior runs are recovered
+    instead of skipped and pruned historical rollups are never lost.
+    """
+    src_path = Path(base_path).resolve()
+    dst_path = Path(target_path).resolve()
+    if src_path == dst_path or not src_path.is_file():
+        return {"migrated": False, "reason": "no_source", "runs": 0, "findings": 0, "rollups": 0}
+    try:
+        if src_path.stat().st_size == 0:
+            return {"migrated": False, "reason": "empty_source", "runs": 0, "findings": 0, "rollups": 0}
+    except OSError:
+        return {"migrated": False, "reason": "no_source", "runs": 0, "findings": 0, "rollups": 0}
+
+    with store._lock:
+        dst = store._get_conn()
+        marker = dst.execute(SELECT_META_SQL, (META_KEY_LEGACY_MIGRATED,)).fetchone()
+        if marker is not None:
+            return {
+                "migrated": False,
+                "reason": "already_migrated",
+                "runs": 0,
+                "findings": 0,
+                "rollups": 0,
+            }
+        try:
+            with closing(
+                sqlite3.connect(f"{src_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
+            ) as src:
+                src.row_factory = sqlite3.Row
+                src_has_runs = _table_has_rows(src, "outcome_runs")
+                src_has_rollups = _table_has_rows(src, "outcome_daily_rollups")
+                if not src_has_runs and not src_has_rollups:
+                    return {
+                        "migrated": False,
+                        "reason": "empty_legacy_tables",
+                        "runs": 0,
+                        "findings": 0,
+                        "rollups": 0,
+                    }
+
+                def _read_table(table: str) -> tuple[list[str], list[tuple[Any, ...]]]:
+                    if not _table_exists(src, table) or not _table_exists(dst, table):
+                        return [], []
+                    src_cols = [str(r[1]) for r in src.execute(f"PRAGMA table_info({table})").fetchall()]
+                    dst_cols = {str(r[1]) for r in dst.execute(f"PRAGMA table_info({table})").fetchall()}
+                    common = [c for c in src_cols if c in dst_cols]
+                    if not common:
+                        return [], []
+                    col_sql = ", ".join(common)
+                    return common, [tuple(r) for r in src.execute(f"SELECT {col_sql} FROM {table}").fetchall()]
+
+                run_cols, run_rows = _read_table("outcome_runs")
+                finding_cols, finding_rows = _read_table("run_findings")
+                rollup_cols, rollup_rows = _read_table("outcome_daily_rollups")
+                tomb_cols, tomb_rows = _read_table("pruned_run_tombstones")
+                src_raw_buckets: dict[tuple[Any, ...], tuple[int | float, ...]] = {}
+                if src_has_runs:
+                    for b in src.execute(
+                        """
+                        SELECT
+                            substr(timestamp, 1, 10), capability, capability_kind, trigger_kind,
+                            status, pr_state, pr_edited_by_human,
+                            CASE WHEN trigger_kind = 'pr' AND substr(run_id, 1, 17) != 'legacy-postmerge-' THEN 1 ELSE 0 END,
+                            COUNT(*), SUM(findings_count), SUM(findings_fixed),
+                            SUM(CASE WHEN trigger_kind = 'event' OR capability_kind = 'responder' OR time_to_triage_s IS NOT NULL THEN 1 ELSE 0 END),
+                            SUM(incidents_avoided), SUM(modeled_monthly_usd), SUM(verified_monthly_usd),
+                            SUM(input_tokens), SUM(output_tokens), SUM(token_cost_usd),
+                            SUM(CASE WHEN token_cost_usd > 0 THEN 1 ELSE 0 END)
+                        FROM outcome_runs
+                        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+                        """
+                    ).fetchall():
+                        vals = tuple(b)
+                        src_raw_buckets[vals[:8]] = vals[8:]
+        except (OSError, sqlite3.Error):
+            return {"migrated": False, "reason": "source_unreadable", "runs": 0, "findings": 0, "rollups": 0}
+
+        dst.execute("BEGIN IMMEDIATE")
+        try:
+            marker_again = dst.execute(SELECT_META_SQL, (META_KEY_LEGACY_MIGRATED,)).fetchone()
+            if marker_again is not None:
+                dst.execute("COMMIT")
+                return {
+                    "migrated": False,
+                    "reason": "already_migrated",
+                    "runs": 0,
+                    "findings": 0,
+                    "rollups": 0,
+                }
+            dst_was_empty = not (
+                _table_has_rows(dst, "outcome_runs")
+                or _table_has_rows(dst, "outcome_daily_rollups")
+            )
+            runs_copied = 0
+            findings_copied = 0
+            rollups_copied = 0
+
+            if run_cols and run_rows:
+                col_sql = ", ".join(run_cols)
+                placeholders = ", ".join("?" for _ in run_cols)
+                insert_sql = f"INSERT OR IGNORE INTO outcome_runs ({col_sql}) VALUES ({placeholders})"
+                rec_idx = run_cols.index("record_json") if "record_json" in run_cols else -1
+                for row_vals in run_rows:
+                    cur = dst.execute(insert_sql, row_vals)
+                    if cur.rowcount and cur.rowcount > 0:
+                        runs_copied += 1
+                        if not dst_was_empty and rec_idx >= 0 and row_vals[rec_idx]:
+                            try:
+                                rec_obj = json.loads(str(row_vals[rec_idx]))
+                                if isinstance(rec_obj, dict) and rec_obj.get("schema") == schema.OUTCOME_SCHEMA:
+                                    _apply_rollup_update(dst, None, rec_obj)
+                            except (ValueError, TypeError):
+                                pass
+
+            if finding_cols and finding_rows:
+                col_sql = ", ".join(finding_cols)
+                placeholders = ", ".join("?" for _ in finding_cols)
+                cur = dst.executemany(
+                    f"INSERT OR IGNORE INTO run_findings ({col_sql}) VALUES ({placeholders})",
+                    finding_rows,
+                )
+                findings_copied = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+            if tomb_cols and tomb_rows:
+                col_sql = ", ".join(tomb_cols)
+                placeholders = ", ".join("?" for _ in tomb_cols)
+                dst.executemany(
+                    f"INSERT OR IGNORE INTO pruned_run_tombstones ({col_sql}) VALUES ({placeholders})",
+                    tomb_rows,
+                )
+
+            if dst_was_empty:
+                if rollup_cols and rollup_rows:
+                    col_sql = ", ".join(rollup_cols)
+                    placeholders = ", ".join("?" for _ in rollup_cols)
+                    cur = dst.executemany(
+                        f"INSERT OR IGNORE INTO outcome_daily_rollups ({col_sql}) VALUES ({placeholders})",
+                        rollup_rows,
+                    )
+                    rollups_copied = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                elif runs_copied > 0:
+                    dst.execute(BACKFILL_ROLLUPS_SQL)
+                    rollups_copied = int(
+                        dst.execute("SELECT COUNT(*) FROM outcome_daily_rollups").fetchone()[0]
+                    )
+            elif rollup_cols and rollup_rows:
+                col_sql = ", ".join(rollup_cols)
+                placeholders = ", ".join("?" for _ in rollup_cols)
+                for row_vals in rollup_rows:
+                    cur = dst.execute(
+                        f"INSERT OR IGNORE INTO outcome_daily_rollups ({col_sql}) VALUES ({placeholders})",
+                        row_vals,
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        rollups_copied += 1
+                    elif len(row_vals) == 19:
+                        key = row_vals[:8]
+                        src_tot = row_vals[8:]
+                        raw_tot = src_raw_buckets.get(key) or (0,) * 11
+                        if int(src_tot[0]) > int(raw_tot[0]):
+                            pruned_excess = tuple(s - r for s, r in zip(src_tot, raw_tot))
+                            _apply_rollup_key_delta(dst, None, None, key, pruned_excess)
+                            rollups_copied += 1
+
+            if runs_copied > 0:
+                _backfill_run_refs(dst)
+
+            now_iso = schema.utc_now_iso()
+            dst.execute(
+                UPSERT_META_SQL,
+                (
+                    META_KEY_LEGACY_MIGRATED,
+                    json.dumps(
+                        {
+                            "source": str(src_path),
+                            "runs": runs_copied,
+                            "findings": findings_copied,
+                            "rollups": rollups_copied,
+                        },
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    ),
+                    now_iso,
+                ),
+            )
+            dst.execute("COMMIT")
+        except Exception:
+            if dst.in_transaction:
+                dst.execute("ROLLBACK")
+            raise
+
+    return {
+        "migrated": True,
+        "reason": "ok",
+        "runs": runs_copied,
+        "findings": findings_copied,
+        "rollups": rollups_copied,
+    }
 
 
 def _convert_audit_envelope(obj: dict[str, Any]) -> dict[str, Any]:

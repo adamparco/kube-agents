@@ -10,6 +10,7 @@ loaded from ``LEDGER_AUTH_TOKEN_ENV``.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -60,14 +61,37 @@ OVERLOAD_RESPONSE = (
 
 HEALTHZ_PATH = "/healthz"
 VALUE_PATH = "/api/value"
+VALUE_EXPORT_PATH = "/api/value/export"
 VALUE_CSV_PATH = "/api/value/export.csv"
 VALUE_MD_PATH = "/api/value/export.md"
+VALUE_REFINEMENTS_PATH = "/api/value/refinements"
 REFINEMENTS_PATH = "/api/refinements"
 RUNS_PATH = "/api/runs"
-EVIDENCE_PATH_RE = re.compile(r"^/api/runs/([^/]+)/evidence$")
+EVIDENCE_PATH_RE = re.compile(r"^/api/(?:value/)?runs/([^/]+)/evidence\Z")
 
 FORMAT_JSON = "json"
 FORMAT_MD = "md"
+FORMAT_CSV = "csv"
+FORMAT_MARKDOWN = "markdown"
+MAX_INT_PARAM_CHARS = 32
+OVERLOAD_SOCKET_TIMEOUT_SECONDS = 1.0
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return ``True`` only when ``host`` names a loopback address."""
+    cleaned = str(host or "").strip().strip("[]").lower()
+    if cleaned in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    if not cleaned:
+        return False
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise schema.ValidationError(f"invalid JSON constant: {token}")
 
 
 def _parse_int_param(
@@ -82,9 +106,11 @@ def _parse_int_param(
     if not values or not values[0].strip():
         return default
     raw = values[0].strip()
+    if len(raw) > MAX_INT_PARAM_CHARS:
+        raise schema.ValidationError(f"{name} is out of range")
     try:
         parsed = int(raw)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise schema.ValidationError(f"{name} must be an integer") from exc
     if parsed < min_value or (max_value is not None and parsed > max_value):
         bound = f"[{min_value}, {max_value}]" if max_value is not None else f">= {min_value}"
@@ -106,7 +132,7 @@ def _parse_float_param(
     raw = values[0].strip()
     try:
         parsed = float(raw)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise schema.ValidationError(f"{name} must be a number") from exc
     if not math.isfinite(parsed) or parsed < min_value or (max_value is not None and parsed > max_value):
         bound = f"[{min_value}, {max_value}]" if max_value is not None else f">= {min_value}"
@@ -133,14 +159,23 @@ class LedgerHTTPServer(ThreadingHTTPServer):
         auth_token_env: str = LEDGER_AUTH_TOKEN_ENV,
         owns_store: bool = False,
     ) -> None:
+        _, valid_host_cost = aggregator.validate_window_params(
+            aggregator.DEFAULT_SUMMARY_DAYS, host_monthly_usd
+        )
+        host = str(server_address[0])
+        self.auth_token_env = auth_token_env
+        if not is_loopback_host(host) and not self.configured_bearer_token():
+            raise schema.ValidationError(
+                f"refusing unauthenticated non-loopback bind on {host!r}; "
+                f"set {auth_token_env or LEDGER_AUTH_TOKEN_ENV} first"
+            )
         bounded_workers = max(1, min(int(max_workers), MAX_ALLOWED_WORKERS))
         self.store = store
         self._owns_store = bool(owns_store)
-        self.host_monthly_usd = float(host_monthly_usd)
+        self.host_monthly_usd = valid_host_cost
         self.jsonl_path = Path(jsonl_path) if jsonl_path is not None else None
         self.max_workers = bounded_workers
         self.max_body_bytes = max(1, int(max_body_bytes))
-        self.auth_token_env = auth_token_env
         self._max_in_flight = bounded_workers * DEFAULT_QUEUE_FACTOR
         self._admission = threading.BoundedSemaphore(self._max_in_flight)
         self._executor = ThreadPoolExecutor(
@@ -158,6 +193,7 @@ class LedgerHTTPServer(ThreadingHTTPServer):
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._admission.acquire(blocking=False):
             try:
+                request.settimeout(OVERLOAD_SOCKET_TIMEOUT_SECONDS)
                 request.sendall(OVERLOAD_RESPONSE)
             except OSError:
                 pass
@@ -220,7 +256,9 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         payload: Any,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        encoded = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
         self._send_bytes(status, CONTENT_TYPE_JSON, encoded, extra_headers=extra_headers)
 
     def _send_error_json(self, status: int, code: str, detail: str) -> None:
@@ -248,7 +286,7 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _read_value_query(self, query: dict[str, list[str]]) -> tuple[int, float]:
+    def _read_value_query(self, query: dict[str, list[str]]) -> tuple[int, float, str | None]:
         days = _parse_int_param(
             query,
             "days",
@@ -261,8 +299,39 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             "host_monthly_usd",
             self.server.host_monthly_usd,
             min_value=0.0,
+            max_value=schema.MAX_USD,
         )
-        return days, host_monthly
+        raw_pack = (query.get("pack") or [""])[0]
+        pack = schema.validate_pack_filter(raw_pack)
+        return days, host_monthly, pack
+
+    def _send_export(self, fmt: str, days: int, host_monthly: float, pack: str | None) -> None:
+        summary = aggregator.summarize_outcomes(
+            self.server.store, days=days, host_monthly_usd=host_monthly, pack=pack
+        )
+        if fmt == FORMAT_CSV:
+            csv_text = aggregator.format_csv(summary)
+            self._send_bytes(
+                HTTPStatus.OK,
+                CONTENT_TYPE_CSV,
+                csv_text.encode("utf-8"),
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="kube-agents-value-{days}d.csv"'
+                },
+            )
+            return
+        if fmt == FORMAT_MARKDOWN:
+            md_text = aggregator.format_markdown(summary)
+            self._send_bytes(
+                HTTPStatus.OK,
+                CONTENT_TYPE_MARKDOWN,
+                md_text.encode("utf-8"),
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="kube-agents-value-{days}d.md"'
+                },
+            )
+            return
+        raise schema.ValidationError("format must be 'csv' or 'markdown'")
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler naming
         parsed = urllib.parse.urlsplit(self.path)
@@ -275,34 +344,26 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
         try:
             if raw_path == VALUE_PATH:
-                days, host_monthly = self._read_value_query(query)
+                days, host_monthly, pack = self._read_value_query(query)
                 summary = aggregator.summarize_outcomes(
-                    self.server.store, days=days, host_monthly_usd=host_monthly
+                    self.server.store, days=days, host_monthly_usd=host_monthly, pack=pack
                 )
                 self._send_json(HTTPStatus.OK, summary)
                 return
+            if raw_path == VALUE_EXPORT_PATH:
+                days, host_monthly, pack = self._read_value_query(query)
+                fmt = (query.get("format") or [""])[0].strip().lower()
+                self._send_export(fmt, days, host_monthly, pack)
+                return
             if raw_path == VALUE_CSV_PATH:
-                days, host_monthly = self._read_value_query(query)
-                summary = aggregator.summarize_outcomes(
-                    self.server.store, days=days, host_monthly_usd=host_monthly
-                )
-                csv_text = aggregator.format_csv(summary)
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    CONTENT_TYPE_CSV,
-                    csv_text.encode("utf-8"),
-                    extra_headers={"Content-Disposition": CSV_DISPOSITION},
-                )
+                days, host_monthly, pack = self._read_value_query(query)
+                self._send_export(FORMAT_CSV, days, host_monthly, pack)
                 return
             if raw_path == VALUE_MD_PATH:
-                days, host_monthly = self._read_value_query(query)
-                summary = aggregator.summarize_outcomes(
-                    self.server.store, days=days, host_monthly_usd=host_monthly
-                )
-                md_text = aggregator.format_markdown(summary)
-                self._send_bytes(HTTPStatus.OK, CONTENT_TYPE_MARKDOWN, md_text.encode("utf-8"))
+                days, host_monthly, pack = self._read_value_query(query)
+                self._send_export(FORMAT_MARKDOWN, days, host_monthly, pack)
                 return
-            if raw_path == REFINEMENTS_PATH:
+            if raw_path in {REFINEMENTS_PATH, VALUE_REFINEMENTS_PATH}:
                 days = _parse_int_param(
                     query,
                     "days",
@@ -311,7 +372,11 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                     max_value=schema.MAX_WINDOW_DAYS,
                 )
                 min_runs = _parse_int_param(
-                    query, "min_runs", refinement.DEFAULT_MIN_RUNS, min_value=1
+                    query,
+                    "min_runs",
+                    refinement.DEFAULT_MIN_RUNS,
+                    min_value=1,
+                    max_value=schema.MAX_SAFE_INT,
                 )
                 max_close = _parse_float_param(
                     query,
@@ -375,8 +440,12 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(HTTPStatus.OK, packet)
                 return
-        except schema.ValidationError as exc:
+        except (schema.ValidationError, ValueError, OverflowError) as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_request", str(exc))
+            return
+        except Exception:
+            LOGGER.exception("Unhandled error handling GET %s", raw_path)
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.")
             return
         self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "Endpoint not found.")
 
@@ -387,19 +456,30 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
         if parsed.path != RUNS_PATH:
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "Endpoint not found.")
             return
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        if self.headers.get("Transfer-Encoding"):
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "Transfer-Encoding is not supported."
+            )
+            return
+        all_lens = self.headers.get_all("Content-Length") or []
+        if not all_lens:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length header is required."
             )
             return
         try:
-            content_length = int(raw_len.strip())
+            parsed_lens = {int(v.strip()) for v in all_lens}
         except ValueError:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length must be an integer."
             )
             return
+        if len(parsed_lens) != 1:
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "Conflicting Content-Length headers."
+            )
+            return
+        content_length = next(iter(parsed_lens))
         if content_length < 0:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length must be non-negative."
@@ -419,16 +499,20 @@ class LedgerRequestHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            payload = json.loads(body_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = json.loads(body_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST, "invalid_json", f"Body must be valid UTF-8 JSON: {exc}"
             )
             return
         try:
             result = self.server.store.record(payload, jsonl_path=self.server.jsonl_path)
-        except schema.ValidationError as exc:
+        except (schema.ValidationError, ValueError, OverflowError) as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_outcome", str(exc))
+            return
+        except Exception:
+            LOGGER.exception("Unhandled error handling POST %s", parsed.path)
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Internal server error.")
             return
         status = HTTPStatus.CREATED if result["action"] == ACTION_INSERTED else HTTPStatus.OK
         self._send_json(status, {"run_id": result["run_id"], "action": result["action"]})
@@ -449,14 +533,23 @@ def create_server(
     _, valid_host_cost = aggregator.validate_window_params(
         aggregator.DEFAULT_SUMMARY_DAYS, host_monthly_usd
     )
+    if not is_loopback_host(host) and not os.environ.get(auth_token_env or "", "").strip():
+        raise schema.ValidationError(
+            f"refusing unauthenticated non-loopback bind on {host!r}; "
+            f"set {auth_token_env or LEDGER_AUTH_TOKEN_ENV} first"
+        )
     store = OutcomeStore(db_path)
-    return LedgerHTTPServer(
-        (host, int(port)),
-        store=store,
-        host_monthly_usd=valid_host_cost,
-        jsonl_path=jsonl_path,
-        max_workers=max_workers,
-        max_body_bytes=max_body_bytes,
-        auth_token_env=auth_token_env,
-        owns_store=True,
-    )
+    try:
+        return LedgerHTTPServer(
+            (host, int(port)),
+            store=store,
+            host_monthly_usd=valid_host_cost,
+            jsonl_path=jsonl_path,
+            max_workers=max_workers,
+            max_body_bytes=max_body_bytes,
+            auth_token_env=auth_token_env,
+            owns_store=True,
+        )
+    except Exception:
+        store.close()
+        raise

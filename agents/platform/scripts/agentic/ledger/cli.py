@@ -18,6 +18,8 @@ from .store import (
     DEFAULT_RETENTION_DAYS,
     OutcomeStore,
     import_legacy_directory,
+    migrate_legacy_ledger,
+    resolve_ledger_db_path,
 )
 
 EXIT_OK = 0
@@ -28,15 +30,37 @@ MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 
 def _emit_error(message: str, code: int) -> int:
-    print(json.dumps({"error": message}), file=sys.stderr)
+    print(json.dumps({"error": message}, allow_nan=False), file=sys.stderr)
     return code
+
+
+def _open_store(args: argparse.Namespace) -> OutcomeStore:
+    store = OutcomeStore(args.db)
+    legacy_source = getattr(args, "_legacy_source_db", None)
+    if legacy_source is not None:
+        migrate_legacy_ledger(legacy_source, Path(args.db), store)
+    return store
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise schema.ValidationError(f"invalid JSON constant: {token}")
 
 
 def _read_json_input(source: str) -> Any:
     if source == STDIN_SENTINEL:
-        raw = sys.stdin.read(MAX_INPUT_BYTES + 1)
-        if len(raw) > MAX_INPUT_BYTES:
-            raise schema.ValidationError(f"stdin payload exceeds {MAX_INPUT_BYTES} bytes")
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read(MAX_INPUT_BYTES + 1)
+            if len(raw_bytes) > MAX_INPUT_BYTES:
+                raise schema.ValidationError(f"stdin payload exceeds {MAX_INPUT_BYTES} bytes")
+            try:
+                raw = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise schema.ValidationError(f"invalid UTF-8 stdin input: {exc}") from exc
+        else:
+            raw = sys.stdin.read(MAX_INPUT_BYTES + 1)
+            if len(raw.encode("utf-8")) > MAX_INPUT_BYTES:
+                raise schema.ValidationError(f"stdin payload exceeds {MAX_INPUT_BYTES} bytes")
     else:
         path = Path(source)
         if not path.exists() or not path.is_file():
@@ -45,25 +69,26 @@ def _read_json_input(source: str) -> Any:
             raise schema.ValidationError(f"input file exceeds {MAX_INPUT_BYTES} bytes")
         raw = path.read_text(encoding="utf-8")
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
+        return json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise schema.ValidationError(f"invalid JSON input: {exc}") from exc
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
     payload = _read_json_input(args.input)
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         result = store.record(payload, jsonl_path=args.jsonl)
-    print(json.dumps({"run_id": result["run_id"], "action": result["action"]}, indent=2))
+    print(json.dumps({"run_id": result["run_id"], "action": result["action"]}, indent=2, allow_nan=False))
     return EXIT_OK
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         summary = aggregator.summarize_outcomes(
             store,
             days=args.days,
             host_monthly_usd=args.host_monthly_usd,
+            pack=args.pack,
         )
     if args.format == "json":
         print(aggregator.format_json(summary))
@@ -72,20 +97,20 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     elif args.format == "csv":
         sys.stdout.write(aggregator.format_csv(summary))
     elif args.format == "card":
-        print(json.dumps(aggregator.format_card(summary), indent=2))
+        print(json.dumps(aggregator.format_card(summary), indent=2, allow_nan=False))
     else:
         return _emit_error(f"unsupported format: {args.format}", EXIT_INVALID)
     return EXIT_OK
 
 
 def _cmd_evidence(args: argparse.Namespace) -> int:
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         record = store.get_run(args.run_id)
     if record is None:
         return _emit_error(f"run not found: {args.run_id}", EXIT_ERROR)
     packet = evidence.build_evidence_packet(record)
     if args.format == "json":
-        print(json.dumps(packet, indent=2))
+        print(json.dumps(packet, indent=2, allow_nan=False))
     elif args.format == "md":
         print(evidence.format_evidence_markdown(packet))
     else:
@@ -94,7 +119,7 @@ def _cmd_evidence(args: argparse.Namespace) -> int:
 
 
 def _cmd_refinements(args: argparse.Namespace) -> int:
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         report = refinement.detect_refinements(
             store,
             days=args.days,
@@ -104,7 +129,7 @@ def _cmd_refinements(args: argparse.Namespace) -> int:
             max_error_rate=args.max_error_rate,
         )
     if args.format == "json":
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
     elif args.format == "md":
         print(refinement.format_refinements_markdown(report))
     else:
@@ -113,14 +138,14 @@ def _cmd_refinements(args: argparse.Namespace) -> int:
 
 
 def _cmd_import_legacy(args: argparse.Namespace) -> int:
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         stats = import_legacy_directory(store, args.source_dir, jsonl_path=args.jsonl)
-    print(json.dumps(stats, indent=2))
+    print(json.dumps(stats, indent=2, allow_nan=False))
     return EXIT_OK
 
 
 def _cmd_prune(args: argparse.Namespace) -> int:
-    with closing(OutcomeStore(args.db)) as store:
+    with closing(_open_store(args)) as store:
         stats = store.prune_old_runs(
             retention_days=args.retention_days,
             findings_retention_days=args.findings_retention_days,
@@ -130,7 +155,7 @@ def _cmd_prune(args: argparse.Namespace) -> int:
         mode = str(args.checkpoint or "").strip().lower()
         if mode and mode != "none":
             stats["checkpoint"] = store.checkpoint(mode=mode.upper())
-    print(json.dumps(stats, indent=2))
+    print(json.dumps(stats, indent=2, allow_nan=False))
     return EXIT_OK
 
 
@@ -144,6 +169,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         max_workers=args.max_workers,
         auth_token_env=args.auth_token_env,
     )
+    legacy_source = getattr(args, "_legacy_source_db", None)
+    if legacy_source is not None:
+        migrate_legacy_ledger(legacy_source, Path(args.db), httpd.store)
     auth_enabled = bool(httpd.configured_bearer_token())
     bound_host, bound_port = httpd.server_address[:2]
     print(
@@ -186,7 +214,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--db",
             default=None,
-            help="Path to SQLite ledger database (defaults to SESSION_KV_DB_PATH).",
+            help=(
+                "Path to SQLite ledger database (defaults to resolved outcome_ledger.db "
+                "beside SESSION_KV_DB_PATH unless AGENTIC_SHARED_DB=1 or AGENTIC_ISOLATE_DBS=0)."
+            ),
         )
 
     p_record = sub.add_parser("record", help="Validate and upsert a kube-agents.outcome/v1 record.")
@@ -206,8 +237,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_summary.add_argument(
         "--host-monthly-usd",
         type=float,
-        default=aggregator.DEFAULT_HOST_MONTHLY_USD,
-        help="Estimated monthly host cost prorated across the window.",
+        default=None,
+        help="Estimated monthly host cost prorated across the window (defaults to VALUE_LEDGER_HOST_MONTHLY_USD).",
+    )
+    p_summary.add_argument(
+        "--pack",
+        default=None,
+        help="Optional capability/pack name to filter the summary.",
     )
     p_summary.add_argument(
         "--format",
@@ -342,10 +378,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         env_db = os.environ.get("SESSION_KV_DB_PATH", "").strip()
         if not env_db:
             return _emit_error("--db is required when SESSION_KV_DB_PATH is unset", EXIT_INVALID)
-        args.db = env_db
+        base_path = Path(env_db).resolve()
+        resolved = resolve_ledger_db_path(base_path)
+        args.db = str(resolved)
+        if resolved != base_path:
+            args._legacy_source_db = base_path
+    if getattr(args, "command", None) == "summary" and args.host_monthly_usd is None:
+        args.host_monthly_usd = aggregator.default_host_monthly_usd()
     try:
         return int(args.func(args))
-    except schema.ValidationError as exc:
+    except (schema.ValidationError, ValueError, OverflowError) as exc:
         return _emit_error(str(exc), EXIT_INVALID)
     except OSError as exc:
         return _emit_error(str(exc), EXIT_ERROR)
