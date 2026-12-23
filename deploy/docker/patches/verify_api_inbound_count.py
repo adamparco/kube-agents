@@ -42,7 +42,9 @@ HELPER_START = f"# {MARKER}: "
 PLATFORM = "api_server"
 MARKER_HEADERS = ("X-Kube-Agents-Relay", "X-Kube-Agents-Wake-Turn", "X-Kube-Agents-Eval-Run")
 MARKER_VALUES = ("hermes-bridge", "1", "run/case/0")
-COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs"))
+ROUTE_TABLE = "_http_route_table"
+SESSION_ROUTES = (("POST", "/api/sessions/{session_id}/chat"), ("POST", "/api/sessions/{session_id}/chat/stream"))
+COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs")) + SESSION_ROUTES
 UNCOUNTED = (("GET", "/v1/responses/{response_id}"), ("POST", "/api/jobs"), ("GET", "/health"))
 OK_STATUS = 200
 ACCEPTED_STATUS = 202
@@ -120,6 +122,19 @@ def main() -> int:
     check(loader_path.is_file() and LOADER_DEF in loader_path.read_text(),
           f"{LOADER_RELATIVE} with {LOADER_DEF}...) is not installed; the count would never record")
     tree = ast.parse(source)
+    # Session routes are literal triples in Hermes, unlike the /v1 routes
+    # assembled across modules. Check the real table, not the appended helper:
+    # even a parameter rename leaves the helper tests green but skips the wrap.
+    registered = set()
+    for table in ast.walk(tree):
+        if not isinstance(table, ast.FunctionDef) or table.name != ROUTE_TABLE:
+            continue
+        for entry in ast.walk(table):
+            match entry:
+                case ast.Tuple(elts=[ast.Constant(value=method), ast.Constant(value=path), _]):
+                    registered.add((method, path))
+    for method, path in SESSION_ROUTES:
+        check((method, path) in registered, f"{ROUTE_TABLE} no longer registers {method} {path}")
     # The wrap line runs in connect(); the helper runs below in a namespace that
     # supplies nothing, its failure path included, so it too reads only names it binds.
     inserted = [node for node in ast.walk(tree) if isinstance(node, ast.stmt) and MARKER in lines[node.lineno - 1]]
