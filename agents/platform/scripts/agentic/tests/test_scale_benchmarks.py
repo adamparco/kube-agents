@@ -1630,7 +1630,7 @@ class TestScaleBenchmarks(unittest.TestCase):
             state_file = tmp / "autonomy.json"
 
             with (
-                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "operator"}, clear=False),
                 mock.patch.object(
                     vcs_broker, "clear_automerge_marks_for_forge", side_effect=wrapped_clear
                 ),

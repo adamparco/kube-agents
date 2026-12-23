@@ -689,7 +689,12 @@ class RunnerAndCliTests(unittest.TestCase):
         self.assertTrue(runner.should_report(audit, "clean", force_report=True)["report"])
         self.assertTrue(runner.should_report(audit, "findings")["report"])
         self.assertTrue(runner.should_report(audit, "error")["report"])
-        self.assertTrue(runner.should_report(advisory, "clean", trigger="schedule")["report"])
+        self.assertFalse(runner.should_report(advisory, "clean", trigger="schedule")["report"])
+        self.assertTrue(runner.should_report(advisory, "clean", trigger="chat")["report"])
+        transformer = {**audit, "kind": schema.KIND_TRANSFORMER}
+        self.assertFalse(runner.should_report(transformer, "clean", trigger="schedule")["report"])
+        responder = {**audit, "kind": schema.KIND_RESPONDER}
+        self.assertTrue(runner.should_report(responder, "clean", trigger="schedule")["report"])
 
     def test_execute_with_model_success_and_error(self) -> None:
         pack = loader.get_pack("sample-audit", builtin_dir=self.builtin)
