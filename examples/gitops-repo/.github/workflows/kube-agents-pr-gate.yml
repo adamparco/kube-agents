@@ -1,20 +1,8 @@
-# Reference synchronous PR risk gate + real-time push trigger.
-#
-# Copy into your GitOps repository's .github/workflows/ and mark the
-# "kube-agents-preflight" job as a REQUIRED status check in branch protection
-# so fast GitHub auto-merge cannot bypass review between 10-minute pr_risk_gate
-# polling ticks.
-#
-# Required for real-time webhook + fail-closed verdict enforcement:
-#   vars.KUBE_AGENTS_API_URL            (e.g. https://kube-agents-api.example.com)
-#   secrets.KUBE_AGENTS_API_KEY         (Bearer API_SERVER_KEY)
-#   vars.KUBE_AGENTS_BOT_LOGIN          (GitHub App/bot login expected to post the gate marker,
-#                                        e.g. kube-agents[bot]; required when FAIL_OPEN=false so
-#                                        arbitrary Bot comments are never trusted)
-# Optional tuning:
-#   vars.KUBE_AGENTS_PR_GATE_WAIT_SEC   (seconds to poll for the gate comment, default 360; 0 = fire-and-forget)
-#   vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN  ("true" to exit 0 if API_URL/API_KEY/BOT_LOGIN is unset, the review
-#                                        times out, returns UNKNOWN, or has an unparseable verdict; default false)
+# Require the kube-agents-preflight check in the default branch's ruleset.
+# webhook (default) sends the event to a reachable HTTPS endpoint. watcher
+# relies on the installed repository watcher; no gateway key leaves the cluster.
+# Both wait for the configured bot's verdict for this PR head. Notification-only
+# and fail-open runs have a separate name and cannot stand in for the gate.
 name: kube-agents PR risk gate
 
 on:
@@ -32,54 +20,65 @@ permissions:
 
 jobs:
   kube-agents-preflight:
+    name: ${{ ((vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false') == 'true' || (vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '1200') == '0') && 'kube-agents-advisory' || 'kube-agents-preflight' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Skip only same-repo PRs authored and triggered by the configured bot login on an agent branch prefix.
-    # Never skip fork PRs, collaborator PRs reusing the prefix, or PRs when KUBE_AGENTS_BOT_LOGIN is unset.
-    if: >-
-      github.event.pull_request.head.repo.full_name != github.repository ||
-      vars.KUBE_AGENTS_BOT_LOGIN == '' ||
-      github.actor != vars.KUBE_AGENTS_BOT_LOGIN ||
-      github.event.pull_request.user.login != vars.KUBE_AGENTS_BOT_LOGIN ||
-      (!startsWith(github.head_ref, 'platform-agent/') &&
-       !startsWith(github.head_ref, 'kube-agents/'))
+    timeout-minutes: 25
     steps:
-      - name: Push PR event to kube-agents gateway and wait for verdict
+      - name: Wait for a trusted review of this PR head
         env:
           API_URL: ${{ vars.KUBE_AGENTS_API_URL }}
-          API_KEY: ${{ secrets.KUBE_AGENTS_API_KEY }}
+          DELIVERY: ${{ vars.KUBE_AGENTS_PR_GATE_DELIVERY || 'webhook' }}
+          API_KEY: ${{ vars.KUBE_AGENTS_PR_GATE_DELIVERY != 'watcher' && secrets.KUBE_AGENTS_API_KEY || '' }}
           GITHUB_API_URL: ${{ github.api_url }}
           EVENT_PATH: ${{ github.event_path }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BOT_LOGIN: ${{ vars.KUBE_AGENTS_BOT_LOGIN }}
-          WAIT_SEC: ${{ vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '360' }}
+          BOT_LOGIN: ${{ vars.KUBE_AGENTS_BOT_LOGIN || vars.GITOPS_BOT_AUTHOR }}
+          WAIT_SEC: ${{ vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '1200' }}
           FAIL_OPEN: ${{ vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false' }}
         run: |
           set -euo pipefail
           FAIL_OPEN_LC="$(printf '%s' "${FAIL_OPEN}" | tr '[:upper:]' '[:lower:]')"
-          if [ -z "${API_URL}" ]; then
-            if [ "${FAIL_OPEN_LC}" = "true" ]; then
-              echo "::warning::vars.KUBE_AGENTS_API_URL is unset; skipping PR risk gate (fail-open enabled)."
-              exit 0
-            fi
-            echo "::error::vars.KUBE_AGENTS_API_URL is unset (fail-closed); configure it or set KUBE_AGENTS_PR_GATE_FAIL_OPEN=true."
+          DELIVERY="${DELIVERY:-webhook}"
+          case "$DELIVERY" in
+            webhook|watcher) ;;
+            *) echo "::error::KUBE_AGENTS_PR_GATE_DELIVERY must be webhook or watcher."; exit 1 ;;
+          esac
+          if ! [[ "$WAIT_SEC" =~ ^(0|[1-9][0-9]{0,3})$ ]] || (( WAIT_SEC > 1320 )); then
+            echo "::error::KUBE_AGENTS_PR_GATE_WAIT_SEC must be an integer from 0 to 1320."
             exit 1
           fi
-          if [ -z "${API_KEY}" ]; then
-            if [ "${FAIL_OPEN_LC}" = "true" ]; then
-              echo "::warning::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR); skipping PR risk gate (fail-open enabled)."
-              exit 0
-            fi
-            echo "::error::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR; fail-closed)."
+          if [[ "$DELIVERY" = watcher && "$WAIT_SEC" = 0 ]]; then
+            echo "::error::Watcher delivery needs a positive wait for the review."
             exit 1
           fi
-          TMP_EVENT="$(mktemp "${RUNNER_TEMP:-/tmp}/kube-agents-pr-event.XXXXXX.json")"
-          trap 'rm -f "${TMP_EVENT}"' EXIT
-          PAYLOAD_FILE="${EVENT_PATH}"
-          if python3 - "${EVENT_PATH}" "${TMP_EVENT}" <<'PY'
+          if [[ -z "${BOT_LOGIN}" && "$FAIL_OPEN_LC" != true ]]; then
+            echo "::error::Set KUBE_AGENTS_BOT_LOGIN to the reviewing GitHub App's login."
+            exit 1
+          fi
+          if [[ "$DELIVERY" = webhook ]]; then
+            if [ -z "${API_URL}" ]; then
+              if [ "${FAIL_OPEN_LC}" = "true" ]; then
+                echo "::warning::vars.KUBE_AGENTS_API_URL is unset; skipping PR risk gate (fail-open enabled)."
+                exit 0
+              fi
+              echo "::error::vars.KUBE_AGENTS_API_URL is unset (fail-closed); configure it or set KUBE_AGENTS_PR_GATE_FAIL_OPEN=true."
+              exit 1
+            fi
+            if [ -z "${API_KEY}" ]; then
+              if [ "${FAIL_OPEN_LC}" = "true" ]; then
+                echo "::warning::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR); skipping PR risk gate (fail-open enabled)."
+                exit 0
+              fi
+              echo "::error::secrets.KUBE_AGENTS_API_KEY is unset (for example on a fork PR; fail-closed)."
+              exit 1
+            fi
+            TMP_EVENT="$(mktemp "${RUNNER_TEMP:-/tmp}/kube-agents-pr-event.XXXXXX.json")"
+            trap 'rm -f "${TMP_EVENT}"' EXIT
+            PAYLOAD_FILE="${EVENT_PATH}"
+            if python3 - "${EVENT_PATH}" "${TMP_EVENT}" <<'PY'
           import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
           MAX_RESP_BYTES = 16 * 1024 * 1024
@@ -151,19 +150,19 @@ jobs:
           with open(sys.argv[2], "w", encoding="utf-8") as out_fh:
               json.dump(ev, out_fh)
           PY
-          then
-            PAYLOAD_FILE="${TMP_EVENT}"
-          fi
-          curl --fail-with-body --silent --show-error --max-time 15 \
-            --retry 3 --retry-delay 2 --retry-max-time 30 \
-            -X POST "${API_URL%/}/v1/signals/github-pr" \
-            -H "Authorization: Bearer ${API_KEY}" \
-            -H "Content-Type: application/json" \
-            --data-binary "@${PAYLOAD_FILE}"
-          echo ""
-          if [ "${WAIT_SEC}" = "0" ]; then
-            echo "WAIT_SEC=0; webhook delivered in fire-and-forget mode."
-            exit 0
+            then
+              PAYLOAD_FILE="${TMP_EVENT}"
+            fi
+            curl --fail --silent --show-error --output /dev/null --proto '=https' --max-time 15 \
+              --retry 3 --retry-delay 2 --retry-max-time 30 \
+              -X POST "${API_URL%/}/v1/signals/github-pr" \
+              -H "Authorization: Bearer ${API_KEY}" \
+              -H "Content-Type: application/json" \
+              --data-binary "@${PAYLOAD_FILE}"
+            if [ "${WAIT_SEC}" = "0" ]; then
+              echo "WAIT_SEC=0; webhook delivered in fire-and-forget mode."
+              exit 0
+            fi
           fi
           python3 - <<'PY'
           import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
@@ -171,12 +170,15 @@ jobs:
           MAX_RESP_BYTES = 16 * 1024 * 1024
           repo = os.environ["REPO"]
           pr = os.environ["PR_NUMBER"]
-          sha12 = os.environ["HEAD_SHA"][:12]
+          head = os.environ["HEAD_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{12,64}", head):
+              sys.exit("Invalid pull request head revision")
+          sha12 = head[:12]
           marker = f"<!-- kube-agents-pr-gate:{sha12} -->"
           token = os.environ["GH_TOKEN"]
           want_login = os.environ.get("BOT_LOGIN", "").strip().lower().removesuffix("[bot]")
-          wait_sec = max(0, int(os.environ.get("WAIT_SEC", "360")))
-          fail_open = os.environ.get("FAIL_OPEN", "false").strip().lower() == "true"
+          wait_sec = max(0, int(os.environ.get("WAIT_SEC", "1200")))
+          fail_open = os.environ.get("FAIL_OPEN", "false").lower() == "true"
           api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip().rstrip("/")
           parsed_api = urllib.parse.urlparse(api_base)
           expected_host = parsed_api.netloc or "api.github.com"
@@ -372,8 +374,10 @@ jobs:
                   cand = m.group(1)
                   pc = urllib.parse.urlparse(cand)
                   if pc.scheme != "https" or pc.netloc != expected_host:
-                      break
+                      raise ValueError("invalid GitHub comments pagination link")
                   next_url = cand
+              else:
+                  raise ValueError("incomplete GitHub comment history")
               return items
 
           def _latest_first(comments):
@@ -429,6 +433,12 @@ jobs:
                       continue
                   print(f"Found kube-agents gate comment by {user.get('login')} for {sha12}.")
                   verdict = classify_verdict(body)
+                  if verdict == "PASS" and not fail_open:
+                      # Only structured header verdicts can satisfy a required check.
+                      header = _top_level_header_lines(body)
+                      structured = _VERDICT_MARKER_RE.fullmatch(header[1]) if len(header) == 2 else None
+                      if not structured or structured[1].upper() != "PASS" or header[0].rstrip() != marker:
+                          verdict = "UNPARSED"
                   if verdict == "FAIL":
                       print("::error::kube-agents PR risk gate blocked merge; see PR comment.")
                       sys.exit(1)

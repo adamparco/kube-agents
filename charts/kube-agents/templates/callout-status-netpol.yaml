@@ -1,0 +1,25 @@
+{{- if and .Values.operator.enabled .Values.platformAgent.enabled .Values.operator.calloutStatusNetworkPolicy }}
+# Same namespace only. The operator checks the served identity map on each
+# ready callout replica, not through the NATS or agent Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-callout-status
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ printf "%s-a2a-callout" .Values.platformAgent.name | quote }}
+      kubeagents.x-k8s.io/a2a-component: callout
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "kube-agents.operatorSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- end }}

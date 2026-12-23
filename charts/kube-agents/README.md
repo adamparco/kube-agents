@@ -735,7 +735,27 @@ namespace `ResourceQuota` that lack room for a surge Pod, accepting that memory
 recall will be offline during the rollout. `values.yaml` states the trade-off in
 full.
 
+### Auth callout status under default-deny ingress
+
+`operator.calloutStatusNetworkPolicy` is off by default. Set it to `true`
+when the release namespace denies ingress by default and the operator cannot
+read the auth callout's identity-map status. This permits TCP 8080 from the
+operator pods of this release to the named agent's callout pods in that
+namespace. It creates no Service or egress rule. On a cluster without an
+existing ingress fence, selecting the callout pods with a NetworkPolicy can
+restrict previously allowed traffic. Review the rendered policy first. After
+reconciliation, check `A2AIdentityMapApplied=True` in addition to `Ready`.
+
 ### GitHub token minter
+
+`githubMinter.commitStatuses` selects the commit-status permission on managed
+repositories: `none` (default), `read` for inspection or `write` for updates.
+Have the GitHub App owner and installation owner approve that permission
+**before** enabling it. Minty cannot grant permissions the installation lacks;
+an unsupported request can prevent issuance of the entire managed token. Both
+chart-owned policies use this setting and the operator propagates the managed
+policy to other managed repositories. Context reads and the sweep scope stay
+unchanged. To roll back, restore `none` before reducing the App grant.
 
 `githubMinter.*` renders the minty Deployment, Service, NetworkPolicy,
 Workload Identity KSA, and rule ConfigMaps (`github-token-minter-config`, and
