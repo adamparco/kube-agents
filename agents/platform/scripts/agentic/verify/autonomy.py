@@ -14,10 +14,16 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover -- non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 LEVEL_EXPLAIN = "explain"
 LEVEL_PROPOSE = "propose"
@@ -42,7 +48,8 @@ TEMP_FILE_PREFIX = ".autonomy-"
 SLACK_ID_RE = re.compile(r"^[UW][A-Z0-9]{2,20}$")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 GENERIC_ACTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+/=-]{0,253}$")
-SCOPE_RE = re.compile(r"^[a-z0-9](?:[-_a-z0-9]{0,61}[a-z0-9])?$")
+_SCOPE_SEGMENT = r"[a-z0-9](?:[-_.a-z0-9]{0,61}[a-z0-9])?"
+SCOPE_RE = re.compile(rf"^{_SCOPE_SEGMENT}(?:/{_SCOPE_SEGMENT})?$")
 
 _WRITE_LOCK = threading.Lock()
 
@@ -89,7 +96,7 @@ def normalize_scope(scope: str | None) -> str:
     cleaned = str(scope or "").strip().lower()
     if not cleaned or cleaned == SCOPE_GLOBAL:
         return SCOPE_GLOBAL
-    if not SCOPE_RE.fullmatch(cleaned):
+    if ".." in cleaned or not SCOPE_RE.fullmatch(cleaned):
         raise AutonomyError(f"invalid scope {scope!r}")
     return cleaned
 
@@ -105,9 +112,30 @@ def _configured_admins() -> set[str]:
 def _check_admin(actor: str) -> None:
     allowed = _configured_admins()
     if not allowed:
-        return
+        raise AutonomyError(
+            f"{ADMINS_ENV} is unset or set to 'none' (fail-closed); "
+            f"set {ADMINS_ENV} to a comma-separated list of authorized actor IDs "
+            "(for example 'oncall@example.com,U01234567') to change autonomy state"
+        )
     if actor.strip().casefold() not in allowed:
         raise AutonomyError(f"actor {actor!r} is not listed in {ADMINS_ENV}")
+
+
+@contextmanager
+def _state_lock(path: Path) -> Iterator[None]:
+    """Serialize state mutations across threads and local processes."""
+    with _WRITE_LOCK:
+        if fcntl is None:
+            yield
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.parent / f".{path.name}.lock"
+        with lock_path.open("a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _read_raw(path: Path) -> dict[str, Any]:
@@ -230,7 +258,7 @@ def pause(
     path = resolve_state_path(state_file)
     now_iso = _utc_now()
     now_epoch = int(time.time())
-    with _WRITE_LOCK:
+    with _state_lock(path):
         state = _read_raw(path)
         if resolved_scope == SCOPE_GLOBAL:
             before = state.get("level") if state.get("level") in VALID_LEVELS else DEFAULT_LEVEL
@@ -298,7 +326,7 @@ def resume(
     path = resolve_state_path(state_file)
     now_iso = _utc_now()
     now_epoch = int(time.time())
-    with _WRITE_LOCK:
+    with _state_lock(path):
         state = _read_raw(path)
         if resolved_scope == SCOPE_GLOBAL:
             before = state.get("level") if state.get("level") in VALID_LEVELS else DEFAULT_LEVEL
@@ -359,7 +387,7 @@ def set_level(
     path = resolve_state_path(state_file)
     now_iso = _utc_now()
     now_epoch = int(time.time())
-    with _WRITE_LOCK:
+    with _state_lock(path):
         state = _read_raw(path)
         if resolved_scope == SCOPE_GLOBAL:
             before = state.get("level") if state.get("level") in VALID_LEVELS else DEFAULT_LEVEL

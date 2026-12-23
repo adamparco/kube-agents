@@ -5,12 +5,10 @@ title: Blocking disruption budgets
 dial_environment: dev
 owner: platform
 eval_case: post-merge-blocking-pdb
-applied: field_equals
-applied_resource: poddisruptionbudgets.policy
-applied_noun: budget
-applied_field: spec.maxUnavailable
-applied_value: "1"
-health: restart_flat
+# Multiple fields/values are permitted (`spec.minAvailable` or `spec.maxUnavailable`),
+# so apply confirmation comes from the GitOps reconciler rather than `field_equals`.
+# A PodDisruptionBudget is not a workload, so no pod-restart health window is held.
+health: none
 verify: edit-manifest
 edit_api_version: policy/v1
 edit_kind: PodDisruptionBudget

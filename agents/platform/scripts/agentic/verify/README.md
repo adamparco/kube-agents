@@ -41,4 +41,6 @@ python3 -m agentic.verify killswitch --repo owner/gitops --forge github --actor 
 
 - `__init__.py` and `declarative_recipe.py` are strictly stdlib-only (plus `fix_recipes.yaml_edit`) so `fix_recipes/<kind>/fix.py` and `checks.py` stay importable without PyYAML or `requests`.
 - `invariants.py` never invokes `eval`, `exec`, or `compile`.
-- `killswitch.py` works across `github`, `gitlab`, `gitea`, `bitbucket`, and `bitbucket-datacenter` via `providers` and `vcs_broker.clear_automerge_marks_for_forge`. On GitLab it posts `canceled` rather than `pending` when revoking `kube-agents/auto-merge` so human merges are not blocked by "Pipelines must succeed".
+- `killswitch.py` works across `github`, `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops` (via `--via-broker` or directly via `providers` and `vcs_broker.clear_automerge_marks_for_forge`). On GitLab it posts `canceled` rather than `pending` when revoking `kube-agents/auto-merge` so human merges are not blocked by "Pipelines must succeed".
+- `autonomy.py` fails closed when `KUBEAGENTS_AUTONOMY_ADMINS` is unset or `none`; set it to a comma-separated list of authorized actor IDs before mutating autonomy state.
+- `render`, `check`, and `preflight` default to `--max-changed-files 500` (failing closed above the limit) and include untracked non-ignored files when diffing the working tree (`--head` omitted).

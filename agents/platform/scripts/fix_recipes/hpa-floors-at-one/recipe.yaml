@@ -5,12 +5,10 @@ title: Autoscaler floor at one
 dial_environment: dev
 owner: platform
 eval_case: post-merge-hpa-floors-at-one
-applied: field_equals
-applied_resource: horizontalpodautoscalers.autoscaling
-applied_noun: autoscaler
-applied_field: spec.minReplicas
-applied_value: "2"
-health: restart_flat
+# Multiple target floors are permitted (2 or 3), so apply confirmation comes
+# from the GitOps reconciler rather than `field_equals`.
+# A HorizontalPodAutoscaler is not a workload, so no pod-restart health window is held.
+health: none
 verify: edit-manifest
 edit_api_version: autoscaling/v2
 edit_kind: HorizontalPodAutoscaler

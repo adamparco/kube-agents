@@ -27,13 +27,17 @@ from typing import Any
 
 from . import autonomy
 
-SUPPORTED_FORGES = ("github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter")
+SUPPORTED_FORGES = ("github", "gitlab", "gitea", "bitbucket", "bitbucket-datacenter", "azure-devops")
 DEFAULT_FORGE = "github"
 FORGE_AUTH_TOKEN_ENV = "FORGE_AUTH_TOKEN"
 CREDENTIAL_PROXY_URL_ENV = "CREDENTIAL_PROXY_URL"
+DEFAULT_BROKER_CLEAR_VERB = "clear-automerge-marks"
+BROKER_CLEAR_VERB_ENV = "KUBEAGENTS_KILLSWITCH_BROKER_VERB"
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_MUTATIONS_PER_MINUTE = 60
 HTTP_TIMEOUT_SECONDS = 20
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_HTTP_ERROR_BYTES = 64 * 1024
 GIT_REMOTE_TIMEOUT_SECONDS = 10
 DEFAULT_HOSTS = {
     "github": "github.com",
@@ -41,20 +45,25 @@ DEFAULT_HOSTS = {
     "gitea": "gitea.example.test",
     "bitbucket": "bitbucket.org",
     "bitbucket-datacenter": "bitbucket.example.test",
+    "azure-devops": "dev.azure.com",
 }
 DEFAULT_API_BASES = {
     "github": "https://api.github.com",
     "gitlab": "https://gitlab.com/api/v4",
     "gitea": "https://gitea.example.test/api/v1",
     "bitbucket": "https://api.bitbucket.org/2.0",
-    "bitbucket-datacenter": "https://bitbucket.example.test/rest/api/1.0",
+    "bitbucket-datacenter": "https://bitbucket.example.test",
+    "azure-devops": "https://dev.azure.com",
 }
+DEFAULT_API_HOSTS = frozenset({"api.github.com", "api.bitbucket.org"})
+SELF_HOSTED_ONLY_FORGES = frozenset({"gitea", "bitbucket-datacenter"})
 TOKEN_HEADERS = {
     "github": ("Authorization", "Bearer "),
     "gitlab": ("PRIVATE-TOKEN", ""),
     "gitea": ("Authorization", "token "),
     "bitbucket": ("Authorization", "Bearer "),
     "bitbucket-datacenter": ("Authorization", "Bearer "),
+    "azure-devops": ("Authorization", "Bearer "),
 }
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 PLACEHOLDER_TOKEN_PATH = "/dev/null"
@@ -68,6 +77,23 @@ class KillSwitchError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so forge credentials are never forwarded to another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: Any, headers: Any, newurl: Any) -> Any:
+        del msg, headers, newurl
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+        raise KillSwitchError(f"HTTP redirect ({code}) refused for {req.full_url}", status=int(code))
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+_FORGE_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _import_sibling(module_name: str) -> Any:
@@ -145,6 +171,18 @@ def build_forge_adapter(forge_name: str, *, host: str = "") -> Any:
     return instances[0]
 
 
+def _make_http_error(message: str, *, status: int, retry_after: float | None = None) -> Exception:
+    """Return `WorkspaceError` (with `.retry_after`) so forge adapters handle 404/4xx as expected."""
+    try:
+        wp = _import_sibling("workspace_paths")
+        err: Exception = wp.WorkspaceError(message, status=status)
+        if retry_after is not None:
+            err.retry_after = retry_after  # type: ignore[attr-defined]
+        return err
+    except Exception:  # noqa: BLE001 -- fallback if workspace_paths is absent
+        return KillSwitchError(message, status=status, retry_after=retry_after)
+
+
 def make_http_api(
     base_url: str,
     *,
@@ -156,9 +194,14 @@ def make_http_api(
     parsed_base = urllib.parse.urlparse(base_url.rstrip("/"))
     if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
         raise KillSwitchError(f"invalid api base URL: {base_url!r}")
+    hostname = (parsed_base.hostname or "").lower()
+    is_loopback = hostname in LOOPBACK_HOSTS
+    if parsed_base.scheme == "http" and not is_loopback:
+        raise KillSwitchError(
+            f"refusing plaintext http:// api base URL for non-loopback host {hostname!r}; use https://"
+        )
     header_name, header_prefix = TOKEN_HEADERS.get(forge_name, ("Authorization", "Bearer "))
-    is_loopback = (parsed_base.hostname or "").lower() in LOOPBACK_HOSTS
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if is_loopback else urllib.request.build_opener()
+    opener = _LOOPBACK_OPENER if is_loopback else _FORGE_OPENER
     root = base_url.rstrip("/")
 
     def api(
@@ -189,12 +232,18 @@ def make_http_api(
         request = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
         try:
             with opener.open(request, timeout=timeout) as response:
-                raw = response.read()
+                raw = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                    raise KillSwitchError(
+                        f"{method} {rel} response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )
                 if not raw:
                     return {}
                 return json.loads(raw.decode("utf-8"))
+        except KillSwitchError:
+            raise
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
+            detail = exc.read(MAX_HTTP_ERROR_BYTES).decode("utf-8", errors="replace").strip()
             retry_after: float | None = None
             raw_ra = exc.headers.get("Retry-After") if exc.headers else None
             if raw_ra:
@@ -202,7 +251,7 @@ def make_http_api(
                     retry_after = float(str(raw_ra).strip())
                 except ValueError:
                     retry_after = None
-            raise KillSwitchError(
+            raise _make_http_error(
                 f"{method} {rel} returned HTTP {exc.code}: {detail}",
                 status=int(exc.code),
                 retry_after=retry_after,
@@ -213,11 +262,7 @@ def make_http_api(
     return api
 
 
-def resolve_repo_slug(repo: str) -> str:
-    """Resolve a local git directory or remote URL or `owner/repo` slug to `owner/repo`."""
-    cleaned = str(repo or "").strip()
-    if not cleaned:
-        raise KillSwitchError("repo must be non-empty")
+def _read_origin_if_dir(cleaned: str) -> str:
     candidate = Path(cleaned)
     if candidate.is_dir():
         proc = subprocess.run(
@@ -231,12 +276,65 @@ def resolve_repo_slug(repo: str) -> str:
         remote = proc.stdout.strip()
         if proc.returncode != 0 or not remote:
             raise KillSwitchError(f"could not read remote.origin.url from {candidate}")
-        cleaned = remote
+        return remote
+    return cleaned
+
+
+def _strip_forge_prefix(cleaned: str) -> str:
     if ":" in cleaned and "@" not in cleaned.split(":", 1)[0]:
         prefix, _, rest = cleaned.partition(":")
-        if prefix.strip().lower() in SUPPORTED_FORGES and "/" in rest:
-            cleaned = rest.strip()
+        norm_prefix = prefix.strip().lower().replace("_", "-")
+        if norm_prefix in SUPPORTED_FORGES and "/" in rest:
+            return rest.strip()
+    return cleaned
+
+
+def _extract_repo_host(repo: str) -> str:
+    """Best-effort extract a lowercase hostname from a repo URL or host-qualified slug."""
+    cleaned = str(repo or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        cleaned = _strip_forge_prefix(_read_origin_if_dir(cleaned))
+    except KillSwitchError:
+        return ""
     if cleaned.startswith(("http://", "https://", "ssh://")):
+        return (urllib.parse.urlparse(cleaned).hostname or "").lower()
+    if ":" in cleaned and "@" in cleaned.split(":", 1)[0]:
+        host_part = cleaned.split(":", 1)[0].rsplit("@", 1)[1]
+        return host_part.strip().lower()
+    parts = [p for p in cleaned.strip("/").split("/") if p]
+    if len(parts) >= 3 and "." in parts[0] and parts[0].lower() not in ("scm", "projects"):
+        return parts[0].lower()
+    return ""
+
+
+def _default_api_base_for_host(forge_name: str, host: str) -> str:
+    h = host.strip().lower()
+    if forge_name == "github":
+        return DEFAULT_API_BASES["github"] if h == "github.com" else f"https://{h}/api/v3"
+    if forge_name == "gitlab":
+        return f"https://{h}/api/v4"
+    if forge_name == "gitea":
+        return f"https://{h}/api/v1"
+    if forge_name == "bitbucket":
+        return DEFAULT_API_BASES["bitbucket"]
+    return f"https://{h}"
+
+
+def resolve_repo_slug(repo: str, *, adapter: Any = None) -> str:
+    """Resolve a local git directory, remote URL, or slug to a forge repository path."""
+    cleaned = str(repo or "").strip()
+    if not cleaned:
+        raise KillSwitchError("repo must be non-empty")
+    cleaned = _strip_forge_prefix(_read_origin_if_dir(cleaned))
+    if adapter is not None and callable(getattr(adapter, "parse", None)):
+        try:
+            return str(adapter.parse(cleaned))
+        except Exception as exc:  # noqa: BLE001 -- surface adapter parse failures uniformly
+            raise KillSwitchError(str(exc)) from exc
+    has_scheme = cleaned.startswith(("http://", "https://", "ssh://"))
+    if has_scheme:
         parsed = urllib.parse.urlparse(cleaned)
         slug = parsed.path.strip("/")
     elif ":" in cleaned and "@" in cleaned.split(":", 1)[0]:
@@ -245,6 +343,19 @@ def resolve_repo_slug(repo: str) -> str:
         slug = cleaned.strip("/")
     if slug.endswith(".git"):
         slug = slug[: -len(".git")]
+    parts = [p for p in slug.split("/") if p]
+    if not has_scheme and len(parts) >= 3 and "." in parts[0] and parts[0].lower() not in ("scm", "projects"):
+        parts = parts[1:]
+    lowered = [p.lower() for p in parts]
+    # Bitbucket Data Center clone (/scm/KEY/repo) and web (/projects/KEY/repos/repo) paths.
+    if len(parts) == 3 and lowered[0] == "scm":
+        parts = parts[1:]
+    elif len(parts) >= 4 and lowered[0] == "projects" and lowered[2] == "repos":
+        parts = [parts[1], parts[3]]
+    # Azure DevOps web/clone path (<org>/<project>/_git/<repo>).
+    elif len(parts) == 4 and lowered[2] == "_git":
+        parts = [parts[0], parts[1], parts[3]]
+    slug = "/".join(parts)
     if not slug or "/" not in slug:
         raise KillSwitchError(f"could not determine owner/repo slug from {repo!r}")
     return slug
@@ -344,7 +455,7 @@ def _save_cursor(path: Path, completed: set[str]) -> None:
 
 
 def _clear_via_broker(
-    vcs_broker: Any,
+    verb: str,
     raw_repo: str,
     *,
     numbers: Sequence[int] | None,
@@ -360,9 +471,9 @@ def _clear_via_broker(
     if numbers is not None:
         payload["numbers"] = list(numbers)
     try:
-        return dict(vcs_client.call(vcs_broker.CLEAR_AUTOMERGE_MARKS_VERB, payload))
+        return dict(vcs_client.call(verb, payload))
     except Exception as exc:  # noqa: BLE001
-        raise KillSwitchError(f"broker clear-automerge-marks failed for {raw_repo}: {exc}") from exc
+        raise KillSwitchError(f"broker {verb} failed for {raw_repo}: {exc}") from exc
 
 
 def run_killswitch(
@@ -386,10 +497,9 @@ def run_killswitch(
     state_cursor: str | Path | None = None,
     max_mutations_per_minute: int = DEFAULT_MAX_MUTATIONS_PER_MINUTE,
     via_broker: bool | None = None,
+    broker_verb: str = "",
 ) -> dict[str, Any]:
     """Execute or simulate (dry-run) the emergency auto-merge kill switch."""
-    _, vcs_broker = _import_forge_modules()
-
     raw_repos = _collect_repos(
         repo=repo,
         repos=repos,
@@ -414,14 +524,46 @@ def run_killswitch(
         )
     )
     name = str(getattr(forge_adapter, "name", "") or forge_name).strip().lower()
+    if not use_broker and forge_adapter is None and name not in SUPPORTED_FORGES:
+        raise KillSwitchError(f"unsupported forge {forge_name!r}; expected one of {', '.join(SUPPORTED_FORGES)}")
     resolved_reason = str(reason or DEFAULT_REASON).strip() or DEFAULT_REASON
+    resolved_broker_verb = (
+        str(broker_verb or "").strip()
+        or os.environ.get(BROKER_CLEAR_VERB_ENV, "").strip()
+        or DEFAULT_BROKER_CLEAR_VERB
+    )
 
+    vcs_broker: Any = None
     adapter = None
     http_api = api
     if not use_broker:
-        adapter = forge_adapter or build_forge_adapter(name)
+        _, vcs_broker = _import_forge_modules()
+        repo_host = _extract_repo_host(raw_repos[0])
+        base_str = str(api_base or "").strip()
+        base_host = (urllib.parse.urlparse(base_str).hostname or "").lower() if base_str else ""
+        if forge_adapter is not None:
+            adapter = forge_adapter
+        else:
+            if name == "bitbucket":
+                adapter_host = ""
+            elif base_host and base_host not in DEFAULT_API_HOSTS and base_host not in LOOPBACK_HOSTS:
+                adapter_host = base_host
+            elif repo_host and repo_host not in LOOPBACK_HOSTS:
+                adapter_host = repo_host
+            else:
+                adapter_host = ""
+            adapter = build_forge_adapter(name, host=adapter_host)
         if http_api is None:
-            base = api_base.strip() or DEFAULT_API_BASES.get(name, "")
+            if base_str:
+                base = base_str
+            elif repo_host and repo_host not in LOOPBACK_HOSTS:
+                base = _default_api_base_for_host(name, repo_host)
+            elif name in SELF_HOSTED_ONLY_FORGES:
+                raise KillSwitchError(
+                    f"--api-base or a full repository URL is required for {name} in direct mode"
+                )
+            else:
+                base = DEFAULT_API_BASES.get(name, "")
             token_value = os.environ.get(token_env, "").strip() if token_env else ""
             http_api = make_http_api(base, forge_name=name, token=token_value)
 
@@ -441,13 +583,25 @@ def run_killswitch(
             "effective_level": autonomy.LEVEL_EXPLAIN,
         }
 
-    autonomy_summary = {
+    autonomy_summary: dict[str, Any] = {
         "paused": autonomy_after["paused"],
         "would_pause": not execute,
         "effective_level": autonomy_after["effective_level"],
         "scope": autonomy_after["scope"],
         "state_file": autonomy_after["state_file"],
     }
+    if "broker_reported" in autonomy_after:
+        autonomy_summary["broker_reported"] = bool(autonomy_after["broker_reported"])
+    broker_report_errors: list[str] = []
+    if (
+        execute
+        and use_broker
+        and autonomy_after.get("scope") == autonomy.SCOPE_GLOBAL
+        and autonomy_after.get("broker_reported") is False
+    ):
+        broker_report_errors.append(
+            "autonomy: failed to report pause to credential broker (POST /v1/dial)"
+        )
     pacer = _MutationPacer(max_mutations_per_minute if execute else 0)
 
     def _run_one(raw_target: str) -> tuple[str, dict[str, Any]]:
@@ -457,27 +611,37 @@ def run_killswitch(
             except KillSwitchError:
                 slug = raw_target
             cleared = _clear_via_broker(
-                vcs_broker,
+                resolved_broker_verb,
                 raw_target,
                 numbers=numbers,
                 reason=resolved_reason,
                 execute=execute,
             )
             return slug, cleared
-        slug = resolve_repo_slug(raw_target)
-        cleared = vcs_broker.clear_automerge_marks_for_forge(
-            adapter,
-            http_api,
-            slug,
-            numbers=numbers,
-            reason=resolved_reason,
-            execute=execute,
-            before_mutation=pacer.wait if execute and max_mutations_per_minute > 0 else None,
-        )
+        slug = resolve_repo_slug(raw_target, adapter=adapter)
+        try:
+            cleared = vcs_broker.clear_automerge_marks_for_forge(
+                adapter,
+                http_api,
+                slug,
+                numbers=numbers,
+                reason=resolved_reason,
+                execute=execute,
+                before_mutation=pacer.wait if execute and max_mutations_per_minute > 0 else None,
+            )
+        except Exception as exc:
+            if type(exc).__name__ == "WorkspaceError":
+                raise KillSwitchError(
+                    str(exc),
+                    status=getattr(exc, "status", None),
+                    retry_after=getattr(exc, "retry_after", None),
+                ) from exc
+            raise
         return slug, cleared
 
     if not multi_mode:
         slug, cleared = _run_one(raw_repos[0])
+        merged_errors = [*broker_report_errors, *list(cleared.get("errors") or ())]
         return {
             "dry_run": not execute,
             "executed": execute,
@@ -488,6 +652,7 @@ def run_killswitch(
             "via_broker": use_broker,
             "autonomy": autonomy_summary,
             **cleared,
+            "errors": merged_errors,
         }
 
     cursor_path = Path(state_cursor) if state_cursor else None
@@ -547,10 +712,14 @@ def run_killswitch(
         if isinstance(st, dict)
     ]
     all_errors = [
-        f"{key}: {err}"
-        for key, item in ordered_results.items()
-        for err in (item.get("errors") or [])
+        *broker_report_errors,
+        *(
+            f"{key}: {err}"
+            for key, item in ordered_results.items()
+            for err in (item.get("errors") or [])
+        ),
     ]
+    any_truncated = any(bool(item.get("truncated")) for item in ordered_results.values())
     return {
         "dry_run": not execute,
         "executed": execute,
@@ -565,6 +734,7 @@ def run_killswitch(
         "proposals_scanned": total_scanned,
         "labels_removed": all_labels,
         "statuses_reset": all_statuses,
+        "truncated": any_truncated,
         "errors": all_errors,
         "results": ordered_results,
     }
