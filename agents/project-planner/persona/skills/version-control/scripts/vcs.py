@@ -77,6 +77,11 @@ from vcs_client import VcsError  # noqa: E402
 # The bound is the broker client's: `vcs_call` holds each broker body to it
 # first, so this step meets a deeper document only when a verb builds one itself.
 JSON_INDENT = 2
+FINDING_PREFIX = "<!-- kube-agents-finding:"
+ISSUE_WRITES = frozenset({"issue-create", "issue-update", "issue-comment"})
+ISSUE_SURFACE = "issue"
+BODY_KEY = "body"
+OPTIONAL_PLATFORM_MODULES = frozenset({"agentic", "agentic.formatting"})
 SCRATCH_DIR = "/opt/data/scratch"
 MAX_PRINT_DEPTH = credential_proxy_client.MAX_VCS_BODY_DEPTH
 ANSWER_TOO_DEEP_TEXT = (
@@ -149,7 +154,25 @@ def _resolve_body(arguments, *, required: bool = False, default: str | None = ""
     return default
 
 
+def _check_finding_issue(body: str) -> None:
+    if not body.lstrip().startswith(FINDING_PREFIX):
+        return
+    try:
+        from agentic.formatting import require_reviewable_finding
+    except ModuleNotFoundError as exc:
+        # Profile workers share this script but do not ship the platform package.
+        if exc.name in OPTIONAL_PLATFORM_MODULES:
+            return
+        raise
+    try:
+        require_reviewable_finding(body, surface=ISSUE_SURFACE)
+    except ValueError as exc:
+        raise VcsError(str(exc)) from exc
+
+
 def _collaboration(arguments, verb: str, payload: dict) -> dict:
+    if verb in ISSUE_WRITES:
+        _check_finding_issue(payload.get(BODY_KEY) or "")
     job = getattr(arguments, "job", None) or ""
     if not job:
         return client.forge(verb, payload, arguments.repo)

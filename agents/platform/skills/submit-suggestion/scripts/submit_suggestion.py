@@ -73,6 +73,8 @@ PROTECTED_BRANCH_PREFIXES = ("run/",)
 # same reason: what the file holds is posted publicly, so a path the model
 # supplies is a way to publish any file the agent container can read.
 SCRATCH_DIR = "/opt/data/scratch"
+FINDING_PREFIX = "<!-- kube-agents-finding:"
+PROPOSAL_SURFACE = "pr"
 DECISION_MEMORY_DIRS = vcs_client.DECISION_MEMORY_DIRS
 DECISION_MEMORY_SCRIPT_REL = vcs_client.DECISION_MEMORY_SCRIPT_REL
 DECISION_MEMORY_HEADING = vcs_client.DECISION_MEMORY_HEADING
@@ -658,6 +660,13 @@ def handle_submit(args) -> int:
         # Before anything is published: a refusal after the publish leaves the
         # revisions on the forge and the proposal without a body.
         evidence = load_evidence(args.evidence_file)
+        if body.lstrip().startswith(FINDING_PREFIX):
+            from agentic.formatting import require_reviewable_finding
+
+            require_reviewable_finding(
+                body, surface=PROPOSAL_SURFACE, evidence=evidence,
+                command_limit=MAX_EVIDENCE_COMMAND_CHARS,
+            )
         _log_body_lint(body, args.title or "")
         body = body.rstrip("\n") + "\n\n" + render_evidence(evidence)
     branch = check_branch(args.branch)
