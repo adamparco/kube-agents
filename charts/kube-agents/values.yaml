@@ -192,6 +192,9 @@ global:
 
 operator:
   enabled: true
+  # For namespaces with default-deny ingress: allow only this release's operator
+  # to read the agent's auth callout status on TCP 8080. Off for existing installs.
+  calloutStatusNetworkPolicy: false
   # Extra environment variables for the controller manager. The image
   # overrides the operator reads (PLATFORM_AGENT_IMAGE, AGENT_SANDBOX_IMAGE)
   # are rendered from global.imageRegistry (and FLUENT_BIT_IMAGE and the four
@@ -1115,6 +1118,9 @@ hindsight:
 # Deployment passes its readiness probe.
 githubMinter:
   enabled: false
+  # Managed-repo write scope only. Keep none unless the App installation has
+  # approved commit status access. read is for inspection; write permits updates.
+  commitStatuses: none
   # GitOps org and repository the minty rule scopes tokens to. Required when
   # enabled.
   org: ""

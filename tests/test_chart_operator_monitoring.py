@@ -61,6 +61,33 @@ def _operator_monitorings(docs):
 
 @unittest.skipUnless(shutil.which("helm"), "helm not installed")
 class OperatorMonitoringRenderTest(unittest.TestCase):
+    def test_callout_health_rule_is_opt_in_and_scoped_to_this_release(self):
+        opt_in = ["--set", "operator.calloutStatusNetworkPolicy=true"]
+        def policies(*args):
+            return [d for d in _render(*args) if d["kind"] == "NetworkPolicy"
+                    and d["metadata"]["name"] == "rel-callout-status"]
+        self.assertEqual(policies(), [])
+        self.assertEqual(policies(*opt_in, "--set", "operator.enabled=false"), [])
+        self.assertEqual(policies(*opt_in, "--set", "platformAgent.enabled=false"), [])
+        for metrics in ("true", "false"):
+            with self.subTest(metrics=metrics):
+                docs = _render(*opt_in, "--namespace", "example-ns", "--set", "platformAgent.name=example",
+                               "--set", f"operator.metrics.enabled={metrics}")
+                manager, _ = _manager(docs)
+                policy, = [d for d in docs if d["kind"] == "NetworkPolicy"
+                           and d["metadata"]["name"] == "rel-callout-status"]
+                self.assertEqual(policy["metadata"]["namespace"], "example-ns")
+                source = manager["spec"]["selector"]["matchLabels"]
+                self.assertTrue(source)
+                self.assertEqual(policy["spec"], {
+                    "podSelector": {"matchLabels": {
+                        "app": "example-a2a-callout", "kubeagents.x-k8s.io/a2a-component": "callout",
+                    }},
+                    "policyTypes": ["Ingress"],
+                    "ingress": [{"from": [{"podSelector": {"matchLabels": source}}],
+                                 "ports": [{"protocol": "TCP", "port": 8080}]}],
+                })
+
     def test_the_manager_serves_metrics_on_the_declared_port_in_plain_http(self):
         docs = _render()
         _, manager = _manager(docs)
