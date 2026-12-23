@@ -59,7 +59,11 @@ func TestSettledReadsTheEventsOwnSpan(t *testing.T) {
 func TestSettleAppliesToTheTransientFamiliesOnly(t *testing.T) {
 	for reason, want := range map[string]bool{
 		"CrashLoopBackOff": true, "FailedMount": true, "Unhealthy": true,
-		"NodeNotReady": false, "OOMKilled": false, "Evicted": false, "ImagePullBackOff": false, "FailedScheduling": false, "FailedToDrainNode": false,
+		"Evicted": true, "PolicyViolation": true, "FailedSync": true, "FailedCreate": true,
+		"FailedAttachVolume": true, "FailedProvisioning": true, "VolumeResizeFailed": true, "FileSystemResizeFailed": true,
+		"IssuanceFailed": true, "SecretSyncedError": true, "SyncLoadBalancerFailed": true,
+		"SyncFailed": true, "ComparisonError": true, "BackupFailed": true, "RestoreFailed": true,
+		"NodeNotReady": false, "OOMKilled": false, "ImagePullBackOff": false, "FailedScheduling": false, "FailedToDrainNode": false,
 		// Config Connector's two transient-by-design reasons settle; its
 		// verdicts fire at once, and its normal states are on no list.
 		"DependencyNotReady": true, "Unmanaged": true,
@@ -78,6 +82,36 @@ func TestSettleAppliesToTheTransientFamiliesOnly(t *testing.T) {
 	}
 	if settleApplies(canonicalizeReason("BackOff", "Back-off pulling image \"x:latest\""), "") {
 		t.Error("an image-pull BackOff is in the settle family")
+	}
+
+	// Verify repeat-count and settle gating on newly added EVENT_WATCHER_REASONS.
+	t0 := time.Date(2026, 8, 10, 15, 0, 0, 0, time.UTC)
+	gated := []string{
+		"PolicyViolation", "FailedSync", "FailedCreate", "Evicted",
+		"FailedAttachVolume", "FailedProvisioning", "VolumeResizeFailed", "FileSystemResizeFailed",
+		"IssuanceFailed", "SecretSyncedError", "SyncLoadBalancerFailed",
+		"SyncFailed", "ComparisonError", "BackupFailed", "RestoreFailed",
+	}
+	f := newFilter(newFilterConfig(append([]string{"NodeNotReady"}, gated...), nil, nil, filterThresholds{settle: 2 * time.Minute}))
+	for _, reason := range gated {
+		ev := TriageEvent{Key: EventKey{UID: "u-" + reason, Reason: reason}, Namespace: "default", Count: 1, FirstSeen: t0, LastSeen: t0}
+		if got := f.Decide(ev); got != gateRepeatMinCount {
+			t.Errorf("%s count=1: gate=%q, want %q", reason, got, gateRepeatMinCount)
+		}
+		ev.Count = 3
+		ev.LastSeen = t0.Add(30 * time.Second)
+		if got := f.Decide(ev); got != gateSettle {
+			t.Errorf("%s count=3 span=30s: gate=%q, want %q", reason, got, gateSettle)
+		}
+		ev.LastSeen = t0.Add(2 * time.Minute)
+		if got := f.Decide(ev); got != gateAccepted {
+			t.Errorf("%s count=3 span=2m: gate=%q, want %q", reason, got, gateAccepted)
+		}
+	}
+	// NodeNotReady fires immediately on sighting #1 so pre-repair snapshots are not silenced.
+	nnr := TriageEvent{Key: EventKey{UID: "u-node", Reason: "NodeNotReady"}, KindOfObject: "Node", Name: "n1", Count: 1, FirstSeen: t0, LastSeen: t0}
+	if got := f.Decide(nnr); got != gateAccepted {
+		t.Errorf("NodeNotReady count=1: gate=%q, want %q", got, gateAccepted)
 	}
 }
 

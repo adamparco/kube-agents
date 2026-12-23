@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import sys
 import threading
 import time
+from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -19,6 +21,7 @@ from urllib.parse import urlsplit
 
 import yaml
 from agentic.signals.adapters import (
+    ADAPTER_NAME_RE,
     AdapterError,
     list_adapters,
     load_adapter,
@@ -44,6 +47,7 @@ from agentic.signals.schema import (
     STATE_RESOLVED,
     build_trigger_envelope,
     is_dns_label,
+    strip_reserved_labels,
 )
 from agentic.signals.storm import (
     DEFAULT_BUDGET_PER_HOUR,
@@ -96,6 +100,18 @@ AUTH_TOKEN_ENV_FIELD = "token_env"
 HMAC_SIGNING_KEY_ENV_FIELD = "hmac_signing_key_env"
 HMAC_MULTI_SEP = ","
 DEFAULT_SIGNED_FORMAT = "{timestamp}.{body}"
+ALLOWED_SIGNAL_AUTH_HEADERS: tuple[str, ...] = (
+    "X-Hub-Signature-256",
+    "X-Gitlab-Token",
+    "X-PagerDuty-Signature",
+    "X-Grafana-Signature",
+    "X-Grafana-Alerting-Signature",
+    "X-Grafana-Alerting-Timestamp",
+    "X-Signature-256",
+    "X-Signature-Timestamp",
+    "X-Webhook-Timestamp",
+    "X-Signal-Authorization",
+)
 
 OVERLOAD_RESPONSE = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -110,6 +126,43 @@ GKE_CONTEXT_TEMPLATE = "gke_{project}_{location}_{cluster}"
 
 class ServerConfigError(ValueError):
     """Raised when the HTTP receiver YAML config is invalid."""
+
+
+class SignalAuthError(ValueError):
+    """Raised when inbound per-source webhook authentication fails closed."""
+
+    def __init__(self, message: str, *, status_code: int = HTTPStatus.UNAUTHORIZED) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = (host or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if not cleaned:
+        return False
+    if cleaned.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_bind_auth(host: str, sources: Mapping[str, SourceConfig]) -> None:
+    if _is_loopback_host(host):
+        return
+    if not sources:
+        raise ServerConfigError(
+            "refusing to bind non-loopback host without authenticated sources configured"
+        )
+    for src in sources.values():
+        mode = str((src.auth or {}).get("mode", AUTH_MODE_NONE)).strip().lower()
+        if mode == AUTH_MODE_NONE:
+            raise ServerConfigError(
+                f"refusing to bind non-loopback host: source {src.name!r} has no auth configured"
+            )
 
 
 @dataclass(frozen=True)
@@ -127,6 +180,7 @@ class SourceConfig:
     profile: str | None = None
     delivery_mode: str | None = None
     kube_context: str = ""
+    allowed_delegate_adapters: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +210,7 @@ class ServerConfig:
     platform_only: bool = False
     escalate_owned_critical: bool = False
     capture_live: bool = False
+    capture_live_explicit: bool = False
     snapshot_dir: str = ""
     repo_dir: str = ""
     kube_context: str = ""
@@ -176,8 +231,12 @@ def load_server_config(path: str | Path) -> ServerConfig:
     file_path = Path(path)
     try:
         raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise ServerConfigError(f"failed to load server config {path}: {exc}") from exc
+    except OSError as exc:
+        raise ServerConfigError(f"failed to read server config {file_path.name!r}") from exc
+    except yaml.YAMLError as exc:
+        raise ServerConfigError(
+            f"failed to parse server config {file_path.name!r}: invalid YAML"
+        ) from exc
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -215,6 +274,24 @@ def load_server_config(path: str | Path) -> ServerConfig:
         adapter_name = str(entry.get("adapter", "")).strip()
         if not adapter_name:
             raise ServerConfigError(f"source {name!r} is missing adapter")
+        if not ADAPTER_NAME_RE.match(adapter_name):
+            raise ServerConfigError(f"source {name!r} has invalid adapter name")
+        raw_delegates = entry.get("allowed_delegate_adapters")
+        allowed_delegates: frozenset[str] | None = None
+        if raw_delegates is not None:
+            if not isinstance(raw_delegates, list):
+                raise ServerConfigError(
+                    f"source {name!r} allowed_delegate_adapters must be a list"
+                )
+            parsed_delegates: set[str] = set()
+            for item in raw_delegates:
+                dep = str(item or "").strip()
+                if not ADAPTER_NAME_RE.match(dep):
+                    raise ServerConfigError(
+                        f"source {name!r} has invalid allowed_delegate_adapters entry"
+                    )
+                parsed_delegates.add(dep)
+            allowed_delegates = frozenset(parsed_delegates)
         auth_cfg = entry.get("auth") or {"mode": AUTH_MODE_NONE}
         if not isinstance(auth_cfg, dict):
             raise ServerConfigError(f"source {name!r} auth must be a mapping")
@@ -240,6 +317,7 @@ def load_server_config(path: str | Path) -> ServerConfig:
                 str(entry["delivery_mode"]) if entry.get("delivery_mode") else None
             ),
             kube_context=str(entry.get("kube_context", "")).strip(),
+            allowed_delegate_adapters=allowed_delegates,
         )
 
     routing_cfg = raw.get("routing") or {}
@@ -261,8 +339,11 @@ def load_server_config(path: str | Path) -> ServerConfig:
         else frozenset()
     )
 
+    bind_host = str(raw.get("host", DEFAULT_HOST))
+    _validate_bind_auth(bind_host, sources)
+
     return ServerConfig(
-        host=str(raw.get("host", DEFAULT_HOST)),
+        host=bind_host,
         port=int(raw.get("port", DEFAULT_PORT)),
         max_workers=max_workers,
         max_queued=max_queued,
@@ -311,6 +392,7 @@ def load_server_config(path: str | Path) -> ServerConfig:
         platform_only=bool(raw.get("platform_only", False)),
         escalate_owned_critical=bool(raw.get("escalate_owned_critical", False)),
         capture_live=bool(raw.get("capture_live", False)),
+        capture_live_explicit="capture_live" in raw and raw.get("capture_live") is not None,
         snapshot_dir=str(raw.get("snapshot_dir", "")),
         repo_dir=str(raw.get("repo_dir", "")),
         kube_context=str(raw.get("kube_context", "")),
@@ -415,11 +497,61 @@ def verify_request_auth(
                 digest_part = candidate[len(prefix) :].strip().lower()
             else:
                 digest_part = candidate.strip().lower()
-            if hmac.compare_digest(digest_part, expected_digest):
+            if hmac.compare_digest(
+                digest_part.encode("utf-8"), expected_digest.encode("utf-8")
+            ):
                 return True, HTTPStatus.OK, ""
         return False, HTTPStatus.UNAUTHORIZED, "invalid signature"
 
     return False, HTTPStatus.FORBIDDEN, f"unsupported auth mode: {mode!r}"
+
+
+def enforce_request_auth(
+    auth_cfg: dict[str, Any],
+    headers: Mapping[str, str] | None,
+    raw_body: bytes | None,
+    *,
+    now: float | None = None,
+) -> None:
+    """Verify per-source webhook auth, raising SignalAuthError (401/403) on failure."""
+    mode = str((auth_cfg or {}).get("mode", AUTH_MODE_NONE)).strip().lower()
+    if mode == AUTH_MODE_NONE:
+        return
+    if mode == AUTH_MODE_HMAC and raw_body is None:
+        env_name = str(auth_cfg.get(HMAC_SIGNING_KEY_ENV_FIELD, "")).strip()
+        if not env_name:
+            raise SignalAuthError(
+                "hmac signing key env var not configured", status_code=HTTPStatus.FORBIDDEN
+            )
+        if not os.environ.get(env_name, ""):
+            raise SignalAuthError(
+                "hmac signing key env var is empty", status_code=HTTPStatus.FORBIDDEN
+            )
+        raise SignalAuthError(
+            "raw request body is required for hmac-sha256 authentication",
+            status_code=HTTPStatus.UNAUTHORIZED,
+        )
+    ok, status, err = verify_request_auth(
+        auth_cfg,
+        headers or {},
+        bytes(raw_body) if raw_body is not None else b"",
+        now=now,
+    )
+    if not ok:
+        raise SignalAuthError(err or "unauthorized", status_code=status)
+
+
+def allowed_delegates_for_source(
+    config: ServerConfig, src_cfg: SourceConfig
+) -> frozenset[str]:
+    """Return the bare adapter names a source may delegate to (e.g. from Pub/Sub)."""
+    if src_cfg.allowed_delegate_adapters is not None:
+        return src_cfg.allowed_delegate_adapters
+    return frozenset(
+        other.adapter
+        for other in config.sources.values()
+        if other.adapter != src_cfg.adapter and ADAPTER_NAME_RE.match(other.adapter)
+    )
 
 
 def _derive_context(signal: dict[str, Any], explicit_context: str) -> str:
@@ -452,6 +584,7 @@ class SignalProcessor:
         default_delivery_mode: str = DEFAULT_DELIVERY_MODE,
         default_context: str = "",
         snapshot_runner: Any = None,
+        command_runner: Any = None,
     ) -> None:
         self.storm = storm
         self.repo_dir = Path(repo_dir) if repo_dir else None
@@ -462,7 +595,7 @@ class SignalProcessor:
         self.default_profile = default_profile
         self.default_delivery_mode = default_delivery_mode
         self.default_context = default_context
-        self.snapshot_runner = snapshot_runner
+        self.snapshot_runner = command_runner if command_runner is not None else snapshot_runner
         self._cache_lock = threading.Lock()
         self._adapter_cache: dict[
             tuple[str, tuple[str, ...]], tuple[tuple[int, int], dict[str, Any]]
@@ -474,18 +607,24 @@ class SignalProcessor:
     def get_adapter(self, adapter_name: str) -> dict[str, Any]:
         """Load an adapter cached by (name, extra_dirs, mtime_ns, size)."""
         dirs_key = tuple(str(d) for d in self.adapters_dirs)
-        path = resolve_adapter_path(adapter_name, extra_dirs=self.adapters_dirs)
+        path = resolve_adapter_path(
+            adapter_name, extra_dirs=self.adapters_dirs, allow_path=False
+        )
         try:
             st = path.stat()
             sig = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
-            return load_adapter(adapter_name, extra_dirs=self.adapters_dirs)
+            return load_adapter(
+                adapter_name, extra_dirs=self.adapters_dirs, allow_path=False
+            )
         cache_key = (adapter_name, dirs_key)
         with self._cache_lock:
             cached = self._adapter_cache.get(cache_key)
             if cached is not None and cached[0] == sig:
                 return cached[1]
-        loaded = load_adapter(adapter_name, extra_dirs=self.adapters_dirs)
+        loaded = load_adapter(
+            adapter_name, extra_dirs=self.adapters_dirs, allow_path=False
+        )
         with self._cache_lock:
             if len(self._adapter_cache) >= 256:
                 self._adapter_cache.clear()
@@ -495,18 +634,24 @@ class SignalProcessor:
     def get_snapshot_spec(self, spec_name: str) -> dict[str, Any]:
         """Load a snapshot spec cached by (name, extra_dirs, mtime_ns, size)."""
         dirs_key = tuple(str(d) for d in self.snapshots_dirs)
-        path = resolve_snapshot_spec_path(spec_name, extra_dirs=self.snapshots_dirs)
+        path = resolve_snapshot_spec_path(
+            spec_name, extra_dirs=self.snapshots_dirs, allow_path=False
+        )
         try:
             st = path.stat()
             sig = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
-            return load_snapshot_spec(spec_name, extra_dirs=self.snapshots_dirs)
+            return load_snapshot_spec(
+                spec_name, extra_dirs=self.snapshots_dirs, allow_path=False
+            )
         cache_key = (spec_name, dirs_key)
         with self._cache_lock:
             cached = self._snapshot_spec_cache.get(cache_key)
             if cached is not None and cached[0] == sig:
                 return cached[1]
-        loaded = load_snapshot_spec(spec_name, extra_dirs=self.snapshots_dirs)
+        loaded = load_snapshot_spec(
+            spec_name, extra_dirs=self.snapshots_dirs, allow_path=False
+        )
         with self._cache_lock:
             if len(self._snapshot_spec_cache) >= 256:
                 self._snapshot_spec_cache.clear()
@@ -520,6 +665,7 @@ class SignalProcessor:
         adapter: dict[str, Any] | None = None,
         adapter_name: str = "",
         context: str = "",
+        command_runner: Any = None,
     ) -> dict[str, Any] | None:
         """Capture a snapshot for a signal using cached adapter and snapshot specs."""
         spec_adapter = adapter
@@ -535,6 +681,7 @@ class SignalProcessor:
         if not spec_name:
             return None
         resolved_ctx = _derive_context(signal, context or self.default_context)
+        active_runner = command_runner if command_runner is not None else self.snapshot_runner
         try:
             spec = self.get_snapshot_spec(spec_name)
             snapshot = capture_snapshot(
@@ -545,7 +692,7 @@ class SignalProcessor:
                 spec=spec,
                 snapshot_dir=self.snapshot_dir,
                 extra_dirs=self.snapshots_dirs,
-                runner=self.snapshot_runner,
+                command_runner=active_runner,
             )
             if self.snapshot_dir is not None and snapshot.get("status") != "skipped":
                 signal["snapshot_ref"] = str(
@@ -572,6 +719,8 @@ class SignalProcessor:
         profile: str | None = None,
         delivery_mode: str | None = None,
         now: float | None = None,
+        allowed_delegates: Collection[str] | None = None,
+        command_runner: Any = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Normalize and process a raw payload, returning (results, dropped_count)."""
         adapter = self.get_adapter(adapter_name)
@@ -583,10 +732,13 @@ class SignalProcessor:
             extra_dirs=self.adapters_dirs,
             max_items=max_items,
             adapter_loader=self.get_adapter,
+            allowed_delegates=allowed_delegates,
         )
         dropped_count = int(norm_meta.get("dropped_count", 0))
         if not signals:
             return [], dropped_count
+        for signal in signals:
+            signal["labels"] = strip_reserved_labels(signal.get("labels"))
 
         ts = time.time() if now is None else float(now)
         effective_platform_only = (
@@ -607,7 +759,7 @@ class SignalProcessor:
             existing_map = self.storm.peek_episodes(
                 [str(signals[idx]["episode_key"]) for idx in candidate_indices]
             )
-            seen_in_batch: set[str] = set()
+            seen_owners_in_batch: dict[str, dict[str, Any] | None] = {}
             for idx in candidate_indices:
                 signal = signals[idx]
                 ep_key = str(signal["episode_key"])
@@ -619,21 +771,29 @@ class SignalProcessor:
                     or (ts - existing[1]) > self.storm.config.resolved_window_seconds
                 ):
                     continue
-                if state != STATE_RESOLVED and (
-                    ep_key in seen_in_batch
-                    or (
-                        existing is not None
-                        and existing[0] != STATE_RESOLVED
-                        and (ts - existing[1]) <= dedup_window
-                    )
+                if state != STATE_RESOLVED and ep_key in seen_owners_in_batch:
+                    cached_owner = seen_owners_in_batch[ep_key]
+                    if cached_owner is not None:
+                        signal["owner"] = dict(cached_owner)
+                        resolved_owner_indices.add(idx)
+                    continue
+                if (
+                    state != STATE_RESOLVED
+                    and existing is not None
+                    and existing[0] != STATE_RESOLVED
+                    and (ts - existing[1]) <= dedup_window
                 ):
                     continue
-                seen_in_batch.add(ep_key)
                 if is_platform_signal_needs_owner(signal, self.storm.config):
-                    signal["owner"] = resolve_owner(
+                    owner = resolve_owner(
                         signal, repo_dir=self.repo_dir, routing_config=self.routing_config
                     )
+                    signal["owner"] = owner
                     resolved_owner_indices.add(idx)
+                    if state != STATE_RESOLVED:
+                        seen_owners_in_batch[ep_key] = dict(owner)
+                elif state != STATE_RESOLVED:
+                    seen_owners_in_batch[ep_key] = None
 
         decisions = self.storm.evaluate_batch(
             signals,
@@ -651,7 +811,7 @@ class SignalProcessor:
             snapshot: dict[str, Any] | None = None
             if capture_live and decision.decision == DECISION_DISPATCH:
                 snapshot = self.capture_snapshot_for_signal(
-                    signal, adapter=adapter, context=context
+                    signal, adapter=adapter, context=context, command_runner=command_runner
                 )
             trigger_envelope: dict[str, Any] | None = None
             if decision.decision in EMIT_ENVELOPE_DECISIONS:
@@ -678,6 +838,8 @@ class SignalProcessor:
             if decision.affected_cluster_count > 1:
                 entry["affected_cluster_count"] = decision.affected_cluster_count
                 entry["affected_clusters"] = list(decision.affected_clusters)
+            if decision.correlation_escalated:
+                entry["correlation_escalated"] = True
             results.append(entry)
         return results, dropped_count
 
@@ -696,6 +858,8 @@ class SignalProcessor:
         profile: str | None = None,
         delivery_mode: str | None = None,
         now: float | None = None,
+        allowed_delegates: Collection[str] | None = None,
+        command_runner: Any = None,
     ) -> list[dict[str, Any]]:
         """Normalize and process a raw payload, returning one result dict per signal."""
         results, _ = self.process_payload_with_meta(
@@ -711,6 +875,8 @@ class SignalProcessor:
             profile=profile,
             delivery_mode=delivery_mode,
             now=now,
+            allowed_delegates=allowed_delegates,
+            command_runner=command_runner,
         )
         return results
 
@@ -868,6 +1034,7 @@ class SignalRequestHandler(BaseHTTPRequestHandler):
                 context=source_cfg.kube_context,
                 profile=source_cfg.profile,
                 delivery_mode=source_cfg.delivery_mode,
+                allowed_delegates=allowed_delegates_for_source(server.config, source_cfg),
             )
         except AdapterError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -900,6 +1067,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         config: ServerConfig,
         processor: SignalProcessor,
     ) -> None:
+        _validate_bind_auth(str(server_address[0]), config.sources)
         self.config = config
         self.processor = processor
         self.adapter_names = [
@@ -959,10 +1127,11 @@ def create_server(
     """Build a ready-to-serve BoundedThreadingHTTPServer from ServerConfig."""
     bind_host = config.host if host is None else host
     bind_port = config.port if port is None else port
+    _validate_bind_auth(bind_host, config.sources)
     adapters_dirs = [Path(config.adapters_dir)] if config.adapters_dir else []
     snapshots_dirs = [Path(config.snapshots_dir)] if config.snapshots_dir else []
     for src in config.sources.values():
-        load_adapter(src.adapter, extra_dirs=adapters_dirs)
+        load_adapter(src.adapter, extra_dirs=adapters_dirs, allow_path=False)
     storm_cfg = StormConfig(
         dedup_window_seconds=config.dedup_window_seconds,
         fold_window_seconds=config.fold_window_seconds,

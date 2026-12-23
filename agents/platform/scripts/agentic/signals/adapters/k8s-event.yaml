@@ -21,6 +21,7 @@ severity_map:
   nodehasmemorypressure: critical
   nodehaspidpressure: critical
   networknotready: critical
+  kerneldeadlock: critical
   crashloopbackoff: warning
   backoff: warning
   imagepullbackoff: warning
@@ -58,7 +59,7 @@ severity_map:
 
 snapshot_rules:
   - field: reason
-    regex: "^(NodeNotReady|FailedToDrainNode|NodeHas.+Pressure|NetworkNotReady)$"
+    regex: "^(NodeNotReady|FailedToDrainNode|NodeHas.+Pressure|NetworkNotReady|KernelDeadlock)$"
     spec: node-failure
   - field: target.kind
     equals: Node
@@ -133,6 +134,14 @@ fields:
       - name
       - involvedObject.name
     node:
+      - when:
+          path: kind_of_object
+          equals: Node
+        path: name
+      - when:
+          path: involvedObject.kind
+          equals: Node
+        path: involvedObject.name
       - context.node
       - source.host
       - reportingInstance

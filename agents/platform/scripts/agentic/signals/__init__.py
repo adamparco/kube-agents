@@ -10,8 +10,10 @@ from agentic.signals.adapters import (
     select_snapshot_spec,
 )
 from agentic.signals.recorder import (
+    CommandResult,
     SnapshotError,
     capture_snapshot,
+    command_runner_from_sandbox_exec,
     list_snapshots,
     load_snapshot_spec,
     validate_command,
@@ -25,9 +27,11 @@ from agentic.signals.schema import (
     validate_snapshot,
 )
 from agentic.signals.server import (
+    ALLOWED_SIGNAL_AUTH_HEADERS,
     BoundedThreadingHTTPServer,
     ServerConfig,
     ServerConfigError,
+    SignalAuthError,
     SignalProcessor,
     SourceConfig,
     create_server,
@@ -37,12 +41,15 @@ from agentic.signals.server import (
 from agentic.signals.storm import StormConfig, StormController, StormDecision
 
 __all__ = [
+    "ALLOWED_SIGNAL_AUTH_HEADERS",
     "SIGNAL_SCHEMA",
     "SNAPSHOT_SCHEMA",
     "AdapterError",
     "BoundedThreadingHTTPServer",
+    "CommandResult",
     "ServerConfig",
     "ServerConfigError",
+    "SignalAuthError",
     "SignalProcessor",
     "SnapshotError",
     "SourceConfig",
@@ -51,6 +58,7 @@ __all__ = [
     "StormDecision",
     "build_trigger_envelope",
     "capture_snapshot",
+    "command_runner_from_sandbox_exec",
     "create_server",
     "list_adapters",
     "list_snapshots",

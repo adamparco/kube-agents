@@ -1367,7 +1367,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		// has to remember too: one that clears at two sightings and repeats
 		// inside the event's TTL would otherwise arrive at count three with
 		// the object's old first sighting and no tombstone to measure from.
-		if (gate == gateBackoffMinCount || gate == gateUnhealthyMinCount) && appliesSettle {
+		if (gate == gateBackoffMinCount || gate == gateUnhealthyMinCount || gate == gateRepeatMinCount) && appliesSettle {
 			d.settles.Hold(ev, canonical, now)
 		}
 		if gate == gateScaleUpMark {
@@ -1465,6 +1465,10 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	if ev.ControllerRef == "" && ev.KindOfObject == kindPod {
 		ev.ControllerRef = d.owners.ControllerRef(ctx, ev.Namespace, ev.Name, ev.Key.UID)
 	}
+	nodeName := ev.Node
+	if nodeName == "" && strings.EqualFold(ev.KindOfObject, "Node") {
+		nodeName = ev.Name
+	}
 	payload := InjectPayload{
 		Kind:         injectKindEvent,
 		Reason:       ev.Key.Reason,
@@ -1484,7 +1488,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		Type:         ev.Type,
 		Context: PayloadContext{
 			ControllerRef: ev.ControllerRef,
-			Node:          ev.Node,
+			Node:          nodeName,
 			Labels:        ev.Labels,
 		},
 	}
@@ -1495,6 +1499,13 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		log.Printf("would-fire %s pod=%s/%s (sid=%s, mode=%s, dry-run)",
 			ev.Key.Reason, ev.Namespace, ev.Name, sid, d.mode)
 		return
+	}
+	if daemonWouldAlert(ev.Type) && isNodeSnapshotReason(ev.Key.Reason) && d.injector != nil && d.injector.SupportsSignalSnapshot(ctx) {
+		if snapRef, snapErr := d.injector.CaptureNodeSnapshot(ctx, payload); snapErr != nil {
+			log.Printf("dispatcher: pre-repair node snapshot for %s/%s: %v", ev.Namespace, ev.Name, snapErr)
+		} else if snapRef != "" {
+			payload.SnapshotRef = snapRef
+		}
 	}
 	answer, err := d.injector.InjectDetailed(ctx, sid, payload)
 	status := answer.Status

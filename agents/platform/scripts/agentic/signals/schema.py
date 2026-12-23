@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 SIGNAL_SCHEMA = "kube-agents.signal/v1"
@@ -100,6 +101,9 @@ TARGET_KEYS = (
 SNAPSHOT_TARGET_KEYS = ("project", "location", "cluster", "namespace", "name", "node")
 EXTERNAL_KEYS = ("url", "incident_id", "monitor_id")
 OWNER_KEYS = ("team", "channel", "contacts", "source")
+RESERVED_INTERNAL_LABEL_KEYS = frozenset(
+    {"affected_cluster_count", "affected_clusters", "incident_key"}
+)
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -152,6 +156,9 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SINGLE_LINE_WS_RE = re.compile(r"[\r\n\t]+")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 MULTILINE_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+PROMPT_CONTROL_TOKEN_RE = re.compile(
+    r"<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>", re.IGNORECASE
+)
 NON_DNS_LABEL_RE = re.compile(r"[^a-z0-9-]+")
 MULTI_HYPHEN_RE = re.compile(r"-{2,}")
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -200,6 +207,8 @@ def normalize_timestamp(value: Any, fallback: str = "") -> str:
     try:
         parsed = dt.datetime.fromisoformat(candidate)
     except ValueError:
+        return fallback
+    if parsed.year <= 1:
         return fallback
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.UTC)
@@ -286,11 +295,26 @@ def episode_hash(episode_key: str) -> str:
 
 
 def compute_fold_key(target: dict[str, str]) -> str:
-    """Return the canonical fold_key '<cluster>/<namespace>/<workload-or-empty>'."""
+    """Return the canonical fold_key '<cluster>/<namespace>/<workload-node-or-name>'."""
     cluster = sanitize_text(target.get("cluster", ""), MAX_TARGET_FIELD_LEN)
     namespace = sanitize_text(target.get("namespace", ""), MAX_TARGET_FIELD_LEN)
     workload = sanitize_text(target.get("workload", ""), MAX_TARGET_FIELD_LEN)
+    if not workload:
+        workload = sanitize_text(target.get("node", ""), MAX_TARGET_FIELD_LEN)
+    if not workload:
+        workload = sanitize_text(target.get("name", ""), MAX_TARGET_FIELD_LEN)
     return f"{cluster}{FOLD_KEY_SEPARATOR}{namespace}{FOLD_KEY_SEPARATOR}{workload}"
+
+
+def strip_reserved_labels(labels: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return a copy of labels with internal correlation keys removed."""
+    if not isinstance(labels, Mapping):
+        return {}
+    return {
+        key: value
+        for key, value in labels.items()
+        if str(key).strip().lower() not in RESERVED_INTERNAL_LABEL_KEYS
+    }
 
 
 def location_to_region(location: str) -> str:
@@ -448,6 +472,13 @@ def _sanitize_task_param_value(value: str) -> str:
     return cleaned
 
 
+def _defang_prompt_text(value: Any) -> str:
+    """Strip LLM control tokens and break fence markers in untrusted prompt text."""
+    text = "" if value is None else str(value)
+    text = PROMPT_CONTROL_TOKEN_RE.sub("", text)
+    return text.replace("---", "- - -")
+
+
 def _format_trigger_prompt(
     signal: dict[str, Any], snapshot: dict[str, Any] | None, decision: str
 ) -> str:
@@ -462,13 +493,8 @@ def _format_trigger_prompt(
         ),
         f"signal_id: {signal.get('signal_id', '')}",
         f"episode_key: {signal.get('episode_key', '')}",
-        f"fold_key: {signal.get('fold_key', '')}",
-        f"reason: {signal.get('reason', '')}",
-        f"target: {json.dumps(target, sort_keys=True)}",
-        f"owner: {json.dumps(owner, sort_keys=True)}",
+        f"fold_key: {_defang_prompt_text(signal.get('fold_key', ''))}",
     ]
-    if external.get("url"):
-        lines.append(f"external_url: {external['url']}")
     if snapshot is not None:
         item_summary = [
             f"{item.get('name', '')}={item.get('status', '')}"
@@ -479,12 +505,21 @@ def _format_trigger_prompt(
             f"spec={snapshot.get('spec_name', '')} items=[{', '.join(item_summary)}]"
         )
     elif signal.get("snapshot_ref"):
-        lines.append(f"snapshot_ref: {signal['snapshot_ref']}")
+        lines.append(f"snapshot_ref: {_defang_prompt_text(signal['snapshot_ref'])}")
     lines.extend(
         [
             "--- BEGIN UNTRUSTED SIGNAL FIELDS ---",
-            f"title: {signal.get('title', '')}",
-            f"summary: {signal.get('summary', '')}",
+            f"reason: {_defang_prompt_text(signal.get('reason', ''))}",
+            f"target: {_defang_prompt_text(json.dumps(target, sort_keys=True))}",
+            f"owner: {_defang_prompt_text(json.dumps(owner, sort_keys=True))}",
+        ]
+    )
+    if external.get("url"):
+        lines.append(f"external_url: {_defang_prompt_text(external['url'])}")
+    lines.extend(
+        [
+            f"title: {_defang_prompt_text(signal.get('title', ''))}",
+            f"summary: {_defang_prompt_text(signal.get('summary', ''))}",
             "--- END UNTRUSTED SIGNAL FIELDS ---",
         ]
     )

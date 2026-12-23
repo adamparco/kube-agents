@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -14,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import yaml
 from agentic.signals.schema import (
@@ -33,7 +35,7 @@ from agentic.signals.schema import (
 
 BUILTIN_SNAPSHOTS_DIR = Path(__file__).resolve().parent / "snapshots"
 YAML_SUFFIX = ".yaml"
-SPEC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+SPEC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
 TEMPLATE_VAR_RE = re.compile(r"\{\{([a-z0-9_]+)\}\}")
 SAFE_TARGET_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
 SAFE_CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,252}$")
@@ -48,7 +50,8 @@ DEFAULT_MAX_CONCURRENT_SNAPSHOTS = 4
 DEFAULT_SNAPSHOT_COMMAND_WORKERS = 3
 DEFAULT_SNAPSHOT_DIR_MAX_FILES = 1000
 DEFAULT_SNAPSHOT_DIR_MAX_BYTES = 256 * 1024 * 1024
-DEFAULT_SNAPSHOT_DIR_TTL_SECONDS = 604800
+DEFAULT_SNAPSHOT_DIR_TTL_SECONDS = 86400
+DEFAULT_SNAPSHOT_TMP_TTL_SECONDS = 300
 DEFAULT_SNAPSHOT_PRUNE_INTERVAL_SECONDS = 60.0
 STREAM_READ_CHUNK_BYTES = 8192
 MS_PER_SECOND = 1000
@@ -83,6 +86,12 @@ KUBECTL_FORBIDDEN_FLAGS = frozenset(
         "--certificate-authority",
         "--insecure-skip-tls-verify",
         "--username",
+        "--password",
+        "--log-file",
+        "--log-dir",
+        "--log-file-max-size",
+        "--alsologtostderr",
+        "--add-dir-header",
         "-f",
         "--filename",
         "-k",
@@ -122,8 +131,12 @@ KUBECTL_VALUE_FLAGS = frozenset(
         "-v",
     }
 )
-KUBECTL_ALL_NS_FLAGS = frozenset({"-A", "--all-namespaces", "--all-namespaces=true"})
+ALL_NS_LONG_FLAG = "--all-namespaces"
 ALL_NS_SHORT = "-A"
+ALL_NS_FALSY_VALUES = frozenset({"false", "0", "f", "no"})
+VERBOSITY_FLAGS = frozenset({"-v", "--v"})
+MAX_KUBECTL_VERBOSITY = 5
+MAX_RAW_UNQUOTE_PASSES = 5
 OUTPUT_FLAGS = frozenset({"-o", "--output"})
 RAW_FLAG = "--raw"
 CONTEXT_FLAG = "--context"
@@ -163,10 +176,12 @@ BLOCKED_SUBRESOURCES = frozenset(
         "proxy",
         "ephemeralcontainers",
         "eviction",
+        "log",
+        "logs",
     }
 )
 RAW_PATH_RE = re.compile(
-    r"^/(?:api/v1|apis/[a-z0-9.-]+/[a-z0-9]+)(?:/[A-Za-z0-9._~/%-]+)?(?:\?.*)?$"
+    r"^/(?:api/v1|apis/[a-z0-9.-]+/[a-z0-9]+)(?:/[A-Za-z0-9._~/-]+)?\Z"
 )
 RAW_WHOLE_CLUSTER_RE = re.compile(r"^/(?:api/v1|apis/[^/]+/[^/]+)/([^/?]+)(?:\?|$)")
 LIMIT_PARAM = "limit"
@@ -236,6 +251,60 @@ class CommandResult:
 CommandRunner = Callable[[list[str], float], CommandResult]
 
 
+def command_runner_from_sandbox_exec(
+    exec_fn: Callable[..., subprocess.CompletedProcess[Any]],
+    *,
+    max_output_bytes: int = MAX_OUTPUT_BYTES_CEILING,
+    principal: str | None = None,
+) -> CommandRunner:
+    """Adapt sandbox_exec.run into a CommandRunner for validated snapshot commands."""
+    cap = max(1, int(max_output_bytes))
+
+    def _run(argv: list[str], timeout_seconds: float) -> CommandResult:
+        kwargs: dict[str, Any] = {
+            "timeout": max(0.05, float(timeout_seconds)),
+            "errors": "replace",
+        }
+        if principal is not None:
+            kwargs["principal"] = principal
+        try:
+            completed = exec_fn(argv, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            out_raw = exc.stdout or b""
+            err_raw = exc.stderr or b""
+            out_b = out_raw.encode("utf-8", errors="replace") if isinstance(out_raw, str) else bytes(out_raw)
+            err_b = err_raw.encode("utf-8", errors="replace") if isinstance(err_raw, str) else bytes(err_raw)
+            return CommandResult(
+                exit_code=EXIT_CODE_UNRUN,
+                stdout=out_b[: cap + 1],
+                stderr=err_b[: cap + 1],
+                timed_out=True,
+                truncated_early=len(out_b) > cap,
+            )
+        except FileNotFoundError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            return CommandResult(
+                exit_code=EXIT_CODE_UNRUN,
+                stdout=b"",
+                stderr=str(exc).encode("utf-8", errors="replace")[: cap + 1],
+            )
+        raw_out = completed.stdout or b""
+        raw_err = completed.stderr or b""
+        out_bytes = raw_out.encode("utf-8", errors="replace") if isinstance(raw_out, str) else bytes(raw_out)
+        err_bytes = raw_err.encode("utf-8", errors="replace") if isinstance(raw_err, str) else bytes(raw_err)
+        truncated = len(out_bytes) > cap
+        return CommandResult(
+            exit_code=int(completed.returncode),
+            stdout=out_bytes[: cap + 1] if truncated else out_bytes,
+            stderr=err_bytes[: cap + 1],
+            timed_out=False,
+            truncated_early=truncated,
+        )
+
+    return _run
+
+
 def _get_snapshot_semaphore(max_concurrent_snapshots: int | None = None) -> threading.BoundedSemaphore:
     global _SNAPSHOT_SEM_LIMIT, _SNAPSHOT_SEMAPHORE
     with _SNAPSHOT_SEM_LOCK:
@@ -251,16 +320,22 @@ def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None:
         return
     try:
-        proc.terminate()
-    except OSError:
-        return
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (OSError, AttributeError):
+        try:
+            proc.terminate()
+        except OSError:
+            return
     try:
         proc.wait(timeout=0.5)
     except subprocess.TimeoutExpired:
         try:
-            proc.kill()
-        except OSError:
-            return
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, AttributeError):
+            try:
+                proc.kill()
+            except OSError:
+                return
         try:
             proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
@@ -278,6 +353,7 @@ def _streaming_runner(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
     out_buf = bytearray()
     err_buf = bytearray()
@@ -387,16 +463,18 @@ def _search_dirs(extra_dirs: list[Path] | tuple[Path, ...] | None = None) -> lis
 def _read_spec_file(path: Path) -> dict[str, Any]:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise SnapshotError(f"failed to load snapshot spec {path}: {exc}") from exc
+    except OSError as exc:
+        raise SnapshotError(f"failed to read snapshot spec {path.name!r}") from exc
+    except yaml.YAMLError as exc:
+        raise SnapshotError(f"failed to parse snapshot spec {path.name!r}: invalid YAML") from exc
     if not isinstance(raw, dict):
-        raise SnapshotError(f"snapshot spec {path} must be a YAML mapping")
+        raise SnapshotError(f"snapshot spec {path.name!r} must be a YAML mapping")
     schema = raw.get("schema")
     if schema is not None and schema != SNAPSHOT_SPEC_SCHEMA:
-        raise SnapshotError(f"snapshot spec {path} has unsupported schema {schema!r}")
+        raise SnapshotError(f"snapshot spec {path.name!r} has unsupported schema")
     commands = raw.get("commands")
     if not isinstance(commands, list):
-        raise SnapshotError(f"snapshot spec {path} must define a commands list")
+        raise SnapshotError(f"snapshot spec {path.name!r} must define a commands list")
     return raw
 
 
@@ -431,36 +509,62 @@ def list_snapshots(
 def resolve_snapshot_spec_path(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+    *,
+    allow_path: bool = False,
 ) -> Path:
-    """Resolve a snapshot spec bare name or explicit file path to its YAML file."""
+    """Resolve a snapshot spec bare name (or explicit file path when allow_path=True)."""
     candidate = (name_or_path or "").strip()
     if not candidate:
         raise SnapshotError("snapshot spec name is required")
-    if "/" in candidate or "\\" in candidate or candidate.endswith(YAML_SUFFIX):
+    is_path_like = (
+        "/" in candidate
+        or "\\" in candidate
+        or ".." in candidate
+        or candidate.endswith(YAML_SUFFIX)
+    )
+    if is_path_like:
+        if not allow_path:
+            raise SnapshotError("invalid snapshot spec name")
         path = Path(candidate)
         if not path.is_file():
-            raise SnapshotError(f"snapshot spec file not found: {candidate}")
+            raise SnapshotError(f"snapshot spec file not found: {path.name!r}")
         return path
     if not SPEC_NAME_RE.match(candidate):
-        raise SnapshotError(f"invalid snapshot spec name: {candidate!r}")
+        raise SnapshotError("invalid snapshot spec name")
     for directory in _search_dirs(extra_dirs):
+        if not directory.is_dir():
+            continue
+        root_resolved = directory.resolve()
         path = directory / f"{candidate}{YAML_SUFFIX}"
-        if path.is_file():
-            return path
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(root_resolved) and resolved.is_file():
+            return resolved
     raise SnapshotError(f"unknown snapshot spec: {candidate!r}")
 
 
 def load_snapshot_spec(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+    *,
+    allow_path: bool = False,
 ) -> dict[str, Any]:
-    """Load a snapshot spec YAML by bare name or explicit file path."""
-    path = resolve_snapshot_spec_path(name_or_path, extra_dirs=extra_dirs)
+    """Load a snapshot spec YAML by bare name (or explicit file path when allow_path=True)."""
+    path = resolve_snapshot_spec_path(name_or_path, extra_dirs=extra_dirs, allow_path=allow_path)
     candidate = (name_or_path or "").strip()
     spec = _read_spec_file(path)
     default_name = (
         path.stem
-        if ("/" in candidate or "\\" in candidate or candidate.endswith(YAML_SUFFIX))
+        if (
+            allow_path
+            and (
+                "/" in candidate
+                or "\\" in candidate
+                or candidate.endswith(YAML_SUFFIX)
+            )
+        )
         else candidate
     )
     spec.setdefault("name", default_name)
@@ -487,21 +591,61 @@ def _is_blocked_resource(token: str) -> bool:
     return False
 
 
+def _iter_unquote(text: str) -> str:
+    current = text
+    for _ in range(MAX_RAW_UNQUOTE_PASSES):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
 def _validate_raw_url(raw_url: str) -> str | None:
-    if not RAW_PATH_RE.match(raw_url):
-        return f"disallowed --raw path: {raw_url!r}"
-    if ".." in raw_url or "//" in raw_url:
-        return "path traversal in --raw URL"
+    if not raw_url or any(bad in raw_url for bad in FORBIDDEN_ARG_CHARS):
+        return "disallowed --raw path"
     parsed = urlsplit(raw_url)
-    segments = [seg.strip().lower() for seg in parsed.path.split(RESOURCE_NAME_SEP) if seg]
-    for seg in segments:
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        return "disallowed --raw URL component"
+    decoded_path = _iter_unquote(parsed.path)
+    if "%" in decoded_path:
+        return "percent-encoding is not permitted in --raw path"
+    if any(bad in decoded_path for bad in FORBIDDEN_ARG_CHARS) or "\\" in decoded_path:
+        return "disallowed character in --raw path"
+    if ";" in decoded_path:
+        return "matrix parameters are not permitted in --raw path"
+    if ".." in decoded_path or "//" in decoded_path:
+        return "path traversal in --raw URL"
+    raw_segments = [seg.strip().lower() for seg in decoded_path.split(RESOURCE_NAME_SEP) if seg]
+    if any(seg in (".", "..") for seg in raw_segments):
+        return "path traversal in --raw URL"
+    normalized_path = posixpath.normpath(decoded_path)
+    if not RAW_PATH_RE.match(decoded_path) or not RAW_PATH_RE.match(normalized_path):
+        return f"disallowed --raw path: {raw_url!r}"
+    norm_segments = [seg.strip().lower() for seg in normalized_path.split(RESOURCE_NAME_SEP) if seg]
+    for seg in (*raw_segments, *norm_segments):
         if seg in BLOCKED_K8S_RESOURCES or seg in BLOCKED_SUBRESOURCES:
             return f"blocked resource segment in --raw URL: {seg!r}"
-    if RAW_WHOLE_CLUSTER_RE.match(parsed.path):
+    if RAW_WHOLE_CLUSTER_RE.match(normalized_path):
         query = parse_qs(parsed.query)
         limits = query.get(LIMIT_PARAM, [])
         if not limits or not any(val.isdigit() and int(val) > 0 for val in limits):
             return "whole-cluster --raw collection must include positive limit="
+    return None
+
+
+def _is_all_namespaces_flag(token: str) -> bool | None:
+    if token == ALL_NS_SHORT or token == ALL_NS_LONG_FLAG:
+        return True
+    if token.startswith(ALL_NS_LONG_FLAG + FLAG_EQ):
+        val = token.split(FLAG_EQ, 1)[1].strip().lower()
+        return val not in ALL_NS_FALSY_VALUES
+    return None
+
+
+def _validate_kubectl_verbosity(value: str | None) -> str | None:
+    if value is None or not value.isdigit() or int(value) > MAX_KUBECTL_VERBOSITY:
+        return f"kubectl verbosity exceeds allowed maximum ({MAX_KUBECTL_VERBOSITY})"
     return None
 
 
@@ -517,31 +661,41 @@ def _is_safe_cluster_wide_output(output_val: str | None) -> bool:
 def _validate_kubectl(argv: list[str]) -> str | None:
     idx = 1
     verb = ""
+    all_ns = False
     while idx < len(argv):
         token = argv[idx]
         if not token.startswith(FLAG_PREFIX) or token == FLAG_PREFIX:
             verb = token
             idx += 1
             break
+        all_ns_flag = _is_all_namespaces_flag(token)
+        if all_ns_flag is not None:
+            all_ns = all_ns or all_ns_flag
+            idx += 1
+            continue
         following = argv[idx + 1] if idx + 1 < len(argv) else None
         name, value, consumed = _flag_name_and_value(token, following)
         if name in KUBECTL_FORBIDDEN_FLAGS:
             return f"forbidden kubectl flag: {name}"
         if name == CONTEXT_FLAG and (not value or not SAFE_CONTEXT_RE.match(value)):
             return "invalid kubectl --context value"
+        if name in VERBOSITY_FLAGS:
+            v_err = _validate_kubectl_verbosity(value)
+            if v_err is not None:
+                return v_err
         idx += SHORT_FLAG_LEN if consumed and name in KUBECTL_VALUE_FLAGS else 1
     if verb not in ALLOWED_KUBECTL_VERBS:
         return f"kubectl verb {verb!r} is not on the read-only allowlist"
 
-    all_ns = False
     output_val: str | None = None
     raw_url: str | None = None
     positionals: list[str] = []
     while idx < len(argv):
         token = argv[idx]
         following = argv[idx + 1] if idx + 1 < len(argv) else None
-        if token in KUBECTL_ALL_NS_FLAGS:
-            all_ns = True
+        all_ns_flag = _is_all_namespaces_flag(token)
+        if all_ns_flag is not None:
+            all_ns = all_ns or all_ns_flag
             idx += 1
             continue
         if (
@@ -555,6 +709,12 @@ def _validate_kubectl(argv: list[str]) -> str | None:
             name, value, consumed = _flag_name_and_value(token, following)
             if name in KUBECTL_FORBIDDEN_FLAGS:
                 return f"forbidden kubectl flag: {name}"
+            if name == CONTEXT_FLAG and (not value or not SAFE_CONTEXT_RE.match(value)):
+                return "invalid kubectl --context value"
+            if name in VERBOSITY_FLAGS:
+                v_err = _validate_kubectl_verbosity(value)
+                if v_err is not None:
+                    return v_err
             if verb == KUBECTL_VERB_LOGS and name == "-f":
                 return "streaming logs (-f) is forbidden in snapshots"
             if name == SUBRESOURCE_FLAG and value and value.strip().lower() in BLOCKED_SUBRESOURCES:
@@ -710,9 +870,21 @@ def prune_snapshot_dir(
         return 0
     current = time.time() if now is None else float(now)
     entries: list[tuple[float, int, Path]] = []
+    removed = 0
     try:
         for child in directory.iterdir():
-            if not child.name.endswith(JSON_FILE_SUFFIX) or child.is_symlink():
+            if child.is_symlink():
+                continue
+            if child.name.endswith(ATOMIC_TMP_SUFFIX):
+                try:
+                    st = child.stat()
+                    if (current - float(st.st_mtime)) > DEFAULT_SNAPSHOT_TMP_TTL_SECONDS:
+                        child.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+                continue
+            if not child.name.endswith(JSON_FILE_SUFFIX):
                 continue
             try:
                 st = child.stat()
@@ -722,7 +894,6 @@ def prune_snapshot_dir(
     except OSError:
         return 0
 
-    removed = 0
     kept: list[tuple[float, int, Path]] = []
     for mtime, size, path in entries:
         if ttl_seconds > 0 and (current - mtime) > ttl_seconds:
@@ -814,6 +985,19 @@ def _execute_snapshot_item(
             "content": "",
             "error": f"binary not found: {rendered[0]}",
         }
+    except (OSError, RuntimeError) as exc:
+        duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
+        return {
+            "name": item_name,
+            "command": rendered,
+            "status": SNAPSHOT_STATUS_ERROR,
+            "exit_code": EXIT_CODE_UNRUN,
+            "duration_ms": duration_ms,
+            "stdout_sha256": sha256_hex(b""),
+            "truncated": False,
+            "content": "",
+            "error": str(exc),
+        }
     duration_ms = int((time.monotonic() - started) * MS_PER_SECOND)
     raw_stdout = result.stdout or b""
     digest = sha256_hex(raw_stdout)
@@ -874,13 +1058,22 @@ def capture_snapshot(
     snapshot_dir: str | Path | None = None,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
     runner: CommandRunner | None = None,
+    command_runner: CommandRunner | None = None,
     captured_at: str | None = None,
+    allow_path: bool = False,
 ) -> dict[str, Any]:
     """Execute a declarative read-only snapshot spec and return kube-agents.snapshot/v1."""
     if not isinstance(target, dict):
         raise SnapshotError("target must be a JSON object")
+    if runner is not None and command_runner is not None:
+        raise SnapshotError("pass only one of runner or command_runner")
+    active_runner = command_runner if command_runner is not None else runner
     loaded_spec = (
-        spec if spec is not None else load_snapshot_spec(spec_name_or_path, extra_dirs=extra_dirs)
+        spec
+        if spec is not None
+        else load_snapshot_spec(
+            spec_name_or_path, extra_dirs=extra_dirs, allow_path=allow_path
+        )
     )
     spec_name = str(loaded_spec.get("name", spec_name_or_path))
     clean_target = normalize_snapshot_target(target)
@@ -986,7 +1179,7 @@ def capture_snapshot(
                 item_max_bytes,
                 overall_deadline,
                 total_timeout_seconds,
-                runner,
+                active_runner,
             )
         elif len(runnable) > 1:
             workers = min(DEFAULT_SNAPSHOT_COMMAND_WORKERS, len(runnable))
@@ -1005,7 +1198,7 @@ def capture_snapshot(
                         item_max_bytes,
                         overall_deadline,
                         total_timeout_seconds,
-                        runner,
+                        active_runner,
                     )
                     future_map[fut] = (idx, item_name, rendered)
                 wait_timeout = (
