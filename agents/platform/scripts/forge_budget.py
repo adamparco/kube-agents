@@ -165,6 +165,7 @@ PACE_REFUSALS = 3
 JOB_CALLS_PER_REPOSITORY_HOUR: Mapping[str, int] = {
     JOB_ISSUE_POLL: 6,
     JOB_PROPOSAL_LISTING: 6,
+    JOB_PR_RISK_GATE: 6,
 }
 # A forge whose listings cost more requests than that, by the provider name
 # the budget is told (`Forge.name`). Gitea's adapter reads a listing in pages
@@ -174,7 +175,7 @@ JOB_CALLS_PER_REPOSITORY_HOUR: Mapping[str, int] = {
 # request and one with 51 or more takes three or more: still a floor.
 PROVIDER_GITEA = "gitea"
 PROVIDER_JOB_CALLS_PER_REPOSITORY_HOUR: Mapping[str, Mapping[str, int]] = {
-    PROVIDER_GITEA: {JOB_ISSUE_POLL: 12, JOB_PROPOSAL_LISTING: 12},
+    PROVIDER_GITEA: {JOB_ISSUE_POLL: 12, JOB_PROPOSAL_LISTING: 12, JOB_PR_RISK_GATE: 12},
 }
 
 # The forge refused a call for rate limit and gave no time: hold for this

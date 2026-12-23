@@ -431,6 +431,10 @@ class BitbucketCloudForge(Forge):
             item["sourceRevision"] = full
         return item
 
+    def expand_revision(self, api: Callable, repo: str, proposal: dict[str, Any]) -> dict[str, Any]:
+        """Expand an abbreviated same-repository `sourceRevision` via the commit endpoint."""
+        return self._full_revision(api, repo, proposal)
+
     def _proposal(self, api: Callable, repo: str, node: dict[str, Any]) -> dict[str, Any]:
         return self._full_revision(api, repo, translate.proposal(node, repo))
 

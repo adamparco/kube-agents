@@ -2207,6 +2207,38 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIs(self.broker.payloads("proposal-create")[1]["draft"], True)
 
+    def test_submit_defaults_to_draft_under_hermes_cron_run_and_warns_on_ready_update(self):
+        branch = "platform-agent/cron-fix"
+        prepared = self.prepare(branch)
+        self.edit(prepared)
+        with mock.patch.dict(os.environ, {"HERMES_CRON_RUN": "job_123"}):
+            code, _ = self.run_subject(
+                "submit", "--branch", branch, "--title", "Cron fix", "--body", "Revert PR to undo.",
+            )
+        self.assertEqual(0, code)
+        self.assertIs(self.broker.payloads("proposal-create")[0]["draft"], True)
+
+        # Updating an existing non-draft PR with --draft logs a warning.
+        self.broker.proposals[0]["draft"] = False
+        self.edit(prepared)
+        self.logged.clear()
+        with mock.patch.dict(os.environ, {"HERMES_CRON_RUN": "job_123"}):
+            code, _ = self.run_subject(
+                "submit", "--branch", branch, "--title", "Cron fix 2", "--body", "Revert PR to undo.", "--draft",
+            )
+        self.assertEqual(0, code)
+        self.assertTrue(any("not a draft" in msg for msg in self.logged), self.logged)
+
+        # Explicit --no-draft overrides HERMES_CRON_RUN default.
+        branch_ready = "platform-agent/cron-ready"
+        self.edit(self.prepare(branch_ready))
+        with mock.patch.dict(os.environ, {"HERMES_CRON_RUN": "job_123"}):
+            code, _ = self.run_subject(
+                "submit", "--branch", branch_ready, "--title", "Ready fix", "--body", "Revert PR to undo.", "--no-draft",
+            )
+        self.assertEqual(0, code)
+        self.assertNotIn("draft", self.broker.payloads("proposal-create")[1])
+
     def test_submit_logs_non_blocking_ux_lint_advisories(self):
         prepared = self.prepare()
         self.edit(prepared)

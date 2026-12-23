@@ -37,12 +37,13 @@ readings, the last past the window; any reading that is not healthy fails it.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -158,10 +159,108 @@ def _resolve_cluster_coordinates(cluster: str) -> tuple[str, str]:
     return found.pop() if len(found) == 1 else ("", "")
 
 
+VALUE_LEDGER_HOST = "127.0.0.1"
+VALUE_LEDGER_PORT = 8699
+VALUE_PR_STATE_PATH = "/v1/value/pr-state"
+VALUE_PR_STATE_TIMEOUT_SECONDS = 2.0
+VALUE_PR_STATE_MAX_RESPONSE_BYTES = 4096
+SESSION_KV_API_KEY_ENV = "SESSION_KV_API_KEY"
+COMMIT_STATUS_GET_VERB = "commit-status-get"
+AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+
+
+def sync_value_pr_state(
+    repo: str,
+    pr_number: int,
+    pr_state: str,
+    *,
+    status: str | None = None,
+    merged_at: str | None = None,
+    closed_at: str | None = None,
+    reverted_at: str | None = None,
+    verified_monthly_usd: float | None = None,
+    edited_by_human: bool | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    timeout: float = VALUE_PR_STATE_TIMEOUT_SECONDS,
+) -> bool:
+    """Best-effort loopback POST to Session KV `/v1/value/pr-state`.
+
+    Uses `http.client.HTTPConnection` so egress proxy variables are never
+    consulted for loopback traffic. Never raises when Session KV is down.
+    """
+    if not isinstance(repo, str) or not repo.strip() or isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+        return False
+    payload: dict[str, object] = {
+        "repo": repo.strip(),
+        "pr_number": pr_number,
+        "pr_state": pr_state,
+    }
+    if status is not None:
+        payload["status"] = status
+    if merged_at is not None:
+        payload["merged_at"] = merged_at
+    if closed_at is not None:
+        payload["closed_at"] = closed_at
+    if reverted_at is not None:
+        payload["reverted_at"] = reverted_at
+    if verified_monthly_usd is not None:
+        payload["verified_monthly_usd"] = float(verified_monthly_usd)
+    if edited_by_human is not None:
+        payload["edited_by_human"] = bool(edited_by_human)
+    try:
+        raw_body = json.dumps(payload, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    target_host = VALUE_LEDGER_HOST if host is None else host
+    target_port = VALUE_LEDGER_PORT if port is None else port
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(raw_body)),
+        "Connection": "close",
+    }
+    token = os.environ.get(SESSION_KV_API_KEY_ENV, "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    conn = http.client.HTTPConnection(target_host, target_port, timeout=timeout)
+    try:
+        conn.request("POST", VALUE_PR_STATE_PATH, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        resp.read(VALUE_PR_STATE_MAX_RESPONSE_BYTES)
+        return 200 <= resp.status < 300
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        logger.debug("post-merge check: could not sync PR state for %s#%d: %r", repo, pr_number, exc)
+        return False
+    finally:
+        conn.close()
+
+
+def _forge_status_reader(repo: str) -> Callable[[str], "dict | None"]:
+    def _read(revision: str) -> "dict | None":
+        try:
+            import forge
+
+            answer = forge.call(
+                COMMIT_STATUS_GET_VERB,
+                {"revision": revision, "context": AUTOMERGE_STATUS_CONTEXT},
+                repo,
+                retry_transient=True,
+                timeout_s=VIEW_TIMEOUT_SECONDS,
+            )
+            return answer if isinstance(answer, dict) else None
+        except Exception:  # noqa: BLE001 -- fail closed when status cannot be read
+            return None
+
+    return _read
+
+
 def _extract_risk_record_fields(
     classification: dict | None,
     proposal: dict,
     resolve_cluster: ResolveCluster,
+    *,
+    repo: str = "",
+    status_reader: Callable[[str], "dict | None"] | None = None,
 ) -> dict[str, object] | None:
     """Derive post-merge record columns from broker-verified classification, or None if not trackable."""
     import automation_rules
@@ -178,7 +277,14 @@ def _extract_risk_record_fields(
     effective = verdict.get("effective_changes") is True
     import post_merge_stepdown
 
-    auto_merged, _ = post_merge_stepdown.is_automerge_marked(proposal)
+    effective_reader = status_reader
+    if (
+        effective_reader is None
+        and repo
+        and post_merge_stepdown._proposal_forge_hint(proposal) not in post_merge_stepdown.LABEL_ALLOWLISTED_FORGES
+    ):
+        effective_reader = _forge_status_reader(repo)
+    auto_merged, _ = post_merge_stepdown.is_automerge_marked(proposal, status_reader=effective_reader)
     # Require supported + effective even when auto-merged so internal error codes
     # (e.g. MERGED_PR_NO_MERGE_COMMIT) can never be stored as `risk:<ERROR_CODE>`.
     eligible = bool(primary) and supported and effective and (
@@ -325,16 +431,18 @@ def notice_merges(
     stamp = _now_text(now)
     seen: dict[str, list[str]] = {"merged": [], "closed": [], "open": [], "failed": []}
     candidates = waiting(conn, now, limit)
-    kinds = (
-        dict(
-            conn.execute(
-                f"SELECT url, kind FROM {RECORDS_TABLE} WHERE url IN ({','.join('?' for _ in candidates)})",
+    candidate_meta = (
+        {
+            u: (k, c)
+            for u, k, c in conn.execute(
+                f"SELECT url, kind, closed_at FROM {RECORDS_TABLE} WHERE url IN ({','.join('?' for _ in candidates)})",
                 [u for u, _, _ in candidates],
             ).fetchall()
-        )
+        }
         if candidates
         else {}
     )
+    kinds = {u: k for u, (k, _) in candidate_meta.items()}
     for url, repo, number in candidates:
         try:
             proposal = view(repo, number)
@@ -358,17 +466,19 @@ def notice_merges(
                 state = None
             if state == STATE_MERGED:
                 try:
-                    risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster)
+                    risk_fields = _extract_risk_record_fields(classification, proposal, resolve_cluster, repo=repo)
                 except Exception as exc:  # noqa: BLE001 — transient helper fault retried next tick
                     logger.warning("post-merge check: could not extract risk fields for %s: %r", url, exc)
                     risk_fields = None
                     state = None
             if state == STATE_MERGED:
+                merged_at = str(proposal.get("closed") or stamp)
                 if risk_fields is None:
                     try:
                         with conn:
                             conn.execute(f"DELETE FROM {RECORDS_TABLE} WHERE url = ?", (url,))
                         seen["closed"].append(url)
+                        sync_value_pr_state(repo, number, STATE_MERGED, merged_at=merged_at)
                     except sqlite3.Error as exc:
                         logger.warning("post-merge check: could not drop non-risk record %s: %r", url, exc)
                         seen["failed"].append(url)
@@ -376,7 +486,7 @@ def notice_merges(
                 merge_commit = proposal.get("mergeCommit")
                 risk_updates = {
                     **risk_fields,
-                    "merged_at": str(proposal.get("closed") or stamp),
+                    "merged_at": merged_at,
                     "merge_commit": merge_commit if isinstance(merge_commit, str) and merge_commit else None,
                     "closed_at": None,
                     "merge_checked_at": stamp,
@@ -388,6 +498,7 @@ def notice_merges(
                             (*risk_updates.values(), url),
                         )
                     seen["merged"].append(url)
+                    sync_value_pr_state(repo, number, STATE_MERGED, merged_at=merged_at)
                 except sqlite3.Error as exc:
                     logger.warning("post-merge check: could not record merged risk PR %s: %r", url, exc)
                     seen["failed"].append(url)
@@ -416,6 +527,13 @@ def notice_merges(
         except sqlite3.Error as exc:
             logger.warning("post-merge check: could not record what %s is: %r", url, exc)
             bucket = "failed"
+        else:
+            if bucket == "merged":
+                sync_value_pr_state(repo, number, STATE_MERGED, merged_at=str(proposal.get("closed") or stamp))
+            elif bucket == "closed":
+                sync_value_pr_state(repo, number, STATE_CLOSED, closed_at=str(proposal.get("closed") or stamp))
+            elif bucket == "open" and candidate_meta.get(url, (None, None))[1] is not None:
+                sync_value_pr_state(repo, number, "open")
         seen[bucket].append(url)
     return seen
 
@@ -468,6 +586,8 @@ RECONCILER_RESOURCES = (
     FLUX_KUSTOMIZATIONS,
     FLUX_HELM_RELEASES,
     FLUX_GIT_REPOSITORIES,
+    FLUX_OCI_REPOSITORIES,
+    FLUX_HELM_REPOSITORIES,
     CONFIGSYNC_ROOTSYNCS,
     CONFIGSYNC_REPOSYNCS,
 )
@@ -875,11 +995,38 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     return found
 
 
+def _reconciler_sources(lists: dict[str, dict]) -> dict[tuple[object, object, object], dict]:
+    """Index Flux Git/OCI/HelmRepository companion sources by `(kind, namespace, name)`."""
+    found: dict[tuple[object, object, object], dict] = {}
+    for resource, default_kind in (
+        (FLUX_GIT_REPOSITORIES, FLUX_GIT_SOURCE_KIND),
+        (FLUX_OCI_REPOSITORIES, FLUX_OCI_SOURCE_KIND),
+        (FLUX_HELM_REPOSITORIES, FLUX_HELM_REPO_SOURCE_KIND),
+    ):
+        for item in lists.get(resource, {}).get("items", []):
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            kind = item.get("kind") or default_kind
+            found[(kind, meta.get("namespace"), meta.get("name"))] = item
+    return found
+
+
+def _lookup_source(sources: Mapping, kind: object, namespace: object, name: object) -> dict | None:
+    found = sources.get((kind, namespace, name))
+    if isinstance(found, dict):
+        return found
+    legacy = sources.get((namespace, name))
+    if isinstance(legacy, dict):
+        legacy_kind = legacy.get("kind")
+        if not legacy_kind or legacy_kind == kind:
+            return legacy
+    return None
+
+
 def combined_sync(
     objects: list[dict],
     merge_commit: str,
     contains: Callable[[str, str], bool | None] | None = None,
-    sources: dict[tuple[object, object], dict] | None = None,
+    sources: Mapping | None = None,
     repo: str | None = None,
 ) -> tuple[str, str]:
     """``(state, detail)`` over the reconcilers that deliver the fix: applied only when every one is."""
@@ -893,13 +1040,16 @@ def combined_sync(
         if sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_HELM_RELEASE_KIND:
             meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
             ref, _ = reconciler_sync.flux_helm_source_ref(obj)
-            if ref.get("kind") in (FLUX_GIT_SOURCE_KIND, FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND):
-                source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+            ref_kind = ref.get("kind")
+            if ref_kind in (FLUX_GIT_SOURCE_KIND, FLUX_OCI_SOURCE_KIND, FLUX_HELM_REPO_SOURCE_KIND):
+                source = _lookup_source(sources, ref_kind, ref.get("namespace") or meta.get("namespace"), ref.get("name"))
         elif sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_KUSTOMIZATION_KIND:
             meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
             ref = (obj.get("spec") or {}).get("sourceRef") or {}
             if ref.get("kind") == FLUX_OCI_SOURCE_KIND:
-                source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
+                source = _lookup_source(
+                    sources, FLUX_OCI_SOURCE_KIND, ref.get("namespace") or meta.get("namespace"), ref.get("name")
+                )
         try:
             readings.append(reconciler_sync.read_sync(obj, merge_commit, contains, source=source, repo=repo))
         except (TypeError, ValueError) as exc:
@@ -1304,7 +1454,10 @@ def watch_health(
                         unknown.append(True)
                     return found
 
-                objects = reconcilers_for(record["repo"], record["namespace"] or "default", lists, changed)
+                target_cluster = "/".join(cluster)
+                objects = reconcilers_for(
+                    record["repo"], record["namespace"] or "default", lists, changed, target_cluster=target_cluster
+                )
                 watched = _holds_health_window(record)
                 # A kind with no health window reads a workload only when the record names one, for
                 # an ``object_present`` probe that matches on its selector.
@@ -1314,7 +1467,7 @@ def watch_health(
                     workload, pods = None, {"items": []}
                 if objects:
                     state, detail = combined_sync(
-                        objects, record["merge_commit"], asked, sources=_git_repositories(lists), repo=record["repo"]
+                        objects, record["merge_commit"], asked, sources=_reconciler_sources(lists), repo=record["repo"]
                     )
                     applied = state == reconciler_sync.APPLIED
                     if state == reconciler_sync.UNCONFIRMED:
@@ -1427,6 +1580,9 @@ def watch_health(
             # Nothing was written, so the tick reports what the row still says: not read.
             logger.warning("post-merge check: could not record the health step for %s: %r", url, exc)
             bucket = "unreadable"
+        else:
+            if bucket == "passed" and record.get("repo") and isinstance(record.get("number"), int):
+                sync_value_pr_state(record["repo"], record["number"], STATE_MERGED, status="verified")
         seen[bucket].append(url)
     return seen
 
@@ -1454,6 +1610,62 @@ def reads_per_tick() -> int:
 
 #: The cron run's summary, in the agent's shipped logs (``script_log``).
 LOG_FILE = "post_merge_check.log"
+
+
+def _sync_tick_value_outcomes(conn: sqlite3.Connection, seen: Mapping[str, object]) -> None:
+    """Sync human-edited, verified, and reverted transitions emitted by `post_merge_outcome.tick`."""
+    edited_step = seen.get("edited") if isinstance(seen.get("edited"), Mapping) else {}
+    reverts_step = seen.get("reverts") if isinstance(seen.get("reverts"), Mapping) else {}
+    outcomes_step = seen.get("outcomes") if isinstance(seen.get("outcomes"), Mapping) else {}
+
+    edited_urls = [u for u in (edited_step.get("edited") or ()) if isinstance(u, str)]
+    clean_urls = [u for u in (edited_step.get("clean") or ()) if isinstance(u, str)]
+    reverted_urls = [u for u in (reverts_step.get("reverted") or ()) if isinstance(u, str)]
+    verified_urls: list[str] = []
+    try:
+        from post_merge_report import VERIFIED_FIXED, VERIFIED_HEALTHY
+
+        for key in (VERIFIED_FIXED, VERIFIED_HEALTHY):
+            verified_urls.extend(u for u in (outcomes_step.get(key) or ()) if isinstance(u, str))
+    except Exception:  # noqa: BLE001
+        pass
+
+    all_urls = list(dict.fromkeys(edited_urls + clean_urls + reverted_urls + verified_urls))
+    if not all_urls:
+        return
+    try:
+        rows = {
+            row[0]: (row[1], row[2], row[3], row[4])
+            for row in conn.execute(
+                f"SELECT url, repo, number, merged_at, reverted_at FROM {RECORDS_TABLE} "
+                f"WHERE url IN ({','.join('?' for _ in all_urls)})",
+                all_urls,
+            ).fetchall()
+        }
+    except sqlite3.Error:
+        return
+    for url in edited_urls:
+        info = rows.get(url)
+        if info and info[0] and isinstance(info[1], int):
+            sync_value_pr_state(info[0], info[1], STATE_MERGED, merged_at=info[2] or None, edited_by_human=True)
+    for url in clean_urls:
+        info = rows.get(url)
+        if info and info[0] and isinstance(info[1], int):
+            sync_value_pr_state(info[0], info[1], STATE_MERGED, merged_at=info[2] or None, edited_by_human=False)
+    for url in verified_urls:
+        info = rows.get(url)
+        if info and info[0] and isinstance(info[1], int):
+            sync_value_pr_state(info[0], info[1], STATE_MERGED, status="verified", merged_at=info[2] or None)
+    for url in reverted_urls:
+        info = rows.get(url)
+        if info and info[0] and isinstance(info[1], int):
+            sync_value_pr_state(
+                info[0],
+                info[1],
+                STATE_MERGED,
+                status="reverted",
+                reverted_at=info[3] or _now_text(datetime.now(timezone.utc)),
+            )
 
 
 def main(argv: list[str] | None = None, view: View = forge_view, kubectl_json: KubectlJson | None = None,
@@ -1506,6 +1718,7 @@ def main(argv: list[str] | None = None, view: View = forge_view, kubectl_json: K
             import post_merge_outcome
 
             seen = post_merge_outcome.tick(conn, mode, view=view, kubectl_json=kubectl_json, **tick_overrides)
+            _sync_tick_value_outcomes(conn, seen)
             summary = f"post-merge check ({mode}): {json.dumps(seen)}"
             early = post_merge_outcome.stopped_early(seen)
             try:

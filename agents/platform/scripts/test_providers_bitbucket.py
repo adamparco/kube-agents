@@ -774,6 +774,7 @@ class WriteTest(CloudCase):
         self.verb("proposal-create", title="t", source="fix/a", target="main", draft=False)
         self.assertNotIn("draft", self.mock.requests[0]["body"])
         self.mock.requests.clear()
+        self.mock.routes[("POST", self.PATH)] = pull(8, source="fix/a", draft=True)
         self.verb("proposal-create", title="t", source="fix/a", target="main", draft=True)
         self.assertIs(True, self.mock.requests[0]["body"]["draft"])
 

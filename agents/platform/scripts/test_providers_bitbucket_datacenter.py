@@ -765,8 +765,11 @@ class WriteTest(DataCenterCase):
                           "toRef": {"id": "refs/heads/main", "repository": repository}},
                          self.mock.requests[0]["body"])
         self.mock.requests.clear()
+        self.mock.routes[("GET", WHO_ANSWERS)] = {"version": "8.18.0"}
+        self.mock.routes[("POST", PRS)] = pull(8, draft=True)
         self.verb("proposal-create", title="t", source="fix/a", target="main", draft=True)
-        self.assertIs(True, self.mock.requests[0]["body"]["draft"])
+        post = next(r for r in self.mock.requests if r["method"] == "POST")
+        self.assertIs(True, post["body"]["draft"])
 
     def test_update_sends_the_version_and_the_reviewers_it_read(self):
         self.mock.routes[("GET", self.BASE)] = pull(7, version=5, reviewers=("jdoe", "asmith"))

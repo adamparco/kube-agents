@@ -467,6 +467,7 @@ MAX_SNAPSHOT_PATHS_BYTES = 64 << 10
 # `clone --branch` takes no revision, so one is refused by name rather than
 # left to fail as a git error.
 _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.IGNORECASE)
+_SHORT_OBJECT_ID = re.compile(r"[0-9a-f]{7,39}", re.IGNORECASE)
 # The ref namespaces a `ref` is looked up in after the clone, in the order
 # `clone --branch` itself prefers them.
 SNAPSHOT_REF_NAMESPACES = ("refs/heads/", "refs/tags/")
@@ -765,9 +766,9 @@ _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
 )
 RISK_VERDICT_STATUS_CONTEXT = "kube-agents/risk"
 RISK_AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
-GITLAB_PROVIDER_NAME = "gitlab"
-GITLAB_NONBLOCKING_REVOKE_STATE = "canceled"
-CLEAR_AUTOMERGE_MARKS_VERB = "clear-automerge-marks"
+COMMIT_STATUS_GET_VERB = "commit-status-get"
+READABLE_STATUS_CONTEXTS = frozenset({RISK_VERDICT_STATUS_CONTEXT, RISK_AUTOMERGE_STATUS_CONTEXT})
+CLEAR_AUTOMERGE_MARKS_VERB = "revoke-auto-marks"
 CLEAR_AUTOMERGE_MARKS_LIMIT = 100
 CLEAR_AUTOMERGE_MARKS_MAX_PROPOSALS = 2000
 CLEAR_AUTOMERGE_MARKS_MAX_PAGES = 20
@@ -783,12 +784,21 @@ _BASE_CACHE_KEY = "base"
 def automerge_revoke_state(forge: Any) -> str:
     """Return the commit-status state used to revoke a green `kube-agents/auto-merge` status.
 
-    GitLab counts a `pending` external commit status as a running pipeline,
-    blocking human merges when "Pipelines must succeed" is enabled; `canceled`
-    revokes auto-merge without leaving a perpetually pending pipeline.
+    Forges where a `pending` external commit status counts as a running pipeline
+    blocking human merges declare their non-blocking revoke state on their
+    adapter class; all other forges default to `STATUS_PENDING`.
     """
-    if str(getattr(forge, "name", "") or "").strip().lower() == GITLAB_PROVIDER_NAME:
-        return GITLAB_NONBLOCKING_REVOKE_STATE
+    state = getattr(forge, "automerge_revoke_state", None)
+    if isinstance(state, str) and state:
+        return state
+    forge_name = str(getattr(forge, "name", "") or "").strip().lower()
+    if forge_name:
+        for cls in AVAILABLE:
+            if cls.name == forge_name:
+                cls_state = getattr(cls, "automerge_revoke_state", "")
+                if isinstance(cls_state, str) and cls_state:
+                    return cls_state
+                break
     return STATUS_PENDING
 _AUTOMERGE_SWITCH_ON = "on"
 _INSTALL_MAX_RISK_OFF = "off"
@@ -4234,8 +4244,11 @@ class VcsBroker:
                 raise WorkspaceError("draft must be a boolean")
             if raw_draft is True:
                 send_payload = {**send_payload, "draft": True}
-            created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
-            not_a_draft = None
+                created = self._forge_verb("proposal-create", send_payload, pinned_target=True, draft_only=True)
+                not_a_draft = self._not_a_draft(send_payload, created)
+            else:
+                created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+                not_a_draft = None
         if isinstance(created, dict):
             prop = created.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
@@ -6514,14 +6527,59 @@ class VcsBroker:
             )
             return False
 
+    def commit_status_get(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Read a broker-reserved commit status for a revision on a managed repository."""
+        bound = self._bind(payload)
+        bound.ensure()
+        context = payload.get("context")
+        if not isinstance(context, str) or context.strip() not in READABLE_STATUS_CONTEXTS:
+            allowed = ", ".join(sorted(READABLE_STATUS_CONTEXTS))
+            raise WorkspaceError(f"context must be one of {allowed}")
+        clean_context = context.strip()
+        raw_rev = payload.get("revision")
+        if not isinstance(raw_rev, str) or not raw_rev.strip():
+            raise WorkspaceError("revision must be a full 40- or 64-character revision id")
+        revision = raw_rev.strip()
+        if not _OBJECT_ID.fullmatch(revision):
+            if _SHORT_OBJECT_ID.fullmatch(revision):
+                expand = getattr(bound.forge, "expand_revision", None)
+                if callable(expand):
+                    expanded = expand(bound.api, bound.repo, {"sourceRevision": revision, "sourceRepo": bound.repo})
+                    if isinstance(expanded, Mapping):
+                        revision = str(expanded.get("sourceRevision") or revision)
+            if not _OBJECT_ID.fullmatch(revision):
+                raise WorkspaceError("revision must be a full 40- or 64-character revision id")
+        if not getattr(bound.forge, "commit_statuses", False):
+            return bound.stamp({"status": None})
+        return bound.stamp(
+            bound.forge.commit_status_get(
+                bound.api,
+                bound.repo,
+                {"revision": revision, "context": clean_context},
+            )
+        )
+
     def clear_automerge_marks(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Broker-internal helper to strip reserved auto-merge labels and reset green statuses."""
         bound = self._bind(payload)
         bound.ensure()
         raw_numbers = payload.get("numbers")
-        numbers = [int(n) for n in raw_numbers] if isinstance(raw_numbers, list) else None
-        reason = str(payload.get("reason") or CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON).strip()
-        execute = bool(payload.get("execute", False))
+        if raw_numbers is None:
+            numbers = None
+        else:
+            if not isinstance(raw_numbers, list) or any(
+                isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in raw_numbers
+            ):
+                raise WorkspaceError("numbers must be a list of positive integers")
+            numbers = list(raw_numbers)
+        raw_reason = payload.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise WorkspaceError("reason must be a string")
+        reason = (raw_reason or CLEAR_AUTOMERGE_MARKS_DEFAULT_REASON).strip()
+        raw_execute = payload.get("execute", False)
+        if not isinstance(raw_execute, bool):
+            raise WorkspaceError("execute must be a boolean")
+        execute = raw_execute
         return bound.stamp(
             clear_automerge_marks_for_forge(
                 bound.forge,
@@ -7602,6 +7660,7 @@ VCS_VERBS = frozenset(
         "proposal-practice-label",
         "proposal-classify-risk",
         "proposal-risk-label",
+        COMMIT_STATUS_GET_VERB,
         BATCH_VERB,
         CLEAR_AUTOMERGE_MARKS_VERB,
     }
@@ -7690,7 +7749,8 @@ def clear_automerge_marks_for_forge(
     """Strip reserved auto-merge labels and revoke green commit statuses on open proposals.
 
     Runs in dry-run mode unless `execute=True`. Uses `automerge_revoke_state`
-    so GitLab receives non-blocking `canceled` rather than `pending`.
+    so forges where `pending` blocks human merges receive their declared
+    non-blocking revoke state.
     """
     can_strip_labels = bool(getattr(forge, "labels", False)) and not getattr(type(forge), "text_sets_labels", False)
     has_statuses = bool(getattr(forge, "commit_statuses", False))
@@ -7699,8 +7759,10 @@ def clear_automerge_marks_for_forge(
     wanted = set(numbers) if numbers is not None else None
     resolved_viewer = str(viewer_login or "")
 
-    # Skip repos that the kept ProposalListing freshly reports have 0 open agent PRs.
-    if proposal_listing is not None and wanted is None:
+    # Skip repos that the kept ProposalListing freshly reports have 0 open PRs.
+    # Always bypass the cache when `execute=True` so an emergency killswitch
+    # never misses a PR opened or labelled inside the listing TTL window.
+    if proposal_listing is not None and wanted is None and not execute:
         try:
             scope = proposal_listing.scope(forge, repo)
             listing_ans = proposal_listing.read(max_age=listing_max_age, scope=scope)
@@ -7711,10 +7773,11 @@ def clear_automerge_marks_for_forge(
                     entry.get("state") == "listed"
                     and not entry.get("failures")
                     and entry.get("reason") != "too_many_open"
+                    and not entry.get("externalTruncated")
                 ):
                     if not resolved_viewer and entry.get("login"):
                         resolved_viewer = str(entry["login"])
-                    if not (entry.get("proposals") or []):
+                    if not (entry.get("proposals") or []) and not (entry.get("externalProposals") or []):
                         return {
                             "proposals_scanned": 0,
                             "revoke_state": revoke_state,
@@ -7805,6 +7868,20 @@ def clear_automerge_marks_for_forge(
                 labels_removed.append({"number": number, "labels": carried, "dry_run": True})
         if has_statuses:
             head_rev = str(proposal.get("sourceRevision") or "")
+            if not _OBJECT_ID.fullmatch(head_rev) and _SHORT_OBJECT_ID.fullmatch(head_rev):
+                expand = getattr(forge, "expand_revision", None)
+                if callable(expand):
+                    try:
+                        expanded = _call_with_backoff(
+                            lambda p=dict(proposal): expand(api, repo, p),
+                            max_retries=max_retries,
+                            sleep=sleep,
+                        )
+                        if isinstance(expanded, Mapping):
+                            head_rev = str(expanded.get("sourceRevision") or head_rev)
+                    except Exception as exc:  # noqa: BLE001 -- keep clearing sibling proposals
+                        errors.append(f"#{number} revision lookup failed: {exc}")
+                        continue
             if not _OBJECT_ID.fullmatch(head_rev):
                 continue
             try:
@@ -7893,6 +7970,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
         "proposal-risk-label": broker.proposal_risk_label,
+        COMMIT_STATUS_GET_VERB: broker.commit_status_get,
         BATCH_VERB: broker.batch_list,
         CLEAR_AUTOMERGE_MARKS_VERB: broker.clear_automerge_marks,
     }

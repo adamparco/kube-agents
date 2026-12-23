@@ -899,7 +899,7 @@ def handle_submit(args) -> int:
         body,
         proposal,
         args.keep_description,
-        draft=bool(getattr(args, "draft", False)),
+        draft=_resolve_draft_flag(getattr(args, "draft", None)),
     )
     log(f"PR SUBMITTED SUCCESSFULLY! 🏆 URL: {url}")
 
@@ -908,13 +908,27 @@ def handle_submit(args) -> int:
     return 0
 
 
+CRON_RUN_ENV = "HERMES_CRON_RUN"
+
+
+def _resolve_draft_flag(explicit: bool | None) -> bool:
+    """Resolve whether a new proposal should open as a draft.
+
+    Scheduled cron runs (`HERMES_CRON_RUN` set) default to draft unless the
+    caller explicitly passed `--draft` or `--no-draft`.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    return bool(os.environ.get(CRON_RUN_ENV, "").strip())
+
+
 def _log_body_lint(body: str, title: str) -> None:
     """Log non-blocking UX lint advisories for a proposal description."""
     try:
         from agentic import formatting
-    except ImportError:
+        report = formatting.lint_markdown(body, surface="pr", title=title)
+    except Exception:  # noqa: BLE001 -- UX lint is strictly advisory
         return
-    report = formatting.lint_markdown(body, surface="pr", title=title)
     for message in report.get("errors", ()):
         log(f"UX lint advisory (error): {message}")
     for message in report.get("warnings", ()):
@@ -952,9 +966,13 @@ def _land_proposal(
     output: the skill prints a URL and says nothing about the body.
     """
     if proposal and keep_description:
+        if draft and proposal.get("draft") is not True:
+            log(f"Warning: --draft requested for '{branch}', but the existing open proposal is not a draft.")
         log(f"Leaving the description of '{branch}' as its author wrote it.")
         return proposal["url"]
     if proposal:
+        if draft and proposal.get("draft") is not True:
+            log(f"Warning: --draft requested for '{branch}', but the existing open proposal is not a draft.")
         log(f"A proposal for '{branch}' is already open; updating it in place.")
         answer = vcs_client.forge(
             "proposal-update",
@@ -1350,8 +1368,14 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument(
         "--draft",
         action="store_true",
-        default=False,
-        help="Open a new proposal as a draft",
+        default=None,
+        help="Open a new proposal as a draft (default under scheduled HERMES_CRON_RUN)",
+    )
+    submit.add_argument(
+        "--no-draft",
+        dest="draft",
+        action="store_false",
+        help="Open a new proposal ready for review (unless KUBEAGENTS_PROPOSAL_DRAFT enforces draft)",
     )
     for command in (prepare, submit):
         for flag in RETIRED:

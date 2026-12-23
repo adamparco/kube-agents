@@ -38,7 +38,9 @@ import json
 import os
 import sys
 import tempfile
+import urllib.parse
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -89,14 +91,19 @@ def _proposal_forge_hint(proposal: dict) -> str:
     explicit = str(proposal.get("forge") or proposal.get("provider") or "").strip().lower()
     if explicit:
         return explicit
-    url = str(proposal.get("url") or "").strip().lower()
-    if GITLAB_MR_PATH_MARKER in url or "gitlab." in url:
+    url = str(proposal.get("url") or "").strip()
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+    if GITLAB_MR_PATH_MARKER in path or host == "gitlab.com" or host.startswith("gitlab."):
         return GITLAB_PROVIDER_NAME
-    if "bitbucket." in url or "/pull-requests/" in url:
+    if host == "bitbucket.org" or host.startswith("bitbucket.") or "/pull-requests/" in path:
         return "bitbucket"
-    if "/pulls/" in url:
+    if "/pulls/" in path:
         return "gitea"
-    if "/pull/" in url or "github." in url:
+    if "/pull/" in path or host == "github.com" or host.startswith("github."):
         return "github"
     return ""
 
@@ -144,7 +151,7 @@ def is_automerge_marked(proposal: dict, *, status_reader: StatusReader | None = 
     if not isinstance(proposal, dict):
         return False, ""
     forge_hint = _proposal_forge_hint(proposal)
-    if forge_hint != GITLAB_PROVIDER_NAME and (not forge_hint or forge_hint in LABEL_ALLOWLISTED_FORGES):
+    if forge_hint in LABEL_ALLOWLISTED_FORGES:
         raw_labels = proposal.get("labels") or []
         names = [
             lbl.get("name") if isinstance(lbl, dict) else lbl
@@ -182,6 +189,33 @@ def _forge(repo: str) -> Forge:
     import vcs_client
 
     return lambda verb, payload: vcs_client.forge(verb, dict(payload), repository=repo)
+
+
+def _commit_status_reader(forge: Forge) -> StatusReader:
+    def _read(revision: str) -> dict | None:
+        try:
+            answer = forge("commit-status-get", {"revision": revision, "context": AUTOMERGE_STATUS_CONTEXT})
+            return answer if isinstance(answer, dict) else None
+        except Exception:  # noqa: BLE001 -- status read failure falls back to unmarked (fail closed)
+            return None
+
+    return _read
+
+
+def _sync_reverted_outcome(repo: str, number: int, reverted_at: str) -> bool:
+    """Best-effort notification to loopback Session KV that a tracked PR was reverted."""
+    try:
+        import post_merge_check
+
+        return post_merge_check.sync_value_pr_state(
+            repo,
+            number,
+            "merged",
+            status="reverted",
+            reverted_at=reverted_at,
+        )
+    except Exception:  # noqa: BLE001 -- never fail step-down on a down Session KV
+        return False
 
 
 def _existing_proposal(forge: Forge, branch: str) -> dict | None:
@@ -367,12 +401,18 @@ def step_down(
         automerge = kubeagents_switches.switch("AUTOMERGE")
     if outcome != STILL_BROKEN:
         return {"action": "none", "reason": f"outcome is {outcome}"}
+    default_forge_used = forge is None
     forge = forge or _forge(repo)
     open_proposal = open_proposal or _open
     fix = forge("proposal-view", {"number": number}).get("proposal") or {}
     if fix.get("state") != "merged":
         return {"action": "none", "reason": f"#{number} is {fix.get('state') or 'unknown'}, not merged"}
-    marked, _ = is_automerge_marked(fix, status_reader=status_reader)
+    effective_reader = status_reader
+    if effective_reader is None and (
+        default_forge_used or _proposal_forge_hint(fix) not in LABEL_ALLOWLISTED_FORGES
+    ):
+        effective_reader = _commit_status_reader(forge)
+    marked, _ = is_automerge_marked(fix, status_reader=effective_reader)
     if not marked:
         return {"action": "none", "reason": f"#{number} has no {automation_rules.AUTOMERGE_LABEL} label; a person merged it"}
     viewer = str((forge("identity", {}).get("identity") or {}).get("login") or "")
@@ -495,6 +535,8 @@ def step_down(
         result.update(rate_limit_fields([exc]))
         return result
     result["comment"] = (answer.get("comment") or {}).get("url")
+    if result.get("revert"):
+        _sync_reverted_outcome(repo, number, datetime.now(timezone.utc).isoformat())
     return result
 
 

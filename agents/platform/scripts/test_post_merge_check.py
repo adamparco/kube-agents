@@ -1829,5 +1829,151 @@ class RiskPostMergeCheckTest(unittest.TestCase):
                     self.assertEqual(row["kind"], "risk:WORKLOAD_REPLICA_BUMP")
                     self.assertEqual((row["cluster"], row["project"], row["location"]), ("dev-us", "proj-a", "us-central1"))
 
+class ValuePrStateSyncAndReconcilerRegressionTest(unittest.TestCase):
+    def test_sync_value_pr_state_posts_loopback_and_handles_down_server(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received = []
+
+        class _H(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                received.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(n))))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_a):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with unittest.mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-tok", "HTTP_PROXY": "http://127.0.0.1:1"}):
+            ok = post_merge_check.sync_value_pr_state(
+                "acme/infra",
+                42,
+                "merged",
+                status="verified",
+                edited_by_human=True,
+                port=srv.server_port,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(
+            [("/v1/value/pr-state", "Bearer kv-tok", {
+                "repo": "acme/infra",
+                "pr_number": 42,
+                "pr_state": "merged",
+                "status": "verified",
+                "edited_by_human": True,
+            })],
+            received,
+        )
+        # Down server never raises.
+        self.assertFalse(post_merge_check.sync_value_pr_state("acme/infra", 42, "closed", port=1, timeout=0.2))
+
+    def test_sync_tick_value_outcomes_emits_edited_verified_and_reverted(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute(
+            f"CREATE TABLE {post_merge_check.RECORDS_TABLE} "
+            "(url TEXT PRIMARY KEY, repo TEXT, number INT, merged_at TEXT, reverted_at TEXT)"
+        )
+        conn.executemany(
+            f"INSERT INTO {post_merge_check.RECORDS_TABLE} VALUES (?, ?, ?, ?, ?)",
+            [
+                ("u1", "acme/infra", 1, "2026-01-01T00:00:00+00:00", None),
+                ("u2", "acme/infra", 2, "2026-01-01T00:00:00+00:00", None),
+                ("u3", "acme/infra", 3, "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+            ],
+        )
+        calls = []
+        seen = {
+            "edited": {"edited": ["u1"], "clean": ["u2"]},
+            "outcomes": {"verified_fixed": ["u2"]},
+            "reverts": {"reverted": ["u3"]},
+        }
+        with unittest.mock.patch.object(post_merge_check, "sync_value_pr_state", side_effect=lambda *a, **k: calls.append((a, k)) or True):
+            post_merge_check._sync_tick_value_outcomes(conn, seen)
+        self.assertEqual(
+            [
+                (("acme/infra", 1, "merged"), {"merged_at": "2026-01-01T00:00:00+00:00", "edited_by_human": True}),
+                (("acme/infra", 2, "merged"), {"merged_at": "2026-01-01T00:00:00+00:00", "edited_by_human": False}),
+                (("acme/infra", 2, "merged"), {"status": "verified", "merged_at": "2026-01-01T00:00:00+00:00"}),
+                (("acme/infra", 3, "merged"), {"status": "reverted", "reverted_at": "2026-01-02T00:00:00+00:00"}),
+            ],
+            calls,
+        )
+
+    def test_reconciler_resources_and_false_applied_guards(self):
+        import reconciler_sync
+
+        self.assertIn(post_merge_check.FLUX_OCI_REPOSITORIES, post_merge_check.RECONCILER_RESOURCES)
+        self.assertIn(post_merge_check.FLUX_HELM_REPOSITORIES, post_merge_check.RECONCILER_RESOURCES)
+        sha = "a" * 40
+        # Cross-kind source lookup must not collide on (namespace, name).
+        git_src = {"kind": "GitRepository", "metadata": {"namespace": "flux-system", "name": "apps"}}
+        oci_src = {
+            "kind": "OCIRepository",
+            "metadata": {"namespace": "flux-system", "name": "apps"},
+            "status": {"artifact": {"revision": "latest@sha256:" + "1" * 64, "metadata": {"org.opencontainers.image.revision": sha}}},
+        }
+        sources = post_merge_check._reconciler_sources({
+            post_merge_check.FLUX_GIT_REPOSITORIES: {"items": [git_src]},
+            post_merge_check.FLUX_OCI_REPOSITORIES: {"items": [oci_src]},
+        })
+        ks = {
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+            "kind": "Kustomization",
+            "metadata": {"namespace": "flux-system", "name": "apps"},
+            "spec": {"sourceRef": {"kind": "OCIRepository", "name": "apps"}},
+            "status": {"lastAppliedRevision": "latest@sha256:" + "1" * 64},
+        }
+        state, _ = post_merge_check.combined_sync([ks], sha, sources=sources)
+        self.assertEqual(reconciler_sync.APPLIED, state)
+
+        # Argo CD Application for a DIFFERENT Git repo must not match via artifact annotation.
+        other_argo = {
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {"annotations": {"org.opencontainers.image.revision": sha}},
+            "spec": {"source": {"repoURL": "https://github.com/org/other-repo.git"}},
+            "status": {"sync": {"status": "Synced", "revision": sha}},
+        }
+        self.assertEqual(
+            reconciler_sync.UNKNOWN,
+            reconciler_sync.read_sync(other_argo, sha, repo="https://github.com/org/target-repo").state,
+        )
+
+        # Flux HelmRelease with mismatched digest must not read APPLIED even when chartVersion matches.
+        hr = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "spec": {"chartRef": {"kind": "OCIRepository", "name": "chart"}},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "lastAppliedRevision": "1.0.0",
+                "history": [{"chartVersion": "1.0.0", "digest": "sha256:old", "status": "deployed"}],
+            },
+        }
+        oci_chart = {
+            "kind": "OCIRepository",
+            "status": {
+                "artifact": {
+                    "revision": "1.0.0",
+                    "digest": "sha256:new",
+                    "metadata": {"org.opencontainers.image.revision": sha},
+                }
+            },
+        }
+        self.assertNotEqual(
+            reconciler_sync.APPLIED,
+            reconciler_sync.read_sync(hr, sha, source=oci_chart).state,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

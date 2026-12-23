@@ -4061,5 +4061,160 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
                 self.assertEqual(f"alt=json&fields={mask}", enforce(f"{smuggled}&alt=json", mask))
 
 
+class AgentAPIValueAndSignalsHardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.kv_requests = []
+        self.upstream_requests = []
+        owner = self
+
+        class KvHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):  # noqa: N802
+                owner.kv_requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, b""))
+                body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b""
+                owner.kv_requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, raw))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        class UpstreamHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):  # noqa: N802
+                owner.upstream_requests.append((self.command, self.path))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            do_GET = do_POST
+
+            def log_message(self, _fmt, *_args):
+                return
+
+        self.kv = ThreadingHTTPServer(("127.0.0.1", 0), KvHandler)
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        self.saved = {
+            k: getattr(AgentAPIProxyHandler, k)
+            for k in ("external_key", "upstream_key", "upstream_port", "session_kv_host", "session_kv_port")
+        }
+        AgentAPIProxyHandler.external_key = "ext-key"
+        AgentAPIProxyHandler.upstream_key = "up-key"
+        AgentAPIProxyHandler.upstream_port = self.upstream.server_port
+        AgentAPIProxyHandler.session_kv_host = "127.0.0.1"
+        AgentAPIProxyHandler.session_kv_port = self.kv.server_port
+        self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
+        for srv in (self.kv, self.upstream, self.proxy):
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        self.addCleanup(lambda: [setattr(AgentAPIProxyHandler, k, v) for k, v in self.saved.items()])
+
+    def _raw_request(self, method, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=5)
+        try:
+            hdrs = {"Authorization": "Bearer ext-key"}
+            if headers:
+                hdrs.update(headers)
+            if body is not None and method == "POST":
+                hdrs.setdefault("Content-Length", str(len(body)))
+            conn.request(method, path, body=body if method == "POST" else None, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def test_allowed_signal_auth_headers_match_runtime_bridge(self):
+        from agentic import runtime_bridge
+
+        self.assertEqual(
+            frozenset(runtime_bridge.ALLOWED_SIGNAL_AUTH_HEADERS),
+            credential_proxy.AGENT_API_ALLOWED_SIGNAL_AUTH_HEADERS,
+        )
+
+    def test_signal_proxy_forwards_only_allowlisted_headers_strips_snapshot_only_and_keeps_raw_bytes(self):
+        raw_body = b'{ "z" : 1,  "a" : "caf\xc3\xa9" }\n'
+        with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-tok"}):
+            status, _ = self._raw_request(
+                "POST",
+                "/v1/signals/github-pr?snapshot_only=true&foo=bar",
+                body=raw_body,
+                headers={
+                    "X-Hub-Signature-256": "sha256=abc123",
+                    "X-Webhook-Timestamp": "1700000000",
+                    "X-Signal-Authorization": "Bearer sig-tok",
+                    "X-Snapshot-Only": "true",
+                    "X-Unlisted-Header": "drop-me",
+                },
+            )
+        self.assertEqual(200, status)
+        method, path, hdrs, forwarded_body = self.kv_requests[-1]
+        self.assertEqual("POST", method)
+        self.assertEqual("/v1/signals/github-pr", path)
+        self.assertEqual(raw_body, forwarded_body)
+        self.assertEqual("Bearer kv-tok", hdrs.get("authorization"))
+        self.assertEqual("sha256=abc123", hdrs.get("x-hub-signature-256"))
+        self.assertEqual("1700000000", hdrs.get("x-webhook-timestamp"))
+        self.assertEqual("Bearer sig-tok", hdrs.get("x-signal-authorization"))
+        self.assertNotIn("x-snapshot-only", hdrs)
+        self.assertNotIn("x-unlisted-header", hdrs)
+
+    def test_non_ascii_authorization_returns_401_without_type_error(self):
+        with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=5) as sock:
+            sock.sendall(b"GET /api/value HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer caf\xe9\r\nConnection: close\r\n\r\n")
+            resp = sock.recv(4096)
+        self.assertTrue(resp.startswith(b"HTTP/1.0 401") or resp.startswith(b"HTTP/1.1 401"), resp[:80])
+
+    def test_value_evidence_export_and_loopback_only_routes(self):
+        with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": "kv-tok"}):
+            status, _ = self._raw_request("GET", "/api/value/runs/run_1.2:a@b-c/evidence?format=md")
+            self.assertEqual(200, status)
+            self.assertEqual("/v1/value/runs/run_1.2:a@b-c/evidence?format=md", self.kv_requests[-1][1])
+
+            status, _ = self._raw_request("GET", "/api/value/export?pack=storage-csi-guard&days=7&format=csv")
+            self.assertEqual(200, status)
+            self.assertEqual("/v1/value/export?pack=storage-csi-guard&days=7&format=csv", self.kv_requests[-1][1])
+
+            kv_before = len(self.kv_requests)
+            for bad in (
+                "/api/value/runs//evidence",
+                "/api/value/runs/.hidden/evidence",
+                "/api/value/runs/a..b/evidence",
+                "/api/value/runs/a%2fb/evidence",
+                "/api/value/runs/a%2Fb/evidence",
+                "/api/value/runs/a%5cb/evidence",
+                "/api/value/runs/a%2eb/evidence",
+                "/api/value/runs/a%00b/evidence",
+                f"/api/value/runs/{'a' * 257}/evidence",
+            ):
+                with self.subTest(bad=bad):
+                    st, _ = self._raw_request("GET", bad)
+                    self.assertEqual(400, st)
+            self.assertEqual(kv_before, len(self.kv_requests))
+
+            for blocked_path in ("/v1/value/runs", "/v1/value/pr-state", "/api/value/runs", "/api/value/pr-state"):
+                with self.subTest(blocked=blocked_path):
+                    st, _ = self._raw_request("POST", blocked_path, body=b"{}")
+                    self.assertIn(st, (404, 405))
+            self.assertEqual(kv_before, len(self.kv_requests))
+            self.assertEqual([], self.upstream_requests)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -184,7 +184,9 @@ class CombinedRequestTest(CombinedTest):
                 )
             ],
         )
-        self.assertEqual(len(resolver.SKIP_LABELS), 7)
+        self.assertEqual(len(resolver.SKIP_LABELS), 9)
+        self.assertIn("kube-agents:advisory", resolver.SKIP_LABELS)
+        self.assertIn("kube-agents:migration", resolver.SKIP_LABELS)
 
     def test_a_request_names_thirteen_repositories_of_one_forge(self):
         repos = gitlab(30) + [f"other.example.com/acme/r{index}" for index in range(3)] + ["org/a", "org/b"]
