@@ -484,10 +484,72 @@
         display: none;
       }
 
+      .value-chevron {
+        display: inline-block;
+        transition: transform 0.15s ease;
+      }
+
+      .value-bar[open] .value-chevron {
+        transform: rotate(180deg);
+      }
+
+      .value-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 6px 20px;
+        border-top: 1px solid var(--border-subtle);
+        background: var(--bg-page);
+      }
+
+      .value-window-group,
+      .value-export-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .value-win-btn,
+      .value-export-btn {
+        background: var(--bg-surface);
+        border: 1px solid var(--border-color);
+        border-radius: 5px;
+        padding: 3px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.4;
+        color: var(--text-secondary);
+        cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+      }
+
+      .value-win-btn:hover,
+      .value-export-btn:hover {
+        color: var(--gcp-blue);
+        background: var(--gcp-blue-light);
+        border-color: color-mix(in srgb, var(--gcp-blue) 45%, var(--border-color));
+      }
+
+      .value-win-btn.active {
+        color: var(--gcp-blue);
+        background: var(--gcp-blue-light);
+        border-color: var(--gcp-blue);
+      }
+
       .value-grid {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
         border-top: 1px solid var(--border-subtle);
+      }
+
+      @media (max-width: 720px) {
+        .value-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
       }
 
       .tile-sub.warn {
@@ -2603,11 +2665,36 @@
           hidden
         >
           <summary>
-            <span>Value &amp; ROI &#9662;</span>
+            <span>Value &amp; ROI <span class="value-chevron" aria-hidden="true">&#9662;</span></span>
             <span class="tile-sub" id="val-summary-line"
               >Value ledger not configured</span
             >
           </summary>
+          <div class="value-toolbar" aria-label="Value report window and exports">
+            <div class="value-window-group" role="group" aria-label="Reporting window">
+              <button type="button" class="value-win-btn" id="val-win-7" data-value-days="7" aria-pressed="false">7d</button>
+              <button type="button" class="value-win-btn active" id="val-win-30" data-value-days="30" aria-pressed="true">30d</button>
+              <button type="button" class="value-win-btn" id="val-win-90" data-value-days="90" aria-pressed="false">90d</button>
+            </div>
+            <div class="value-export-actions">
+              <a
+                class="value-export-btn"
+                id="val-export-csv"
+                href="/api/value/export?format=csv&amp;days=30"
+                download="kube-agents-value-30d.csv"
+                rel="noopener"
+                >Export CSV</a
+              >
+              <a
+                class="value-export-btn"
+                id="val-export-md"
+                href="/api/value/export?format=markdown&amp;days=30"
+                download="kube-agents-value-30d.md"
+                rel="noopener"
+                >Export Markdown</a
+              >
+            </div>
+          </div>
           <div class="value-grid">
             <div class="tile">
               <div class="tile-label">Modeled savings (est.)</div>
@@ -7947,6 +8034,65 @@
 
       const VALUE_POLL_MS = 60000;
       const VALUE_DEFAULT_DAYS = 30;
+      const VALUE_ALLOWED_DAYS = [7, 30, 90];
+      const VALUE_API_PATH = "/api/value";
+      let valueSelectedDays = VALUE_DEFAULT_DAYS;
+      let valueFetchSeq = 0;
+
+      function normalizeValueDays(raw) {
+        const parsed = Number.parseInt(String(raw), 10);
+        return VALUE_ALLOWED_DAYS.includes(parsed) ? parsed : VALUE_DEFAULT_DAYS;
+      }
+
+      function valueExportURL(format, days) {
+        const fmt = format === "markdown" ? "markdown" : "csv";
+        const win = normalizeValueDays(days);
+        return `${VALUE_API_PATH}/export?format=${encodeURIComponent(fmt)}&days=${encodeURIComponent(String(win))}`;
+      }
+
+      function syncValueControls(days) {
+        const win = normalizeValueDays(days);
+        for (const candidate of VALUE_ALLOWED_DAYS) {
+          const btn = $(`val-win-${candidate}`);
+          if (!btn) continue;
+          const active = candidate === win;
+          if (btn.classList && typeof btn.classList.toggle === "function") {
+            btn.classList.toggle("active", active);
+          }
+          if (typeof btn.setAttribute === "function") {
+            btn.setAttribute("aria-pressed", active ? "true" : "false");
+          }
+        }
+        const csvLink = $("val-export-csv");
+        if (csvLink) {
+          const csvHref = valueExportURL("csv", win);
+          const csvFile = `kube-agents-value-${win}d.csv`;
+          csvLink.href = csvHref;
+          csvLink.download = csvFile;
+          if (typeof csvLink.setAttribute === "function") {
+            csvLink.setAttribute("href", csvHref);
+            csvLink.setAttribute("download", csvFile);
+          }
+        }
+        const mdLink = $("val-export-md");
+        if (mdLink) {
+          const mdHref = valueExportURL("markdown", win);
+          const mdFile = `kube-agents-value-${win}d.md`;
+          mdLink.href = mdHref;
+          mdLink.download = mdFile;
+          if (typeof mdLink.setAttribute === "function") {
+            mdLink.setAttribute("href", mdHref);
+            mdLink.setAttribute("download", mdFile);
+          }
+        }
+      }
+
+      function formatInstallUsageLabel(source) {
+        if (source === "platformagent") return "since install";
+        if (source === "litellm") return "since LiteLLM restart";
+        return "reported spend";
+      }
+
       function renderValueSummary(data) {
         const card = $("value-summary-card");
         if (!card) return;
@@ -7957,15 +8103,58 @@
         }
         const t = data.totals;
         const days = data.window && data.window.days ? data.window.days : VALUE_DEFAULT_DAYS;
+        if (typeof syncValueControls === "function") syncValueControls(days);
         const roi =
-          typeof t.verified_roi_ratio === "number"
+          typeof t.verified_roi_ratio === "number" && Number.isFinite(t.verified_roi_ratio)
             ? `${t.verified_roi_ratio.toFixed(2)}x`
             : "N/A";
+        const hostCost = Number(t.estimated_host_cost_usd || 0);
+        const isUnattributed = t.runs_total > 0 && t.llm_cost_source === "unattributed";
+        const isPartial = t.runs_total > 0 && t.llm_cost_source === "partial";
+        const hasInstallUsage = Boolean(
+          data.install_usage &&
+            typeof data.install_usage.spend_usd === "number" &&
+            Number.isFinite(data.install_usage.spend_usd) &&
+            data.install_usage.spend_usd > 0,
+        );
+        const installSuffix = hasInstallUsage
+          ? ` · Install LLM ${formatUSD(data.install_usage.spend_usd)} (${
+              typeof formatInstallUsageLabel === "function"
+                ? formatInstallUsageLabel(data.install_usage.source)
+                : data.install_usage.source === "platformagent"
+                  ? "since install"
+                  : data.install_usage.source === "litellm"
+                    ? "since LiteLLM restart"
+                    : "reported spend"
+            })`
+          : "";
+
+        let spendDisplay = formatUSD(t.total_agent_cost_usd);
+        let spendSummary = `Spend ${spendDisplay}`;
+        let spendSub = `LLM ${formatUSD(t.llm_cost_usd)} · Host ${formatUSD(hostCost)}`;
+        let roiSub = `Window-aligned (${days}d) · Verified only`;
+        if (isUnattributed) {
+          spendDisplay = hostCost > 0 ? `${formatUSD(t.total_agent_cost_usd)} (host only)` : "Untracked";
+          spendSummary = `Spend ${spendDisplay}`;
+          spendSub = `LLM untracked in ledger · Host ${formatUSD(hostCost)}${installSuffix}`;
+          roiSub =
+            hostCost > 0
+              ? `Window-aligned (${days}d) · Host cost only (LLM untracked)`
+              : `Window-aligned (${days}d) · LLM cost untracked`;
+        } else if (isPartial) {
+          const withCost = formatCount(t.runs_with_cost || 0);
+          const totalRuns = formatCount(t.runs_total);
+          spendDisplay = `${formatUSD(t.total_agent_cost_usd)} (partial)`;
+          spendSummary = `Spend ${spendDisplay}`;
+          spendSub = `LLM ${formatUSD(t.llm_cost_usd)} (${withCost}/${totalRuns} runs tracked) · Host ${formatUSD(hostCost)}${installSuffix}`;
+          roiSub = `Window-aligned (${days}d) · Partial LLM cost (${withCost}/${totalRuns} runs)`;
+        }
+
         card.dataset.configured = "true";
         card.hidden = false;
         setText(
           "val-summary-line",
-          `${days}d · Verified ${formatUSD(t.verified_monthly_usd)}/mo · Modeled ${formatUSD(t.modeled_monthly_usd)}/mo · Spend ${formatUSD(t.total_agent_cost_usd)} · ROI ${roi}`,
+          `${days}d · Verified ${formatUSD(t.verified_monthly_usd)}/mo · Modeled ${formatUSD(t.modeled_monthly_usd)}/mo · ${spendSummary} · ROI ${roi}`,
         );
         setText("val-modeled", `${formatUSD(t.modeled_monthly_usd)}/mo`);
         setText("val-verified", `${formatUSD(t.verified_monthly_usd)}/mo`);
@@ -7973,28 +8162,25 @@
           "val-verified-sub",
           `${formatCount(t.runs_total)} runs · ${formatCount(t.findings_fixed)}/${formatCount(t.findings_total)} findings fixed`,
         );
-        setText("val-spend", formatUSD(t.total_agent_cost_usd));
-        let spendSub = `LLM ${formatUSD(t.llm_cost_usd)} · Host ${formatUSD(t.estimated_host_cost_usd)}`;
-        if (t.runs_total > 0 && t.llm_cost_source === "unattributed") {
-          spendSub = `LLM untracked in ledger · Host ${formatUSD(t.estimated_host_cost_usd)}`;
-          if (
-            data.install_usage &&
-            typeof data.install_usage.spend_usd === "number" &&
-            data.install_usage.spend_usd > 0
-          ) {
-            spendSub += ` · Install LLM ${formatUSD(data.install_usage.spend_usd)} (since install)`;
-          }
-        }
+        setText("val-spend", spendDisplay);
         setText("val-spend-sub", spendSub);
+        const spendSubEl = $("val-spend-sub");
+        if (spendSubEl && spendSubEl.classList && typeof spendSubEl.classList.toggle === "function") {
+          spendSubEl.classList.toggle("warn", isUnattributed || isPartial);
+        }
         setText("val-roi", roi);
-        setText("val-roi-sub", `Window-aligned (${days}d) · Verified only`);
+        setText("val-roi-sub", roiSub);
       }
 
-      async function fetchValueSummary() {
+      async function fetchValueSummary(daysOverride) {
+        const win = normalizeValueDays(daysOverride !== undefined ? daysOverride : valueSelectedDays);
+        valueSelectedDays = win;
+        syncValueControls(win);
+        const seq = ++valueFetchSeq;
         try {
-          const resp = await fetch("/api/value");
+          const resp = await fetch(`/api/value?days=${encodeURIComponent(String(win))}`);
           const data = await readBody(resp);
-          if (!resp.ok) return;
+          if (seq !== valueFetchSeq || !resp.ok) return;
           renderValueSummary(data);
         } catch (_e) {
           // Keep the optional value card hidden when the ledger endpoint is unreachable.
@@ -12903,6 +13089,14 @@
         const btn = e.target.closest("[data-export]");
         if (btn) exportCurrentConversation(btn.dataset.export);
       });
+      const valueCardEl = $("value-summary-card");
+      if (valueCardEl) {
+        valueCardEl.addEventListener("click", (e) => {
+          const winBtn = e.target.closest("[data-value-days]");
+          if (!winBtn) return;
+          fetchValueSummary(winBtn.dataset.valueDays);
+        });
+      }
       document.addEventListener("click", (e) => {
         if (!$("export-menu").hidden && !e.target.closest(".dropdown-wrap"))
           $("export-menu").hidden = true;

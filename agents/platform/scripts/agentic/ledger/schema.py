@@ -64,6 +64,10 @@ MAX_ID_LEN = 256
 MAX_TEXT_LEN = 8192
 MAX_EXCERPT_LEN = 4096
 MAX_LIST_ITEMS = 1000
+MAX_USD = 1_000_000_000_000.0
+MAX_USD_ROLLUP = 1_000_000_000_000_000.0
+MAX_SAFE_INT = 1 << 53
+MAX_TRIAGE_SECONDS = 3650.0 * 86400.0
 SHA256_HEX_LEN = 64
 DIGEST_PREFIX_LEN = 16
 DAYS_PER_MONTH = 30.0
@@ -81,8 +85,10 @@ UTC_OFFSET_SUFFIX = "+00:00"
 FINDING_REF_PREFIX = "finding:"
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 FORBIDDEN_RUN_ID_CHARS = frozenset({"/", "\\", "\x00"})
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 PACK_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+PACK_FILTER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ALLOWED_PR_URL_SCHEMES = ("http://", "https://")
 
 
 class ValidationError(ValueError):
@@ -112,12 +118,15 @@ def parse_timestamp(value: Any, field_name: str = "timestamp") -> datetime:
 
 def normalize_timestamp(value: Any, field_name: str = "timestamp") -> str:
     """Normalize an ISO-8601 timestamp to fixed-width UTC ``YYYY-MM-DDTHH:MM:SSZ``."""
-    return parse_timestamp(value, field_name=field_name).strftime(UTC_ISO_FORMAT)
+    dt = parse_timestamp(value, field_name=field_name)
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}Z"
 
 
 def canonical_json(obj: Any) -> str:
     """Serialize ``obj`` to deterministic compact JSON for hashing and comparison."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
 
 
 def sha256_hex(data: bytes | str) -> str:
@@ -145,21 +154,65 @@ def _require_str(value: Any, field_name: str, *, max_len: int, allow_empty: bool
     return trimmed
 
 
-def _require_non_negative_int(value: Any, field_name: str) -> int:
+def _require_non_negative_int(
+    value: Any, field_name: str, *, max_value: int = MAX_SAFE_INT
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationError(f"{field_name} must be an integer")
     if value < 0:
         raise ValidationError(f"{field_name} must be non-negative")
+    if value > max_value:
+        raise ValidationError(f"{field_name} exceeds maximum of {max_value}")
     return value
 
 
-def _require_non_negative_float(value: Any, field_name: str) -> float:
+def _require_non_negative_float(
+    value: Any, field_name: str, *, max_value: float = MAX_USD
+) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{field_name} must be a number")
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValidationError(f"{field_name} is out of range") from exc
     if not math.isfinite(num) or num < 0.0:
         raise ValidationError(f"{field_name} must be a finite non-negative number")
+    if num > max_value:
+        raise ValidationError(f"{field_name} exceeds maximum of {max_value:g}")
     return num
+
+
+def validate_usd(value: Any, field_name: str, *, max_value: float = MAX_USD) -> float:
+    """Validate a finite non-negative USD amount within ``[0, max_value]``."""
+    return _require_non_negative_float(value, field_name, max_value=max_value)
+
+
+def validate_window_days(days: Any, field_name: str = "days") -> int:
+    """Validate a rolling window length in ``[MIN_WINDOW_DAYS, MAX_WINDOW_DAYS]``."""
+    if isinstance(days, bool) or not isinstance(days, int):
+        raise ValidationError(f"{field_name} must be an integer")
+    if days < MIN_WINDOW_DAYS or days > MAX_WINDOW_DAYS:
+        raise ValidationError(
+            f"{field_name} must be between {MIN_WINDOW_DAYS} and {MAX_WINDOW_DAYS}"
+        )
+    return days
+
+
+def validate_pack_filter(pack: Any) -> str | None:
+    """Validate an optional capability/pack filter identifier."""
+    if pack is None:
+        return None
+    if not isinstance(pack, str):
+        raise ValidationError("pack must be a string")
+    trimmed = pack.strip()
+    if not trimmed:
+        return None
+    if not PACK_FILTER_RE.match(trimmed):
+        raise ValidationError(
+            "pack must start with an alphanumeric character and contain only "
+            "letters, digits, '.', '_', or '-' (max 128 chars)"
+        )
+    return trimmed
 
 
 def _require_str_list(value: Any, field_name: str, *, max_len: int = MAX_ID_LEN) -> list[str]:
@@ -232,6 +285,8 @@ def _normalize_receipts(raw_receipts: Any) -> list[dict[str, Any]]:
         exit_code = item.get("exit_code", 0)
         if isinstance(exit_code, bool) or not isinstance(exit_code, int):
             raise ValidationError(f"{prefix}.exit_code must be an integer")
+        if abs(exit_code) > MAX_SAFE_INT:
+            raise ValidationError(f"{prefix}.exit_code exceeds safe integer bounds")
         raw_ts = item.get("timestamp", "")
         ts = normalize_timestamp(raw_ts, f"{prefix}.timestamp") if raw_ts else ""
         digest = _require_str(
@@ -303,15 +358,23 @@ def _normalize_pr(raw_pr: Any) -> dict[str, Any]:
         raise ValidationError(
             f"pr.risk_level must be one of {sorted(r for r in ALLOWED_RISK_LEVELS if r)}, got {risk_level!r}"
         )
-    return {
+    pr_url = _require_str(raw_pr.get("url", ""), "pr.url", max_len=MAX_TEXT_LEN)
+    if pr_url and not pr_url.lower().startswith(ALLOWED_PR_URL_SCHEMES):
+        raise ValidationError("pr.url must use http:// or https://")
+    pr_out: dict[str, Any] = {
         "forge": _require_str(raw_pr.get("forge", ""), "pr.forge", max_len=MAX_ID_LEN),
         "repo": _require_str(raw_pr.get("repo", ""), "pr.repo", max_len=MAX_ID_LEN),
         "number": number,
-        "url": _require_str(raw_pr.get("url", ""), "pr.url", max_len=MAX_TEXT_LEN),
+        "url": pr_url,
         "state": state,
         "edited_by_human": edited,
         "risk_level": risk_level,
     }
+    for ts_key in ("merged_at", "closed_at", "reverted_at"):
+        raw_ts = raw_pr.get(ts_key)
+        if raw_ts:
+            pr_out[ts_key] = normalize_timestamp(raw_ts, f"pr.{ts_key}")
+    return pr_out
 
 
 def _normalize_impact(raw_impact: Any) -> dict[str, Any]:
@@ -411,7 +474,9 @@ def validate_and_normalize_outcome(raw: Any) -> dict[str, Any]:
     time_to_triage_s = (
         None
         if raw_triage is None
-        else _require_non_negative_float(raw_triage, "time_to_triage_s")
+        else _require_non_negative_float(
+            raw_triage, "time_to_triage_s", max_value=MAX_TRIAGE_SECONDS
+        )
     )
     normalized: dict[str, Any] = {
         "schema": OUTCOME_SCHEMA,

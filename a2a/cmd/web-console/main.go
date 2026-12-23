@@ -645,6 +645,8 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/channels/{name}/posts", s.requireLocalHost(http.HandlerFunc(s.handleChannelPosts)))
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
 	mux.Handle("GET /api/value", s.requireLocalHost(http.HandlerFunc(s.handleValue)))
+	mux.Handle("GET /api/value/export", s.requireLocalHost(http.HandlerFunc(s.handleValueExport)))
+	mux.Handle("GET /api/value/runs/{run_id}/evidence", s.requireLocalHost(http.HandlerFunc(s.handleValueRunEvidence)))
 	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
 	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesSet))))
