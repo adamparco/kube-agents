@@ -341,6 +341,10 @@ NAMES_BY_SCOPE = "scope"          # --scope=projects/<id>, required
 # GCLOUD_PROFILE_QUOTA_SERVICES.
 NAMES_BY_CONSUMER = "consumer"
 NAMES_A_CLUSTER = "cluster"       # container clusters: the positional is the cluster (see below)
+# Single service-account positional: `<name>@<project>.iam.gserviceaccount.com` or
+# `projects/<project>/serviceAccounts/(<name>@<project>.iam.gserviceaccount.com|<unique-id>)`.
+# Rejects `-`, bare numeric IDs, and cross-project emails even when `--project` matches.
+NAMES_BY_SERVICE_ACCOUNT = "service-account"
 
 # The gcloud reads a profile caller may run, each with how it names a project.
 # Keyed like command_policy.GCLOUD_READ_COMMANDS (release track included), and
@@ -396,6 +400,7 @@ GCLOUD_CONFINED_COMMANDS: dict[tuple[str, ...], str] = {
     ("container", "node-pools", "describe"): NAMES_BY_FLAG,
     ("container", "node-pools", "list"): NAMES_BY_FLAG,
     ("container", "operations", "list"): NAMES_BY_FLAG,
+    ("iam", "service-accounts", "get-iam-policy"): NAMES_BY_SERVICE_ACCOUNT,
     ("logging", "read"): NAMES_BY_FLAG,
     ("monitoring", "policies", "describe"): NAMES_BY_FLAG,
     ("monitoring", "policies", "list"): NAMES_BY_FLAG,
@@ -411,6 +416,13 @@ _LONGEST_CONFINED_COMMAND = max(len(key) for key in GCLOUD_CONFINED_COMMANDS)
 _METRICS_SCOPE_NAME = re.compile(r"\Alocations/[^/]+/metricsScopes/([^/]+)\Z")
 _IMAGE_PATH = re.compile(
     r"\A(?:https?://)?(?:[a-z0-9-]+-docker\.pkg\.dev|docker\.pkg\.dev|(?:[a-z]+\.)?gcr\.io)/([^/@:]+)/"
+)
+_SA_EMAIL_RE = re.compile(
+    r"\A[a-z](?:[a-z0-9-]{0,28}[a-z0-9])?@([a-z0-9][a-z0-9-]{0,62})\.iam\.gserviceaccount\.com\Z"
+)
+_SA_RESOURCE_RE = re.compile(
+    r"\Aprojects/([a-z0-9][a-z0-9.:-]*)/serviceAccounts/"
+    r"(?:([a-z](?:[a-z0-9-]{0,28}[a-z0-9])?@([a-z0-9][a-z0-9-]{0,62})\.iam\.gserviceaccount\.com)|([0-9]{15,30}))\Z"
 )
 # Release tracks precede the surface (command_policy._GCLOUD_RELEASE_TRACKS,
 # plus preview, which gcloud also ships).
@@ -1122,6 +1134,34 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
                     "the image must be a <location>-docker.pkg.dev or gcr.io path in this task's project, "
                     f"{target.project}"
                 )
+    if mode == NAMES_BY_SERVICE_ACCOUNT:
+        if len(positionals) != 1:
+            raise ConfinementRefusal(
+                f"gcloud {' '.join(command)} for a profile task must name exactly one service account "
+                f"in project {target.project}"
+            )
+        sa_value = positionals[0]
+        email_match = _SA_EMAIL_RE.fullmatch(sa_value)
+        res_match = _SA_RESOURCE_RE.fullmatch(sa_value)
+        if email_match is not None:
+            if email_match.group(1) != target.project:
+                raise ConfinementRefusal(
+                    f"the service account belongs to project {email_match.group(1)}; "
+                    f"a profile task reaches only {target.project}"
+                )
+        elif res_match is not None:
+            res_project = res_match.group(1)
+            email_project = res_match.group(3)
+            if res_project != target.project or (email_project is not None and email_project != target.project):
+                raise ConfinementRefusal(
+                    f"the service account must belong to this task's project, {target.project}"
+                )
+        else:
+            raise ConfinementRefusal(
+                "the service account must be a user-managed email "
+                f"<name>@{target.project}.iam.gserviceaccount.com or "
+                f"projects/{target.project}/serviceAccounts/<id> in this task's project"
+            )
     if project_task and command in GCLOUD_PROJECT_TASK_NEEDS_LOCATION:
         if not any(name in GCLOUD_LOCATION_FLAGS for name in names):
             raise ConfinementRefusal(

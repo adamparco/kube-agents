@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,7 @@ class LoadedPack:
     data: dict[str, Any]
     reference_paths: dict[str, tuple[str, Path]]
     builtin_red_line_ids: frozenset[str]
+    repo_title_overridden: bool = False
 
 
 def _resolve_standalone_references(
@@ -209,10 +211,27 @@ def _merge_criteria_bounds(
                 f"repo pack '{pack_name}': cannot change type of built-in criteria bound '{key}'"
             )
             continue
+        if schema.KEY_BOUND_MIN in repo_spec and not schema.is_strict_number(
+            repo_spec[schema.KEY_BOUND_MIN]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': min bound on '{key}' must be a finite number"
+            )
+            continue
+        if schema.KEY_BOUND_MAX in repo_spec and not schema.is_strict_number(
+            repo_spec[schema.KEY_BOUND_MAX]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': max bound on '{key}' must be a finite number"
+            )
+            continue
         if (
             schema.KEY_BOUND_MIN in base_spec
             and schema.KEY_BOUND_MIN in repo_spec
-            and repo_spec[schema.KEY_BOUND_MIN] < base_spec[schema.KEY_BOUND_MIN]
+            and (
+                not schema.is_strict_number(base_spec[schema.KEY_BOUND_MIN])
+                or repo_spec[schema.KEY_BOUND_MIN] < base_spec[schema.KEY_BOUND_MIN]
+            )
         ):
             policy_errors.append(
                 f"repo pack '{pack_name}': cannot lower min bound on '{key}'"
@@ -221,10 +240,40 @@ def _merge_criteria_bounds(
         if (
             schema.KEY_BOUND_MAX in base_spec
             and schema.KEY_BOUND_MAX in repo_spec
-            and repo_spec[schema.KEY_BOUND_MAX] > base_spec[schema.KEY_BOUND_MAX]
+            and (
+                not schema.is_strict_number(base_spec[schema.KEY_BOUND_MAX])
+                or repo_spec[schema.KEY_BOUND_MAX] > base_spec[schema.KEY_BOUND_MAX]
+            )
         ):
             policy_errors.append(
                 f"repo pack '{pack_name}': cannot raise max bound on '{key}'"
+            )
+            continue
+        if (
+            schema.KEY_BOUND_MIN_ITEMS in base_spec
+            and schema.KEY_BOUND_MIN_ITEMS in repo_spec
+            and repo_spec[schema.KEY_BOUND_MIN_ITEMS] < base_spec[schema.KEY_BOUND_MIN_ITEMS]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot lower min_items bound on '{key}'"
+            )
+            continue
+        if (
+            schema.KEY_BOUND_MAX_ITEMS in base_spec
+            and schema.KEY_BOUND_MAX_ITEMS in repo_spec
+            and repo_spec[schema.KEY_BOUND_MAX_ITEMS] > base_spec[schema.KEY_BOUND_MAX_ITEMS]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot raise max_items bound on '{key}'"
+            )
+            continue
+        if (
+            schema.KEY_BOUND_PATTERN in base_spec
+            and schema.KEY_BOUND_PATTERN in repo_spec
+            and repo_spec[schema.KEY_BOUND_PATTERN] != base_spec[schema.KEY_BOUND_PATTERN]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot replace pattern bound on '{key}'"
             )
             continue
         if schema.KEY_BOUND_ENUM in base_spec and schema.KEY_BOUND_ENUM in repo_spec:
@@ -241,11 +290,162 @@ def _merge_criteria_bounds(
                 continue
         updated = copy.deepcopy(base_spec)
         updated.update(repo_spec)
+        if (
+            schema.KEY_BOUND_MIN in updated
+            and schema.KEY_BOUND_MAX in updated
+            and updated[schema.KEY_BOUND_MIN] > updated[schema.KEY_BOUND_MAX]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': merged min bound exceeds max bound on '{key}'"
+            )
+            continue
+        if (
+            schema.KEY_BOUND_MIN_ITEMS in updated
+            and schema.KEY_BOUND_MAX_ITEMS in updated
+            and updated[schema.KEY_BOUND_MIN_ITEMS] > updated[schema.KEY_BOUND_MAX_ITEMS]
+        ):
+            policy_errors.append(
+                f"repo pack '{pack_name}': merged min_items exceeds max_items on '{key}'"
+            )
+            continue
         merged[key] = updated
 
     if policy_errors:
         raise schema.PolicyViolationError("; ".join(policy_errors), errors=policy_errors)
     return merged
+
+
+def _invariant_canonical_key(inv: Any) -> str:
+    return json.dumps(schema.normalize_for_json(inv), sort_keys=True, separators=(",", ":"))
+
+
+def _merge_scope(
+    pack_name: str,
+    base_scope: Mapping[str, Any],
+    repo_scope_raw: Any,
+) -> dict[str, Any]:
+    if not isinstance(repo_scope_raw, dict):
+        raise schema.SchemaValidationError(
+            f"repo pack '{pack_name}': '{schema.KEY_SCOPE}' must be a mapping"
+        )
+    schema_errors: list[str] = []
+    repo_scope = schema._validate_scope(repo_scope_raw, schema_errors)
+    if schema_errors:
+        raise schema.SchemaValidationError("; ".join(schema_errors), errors=schema_errors)
+
+    policy_errors: list[str] = []
+    if (
+        base_scope.get(schema.KEY_ALLOW_OVERRIDE) is False
+        and schema.KEY_ALLOW_OVERRIDE in repo_scope_raw
+        and repo_scope[schema.KEY_ALLOW_OVERRIDE] is True
+    ):
+        policy_errors.append(
+            f"repo pack '{pack_name}': cannot unlock built-in '{schema.KEY_SCOPE}.{schema.KEY_ALLOW_OVERRIDE}'"
+        )
+    if schema.KEY_DEFAULT in repo_scope_raw:
+        base_default = str(base_scope.get(schema.KEY_DEFAULT, schema.SCOPE_DEFAULT_FLEET))
+        repo_default = str(repo_scope[schema.KEY_DEFAULT])
+        if schema.SCOPE_DEFAULT_RANK[repo_default] < schema.SCOPE_DEFAULT_RANK[base_default]:
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot widen '{schema.KEY_SCOPE}.{schema.KEY_DEFAULT}' "
+                f"from '{base_default}' to '{repo_default}'"
+            )
+    if policy_errors:
+        raise schema.PolicyViolationError("; ".join(policy_errors), errors=policy_errors)
+
+    merged = copy.deepcopy(dict(base_scope))
+    for key in (schema.KEY_DEFAULT, schema.KEY_ALLOW_OVERRIDE):
+        if key in repo_scope_raw:
+            merged[key] = repo_scope[key]
+    return merged
+
+
+def _merge_verification(
+    pack_name: str,
+    base_ver: Mapping[str, Any],
+    repo_ver_raw: Any,
+) -> dict[str, Any]:
+    if not isinstance(repo_ver_raw, dict):
+        raise schema.SchemaValidationError(
+            f"repo pack '{pack_name}': '{schema.KEY_VERIFICATION}' must be a mapping"
+        )
+    schema_errors: list[str] = []
+    repo_ver = schema._validate_verification(repo_ver_raw, schema_errors)
+    if schema_errors:
+        raise schema.SchemaValidationError("; ".join(schema_errors), errors=schema_errors)
+
+    policy_errors: list[str] = []
+    if schema.KEY_MODE in repo_ver_raw:
+        base_mode = str(base_ver.get(schema.KEY_MODE, schema.VERIFICATION_MODE_ADVISORY))
+        repo_mode = str(repo_ver[schema.KEY_MODE])
+        if schema.VERIFICATION_MODE_RANK[repo_mode] < schema.VERIFICATION_MODE_RANK[base_mode]:
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot weaken '{schema.KEY_VERIFICATION}.{schema.KEY_MODE}' "
+                f"from '{base_mode}' to '{repo_mode}'"
+            )
+    if (
+        base_ver.get(schema.KEY_REQUIRE_RECEIPTS) is True
+        and schema.KEY_REQUIRE_RECEIPTS in repo_ver_raw
+        and repo_ver[schema.KEY_REQUIRE_RECEIPTS] is False
+    ):
+        policy_errors.append(
+            f"repo pack '{pack_name}': cannot disable built-in "
+            f"'{schema.KEY_VERIFICATION}.{schema.KEY_REQUIRE_RECEIPTS}'"
+        )
+
+    merged_invariants = copy.deepcopy(list(base_ver.get(schema.KEY_INVARIANTS, [])))
+    if schema.KEY_INVARIANTS in repo_ver_raw:
+        base_keys = [_invariant_canonical_key(inv) for inv in merged_invariants]
+        repo_invs = repo_ver[schema.KEY_INVARIANTS]
+        repo_keys = {_invariant_canonical_key(inv) for inv in repo_invs}
+        missing_invs = [
+            inv for inv, key in zip(merged_invariants, base_keys) if key not in repo_keys
+        ]
+        if missing_invs:
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot remove or modify built-in verification invariants"
+            )
+        else:
+            seen_keys = set(base_keys)
+            for inv in repo_invs:
+                inv_key = _invariant_canonical_key(inv)
+                if inv_key not in seen_keys:
+                    merged_invariants.append(copy.deepcopy(inv))
+                    seen_keys.add(inv_key)
+
+    if policy_errors:
+        raise schema.PolicyViolationError("; ".join(policy_errors), errors=policy_errors)
+
+    merged = copy.deepcopy(dict(base_ver))
+    if schema.KEY_MODE in repo_ver_raw:
+        merged[schema.KEY_MODE] = repo_ver[schema.KEY_MODE]
+    if schema.KEY_REQUIRE_RECEIPTS in repo_ver_raw:
+        merged[schema.KEY_REQUIRE_RECEIPTS] = repo_ver[schema.KEY_REQUIRE_RECEIPTS]
+    merged[schema.KEY_INVARIANTS] = merged_invariants
+    return merged
+
+
+def _merge_triggers(
+    pack_name: str,
+    base_triggers: Mapping[str, Any],
+    repo_triggers_raw: Any,
+) -> dict[str, Any]:
+    if not isinstance(repo_triggers_raw, dict):
+        raise schema.SchemaValidationError(
+            f"repo pack '{pack_name}': '{schema.KEY_TRIGGERS}' must be a mapping"
+        )
+    schema_errors: list[str] = []
+    normalized_repo = schema._validate_triggers(repo_triggers_raw, schema_errors)
+    if schema_errors:
+        raise schema.SchemaValidationError("; ".join(schema_errors), errors=schema_errors)
+    # Reject replacing or altering built-in triggers; only allow exact copies
+    # (for full-copy extensions) so untrusted repos cannot silence gates or
+    # raise schedule frequency.
+    if not schema.values_equal(normalized_repo, base_triggers):
+        raise schema.PolicyViolationError(
+            f"repo pack '{pack_name}': cannot replace or modify built-in '{schema.KEY_TRIGGERS}'"
+        )
+    return copy.deepcopy(dict(base_triggers))
 
 
 def _merge_delivery(
@@ -296,23 +496,41 @@ def _merge_delivery(
                         f"({r_size}) above base wave cap ({b_size})"
                     )
                     break
-    if (
-        base_delivery.get(schema.KEY_MODE) == schema.DELIVERY_MODE_ROLLUP_ISSUE
-        and base_delivery.get(schema.KEY_MAX_OPEN_PRS, 0) == 0
-        and repo_delivery.get(schema.KEY_MODE)
-        in (schema.DELIVERY_MODE_WAVE_PR, schema.DELIVERY_MODE_SINGLE_PR)
-    ):
-        policy_errors.append(
-            f"repo pack '{pack_name}': cannot widen {schema.KEY_DELIVERY}.{schema.KEY_MODE} "
-            f"from '{schema.DELIVERY_MODE_ROLLUP_ISSUE}' to '{repo_delivery[schema.KEY_MODE]}' "
-            f"when base {schema.KEY_MAX_OPEN_PRS} is 0"
-        )
+    if schema.KEY_MODE in base_delivery and schema.KEY_MODE in repo_delivery:
+        base_mode = str(base_delivery[schema.KEY_MODE])
+        repo_mode = str(repo_delivery[schema.KEY_MODE])
+        if schema.DELIVERY_MODE_RANK[repo_mode] < schema.DELIVERY_MODE_RANK[base_mode]:
+            policy_errors.append(
+                f"repo pack '{pack_name}': cannot widen {schema.KEY_DELIVERY}.{schema.KEY_MODE} "
+                f"from '{base_mode}' to '{repo_mode}'"
+            )
+    if base_delivery.get(schema.KEY_MODE) == schema.DELIVERY_MODE_ROLLUP_ISSUE:
+        for pr_cap_key in (schema.KEY_MAX_OPEN_PRS, schema.KEY_MAX_PRS_PER_RUN):
+            if (
+                pr_cap_key not in base_delivery
+                and pr_cap_key in repo_delivery
+                and repo_delivery[pr_cap_key] > 0
+            ):
+                policy_errors.append(
+                    f"repo pack '{pack_name}': cannot set {schema.KEY_DELIVERY}.{pr_cap_key} "
+                    f"({repo_delivery[pr_cap_key]}) above 0 when base mode is "
+                    f"'{schema.DELIVERY_MODE_ROLLUP_ISSUE}'"
+                )
     if policy_errors:
         raise schema.PolicyViolationError("; ".join(policy_errors), errors=policy_errors)
 
     merged = copy.deepcopy(dict(base_delivery))
     merged.update(repo_delivery)
     return merged
+
+
+def merge_delivery(
+    pack_name: str,
+    base_delivery: Mapping[str, Any] | None,
+    override_delivery_raw: Any,
+) -> dict[str, Any]:
+    """Merge delivery overrides onto `base_delivery`, enforcing monotonic caps."""
+    return _merge_delivery(pack_name, base_delivery, override_delivery_raw)
 
 
 def merge_repo_extension(
@@ -434,51 +652,65 @@ def merge_repo_extension(
             merged_ref_paths[norm_ref] = (schema.SOURCE_REPO, target)
 
     merged_raw = copy.deepcopy(builtin.data)
+    for immutable_key in (schema.KEY_SKILL, schema.KEY_KIND):
+        if immutable_key in repo_raw and repo_raw[immutable_key] != builtin.data[immutable_key]:
+            raise schema.PolicyViolationError(
+                f"repo pack '{builtin.name}': cannot change built-in '{immutable_key}' "
+                f"from {builtin.data[immutable_key]!r} to {repo_raw[immutable_key]!r}"
+            )
+    if schema.KEY_RISK_TIER in repo_raw:
+        repo_risk = repo_raw[schema.KEY_RISK_TIER]
+        if repo_risk not in schema.VALID_RISK_TIERS:
+            raise schema.SchemaValidationError(
+                f"repo pack '{builtin.name}': '{schema.KEY_RISK_TIER}' must be one of "
+                f"{sorted(schema.VALID_RISK_TIERS)}"
+            )
+        base_risk = builtin.data[schema.KEY_RISK_TIER]
+        if schema.RISK_TIER_RANK[repo_risk] < schema.RISK_TIER_RANK[base_risk]:
+            raise schema.PolicyViolationError(
+                f"repo pack '{builtin.name}': cannot lower built-in '{schema.KEY_RISK_TIER}' "
+                f"from '{base_risk}' to '{repo_risk}'"
+            )
+        merged_raw[schema.KEY_RISK_TIER] = repo_risk
+    if schema.KEY_SNAPSHOT in repo_raw:
+        base_snap = builtin.data.get(schema.KEY_SNAPSHOT, "")
+        repo_snap = repo_raw[schema.KEY_SNAPSHOT]
+        norm_snap = "" if repo_snap is None else repo_snap
+        if not isinstance(norm_snap, str):
+            raise schema.SchemaValidationError(
+                f"repo pack '{builtin.name}': '{schema.KEY_SNAPSHOT}' must be a string"
+            )
+        if base_snap and norm_snap.strip() != base_snap:
+            raise schema.PolicyViolationError(
+                f"repo pack '{builtin.name}': cannot replace or clear built-in '{schema.KEY_SNAPSHOT}'"
+            )
+        merged_raw[schema.KEY_SNAPSHOT] = norm_snap
+
+    repo_title_overridden = False
     for scalar_key in (
         schema.KEY_VERSION,
-        schema.KEY_KIND,
         schema.KEY_TITLE,
         schema.KEY_DESCRIPTION,
-        schema.KEY_SKILL,
-        schema.KEY_SNAPSHOT,
-        schema.KEY_RISK_TIER,
     ):
         if scalar_key in repo_raw:
+            if scalar_key == schema.KEY_TITLE and repo_raw[scalar_key] != builtin.data[schema.KEY_TITLE]:
+                repo_title_overridden = True
             merged_raw[scalar_key] = copy.deepcopy(repo_raw[scalar_key])
 
     if schema.KEY_TRIGGERS in repo_raw:
-        repo_trig = repo_raw[schema.KEY_TRIGGERS]
-        if not isinstance(repo_trig, dict):
-            raise schema.SchemaValidationError(
-                f"repo pack '{builtin.name}': '{schema.KEY_TRIGGERS}' must be a mapping"
-            )
-        next_trig = copy.deepcopy(merged_raw[schema.KEY_TRIGGERS])
-        for t_key, t_val in repo_trig.items():
-            if (
-                t_key == schema.TRIGGER_SCHEDULE
-                and isinstance(t_val, dict)
-                and isinstance(next_trig.get(t_key), dict)
-            ):
-                sched = copy.deepcopy(next_trig[t_key])
-                sched.update(copy.deepcopy(t_val))
-                next_trig[t_key] = sched
-            else:
-                next_trig[t_key] = copy.deepcopy(t_val)
-        merged_raw[schema.KEY_TRIGGERS] = next_trig
+        merged_raw[schema.KEY_TRIGGERS] = _merge_triggers(
+            builtin.name, merged_raw[schema.KEY_TRIGGERS], repo_raw[schema.KEY_TRIGGERS]
+        )
 
-    if schema.KEY_SCOPE in repo_raw and isinstance(repo_raw[schema.KEY_SCOPE], dict):
-        next_scope = copy.deepcopy(merged_raw[schema.KEY_SCOPE])
-        next_scope.update(copy.deepcopy(repo_raw[schema.KEY_SCOPE]))
-        merged_raw[schema.KEY_SCOPE] = next_scope
-    elif schema.KEY_SCOPE in repo_raw:
-        merged_raw[schema.KEY_SCOPE] = repo_raw[schema.KEY_SCOPE]
+    if schema.KEY_SCOPE in repo_raw:
+        merged_raw[schema.KEY_SCOPE] = _merge_scope(
+            builtin.name, merged_raw[schema.KEY_SCOPE], repo_raw[schema.KEY_SCOPE]
+        )
 
-    if schema.KEY_VERIFICATION in repo_raw and isinstance(repo_raw[schema.KEY_VERIFICATION], dict):
-        next_ver = copy.deepcopy(merged_raw[schema.KEY_VERIFICATION])
-        next_ver.update(copy.deepcopy(repo_raw[schema.KEY_VERIFICATION]))
-        merged_raw[schema.KEY_VERIFICATION] = next_ver
-    elif schema.KEY_VERIFICATION in repo_raw:
-        merged_raw[schema.KEY_VERIFICATION] = repo_raw[schema.KEY_VERIFICATION]
+    if schema.KEY_VERIFICATION in repo_raw:
+        merged_raw[schema.KEY_VERIFICATION] = _merge_verification(
+            builtin.name, merged_raw[schema.KEY_VERIFICATION], repo_raw[schema.KEY_VERIFICATION]
+        )
 
     if schema.KEY_TOOLS_REQUIRED in repo_raw:
         repo_tools = repo_raw[schema.KEY_TOOLS_REQUIRED]
@@ -530,6 +762,7 @@ def merge_repo_extension(
         data=normalized,
         reference_paths=merged_ref_paths,
         builtin_red_line_ids=builtin.builtin_red_line_ids,
+        repo_title_overridden=repo_title_overridden,
     )
 
 
