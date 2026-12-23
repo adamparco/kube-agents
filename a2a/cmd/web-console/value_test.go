@@ -618,7 +618,9 @@ const formatUSD = n => "$" + Number(n || 0).toFixed(2);
 renderValueSummary({
   configured: true,
   window: { days: 7 },
+  proposal_activity: { opened: 6, by_state: {unknown: 2} },
   totals: {
+    findings_cleared_on_review: 4,
     runs_total: 4,
     findings_fixed: 1,
     findings_total: 2,
@@ -633,6 +635,7 @@ renderValueSummary({
   install_usage: { source: "litellm", spend_usd: 12.5 },
 });
 const unattrZero = {
+  details: $("val-activity").textContent,
   summary: $("val-summary-line").textContent,
   spend: $("val-spend").textContent,
   spendSub: $("val-spend-sub").textContent,
@@ -662,6 +665,7 @@ renderValueSummary({
   },
 });
 const partial = {
+  details: $("val-activity").textContent,
   spend: $("val-spend").textContent,
   spendSub: $("val-spend-sub").textContent,
   roiSub: $("val-roi-sub").textContent,
@@ -678,6 +682,12 @@ console.log(JSON.stringify({ unattrZero, partial }));`
 	}
 	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
 		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(got.UnattrZero["details"], "4 cleared on review") || !strings.Contains(got.UnattrZero["details"], "6 confirmed GitHub PRs") || !strings.Contains(got.UnattrZero["details"], "2 unknown") {
+		t.Errorf("missing distinct outcomes: %q", got.UnattrZero["details"])
+	}
+	if got.Partial["details"] != "" {
+		t.Errorf("activity from the previous window remains: %v", got.Partial["details"])
 	}
 	if got.UnattrZero["spend"] != "Untracked" {
 		t.Errorf("unattrZero.spend = %q, want Untracked", got.UnattrZero["spend"])
