@@ -73,6 +73,29 @@ class NoticeMergesTest(unittest.TestCase):
         self.conn.row_factory = None
         return found
 
+    def test_opening_only_watcher_respects_membership_budget_and_failed_reads(self):
+        self.conn.execute("CREATE TABLE proposals_opened (url TEXT PRIMARY KEY, origin TEXT, opened_at TEXT)")
+        self.conn.executemany("INSERT INTO proposals_opened VALUES (?, ?, ?)", [
+            (f"{REPO}/pull/1", "console", NOW.isoformat()),
+            (f"{REPO}/pull/2", "audit", NOW.isoformat()),
+            (f"{REPO}/pull/3", "chat", NOW.isoformat()),
+            (f"{REPO}/pull/4", "other", NOW.isoformat()),
+            (f"{REPO}/issues/5", "chat", NOW.isoformat()),
+            (f"{REPO}/pull/6/comment/15", "chat", NOW.isoformat()),
+        ])
+        self.add(1)
+        forge = FakeForge({1: {"state": "open"}, 2: RuntimeError("unavailable"), 3: {"state": "closed"}})
+        with (
+            unittest.mock.patch.object(post_merge_check, "sync_value_pr_state", return_value=True) as sync,
+            unittest.mock.patch.object(post_merge_check, "forge_login", create=True, return_value="agent"),
+        ):
+            post_merge_check.notice_merges(self.conn, forge, NOW, limit=3)
+            self.assertEqual(forge.reads, [(REPO, 1), (REPO, 2)])
+            post_merge_check.notice_merges(self.conn, forge, NOW + timedelta(minutes=5), limit=3)
+            self.assertEqual(forge.reads[-2:], [(REPO, 1), (REPO, 3)])
+            self.assertNotIn(2, [call.args[1] for call in sync.call_args_list])
+            self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM post_merge_records").fetchone()[0], 1)
+
     def test_a_merged_pull_request_records_its_merge_time_and_commit(self):
         self.add(1)
         forge = FakeForge({1: {"state": "merged", "mergeCommit": "abc123", "closed": "2026-11-12T08:30:00Z"}})

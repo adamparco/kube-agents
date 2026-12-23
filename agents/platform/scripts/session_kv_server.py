@@ -2465,6 +2465,7 @@ def init_db() -> None:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_opened_time ON proposals_opened(opened_at)")
             # The post-merge check's records, one per fix pull request: what it
             # fixes, where it came from and which thread asked, written at open
             # (POST /v1/post-merge/records). The environment, merge, edit,
