@@ -493,6 +493,13 @@
         transform: rotate(180deg);
       }
 
+      .value-activity:not(:empty) {
+        padding: 6px 20px;
+        font-size: 13px;
+        line-height: 1.5;
+        border-top: 1px solid var(--border-subtle);
+      }
+
       .value-toolbar {
         display: flex;
         align-items: center;
@@ -2695,6 +2702,7 @@
               >
             </div>
           </div>
+          <div id="val-activity" class="value-activity"></div>
           <div class="value-grid">
             <div class="tile">
               <div class="tile-label">Modeled savings (est.)</div>
@@ -8160,8 +8168,22 @@
         setText("val-verified", `${formatUSD(t.verified_monthly_usd)}/mo`);
         setText(
           "val-verified-sub",
-          `${formatCount(t.runs_total)} runs · ${formatCount(t.findings_fixed)}/${formatCount(t.findings_total)} findings fixed`,
+          `${formatCount(t.runs_total)} runs · ${formatCount(t.findings_fixed)} verified fixes`,
         );
+        const activity = [];
+        if (typeof t.findings_cleared_on_review === "number") {
+          activity.push(`${formatCount(t.findings_cleared_on_review)} cleared on review (not deployed fixes)`);
+        }
+        const openings = data.proposal_activity;
+        if (openings && typeof openings.opened === "number" && openings.by_state) {
+          const states = openings.by_state;
+          const counts = ["open", "merged", "closed", "unknown"]
+            .filter((state) => typeof states[state] === "number")
+            .map((state) => `${formatCount(states[state])} ${state}`);
+          const label = openings.opened === 1 ? "PR" : "PRs";
+          activity.push(`${formatCount(openings.opened)} confirmed GitHub ${label} with known origin: ${counts.join(", ")}`);
+        }
+        setText("val-activity", activity.join(" · "));
         setText("val-spend", spendDisplay);
         setText("val-spend-sub", spendSub);
         const spendSubEl = $("val-spend-sub");
