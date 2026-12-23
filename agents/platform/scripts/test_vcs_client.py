@@ -43,6 +43,18 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 class ForgeCallTest(unittest.TestCase):
+    def test_only_emergency_pause_can_use_the_gateway_dial_endpoint(self):
+        env = {"CREDENTIAL_PROXY_URL": "", "KUBE_AGENTS_MCP_RELAY_URL": "http://broker:8765/v1/mcp"}
+        payload = {"repository": "https://github.com/acme/infra", "execute": False}
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            vcs_client.credential_proxy_client, "vcs_call", return_value={"proposals_scanned": 1}
+        ) as send:
+            self.assertEqual(vcs_client.call("revoke-auto-marks", payload), {"proposals_scanned": 1})
+            with self.assertRaises(vcs_client.VcsError):
+                vcs_client.call("issue-list", payload)
+            send.assert_called_once_with("http://broker:8765", "revoke-auto-marks", payload)
+            self.assertEqual(os.environ["CREDENTIAL_PROXY_URL"], "")
+
     def test_forge_names_the_repository_and_drops_absent_fields(self):
         seen = []
 

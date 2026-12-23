@@ -801,6 +801,9 @@ func renderManagedEnv(agent *agentv1alpha1.PlatformAgent) string {
 // dialAdminsEnvKey names the Slack members who may move the autonomy dial.
 const dialAdminsEnvKey = "KUBEAGENTS_DIAL_ADMINS"
 
+// Only the installation's explicit literal list may designate CLI administrators.
+const autonomyAdminsEnvKey = "KUBEAGENTS_AUTONOMY_ADMINS"
+
 // slackMemberID is the shape of a Slack member id the dial's admin list keeps.
 var slackMemberID = regexp.MustCompile(`^[UW][A-Z0-9]{2,20}$`)
 
@@ -3648,7 +3651,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
-			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
+			if e.Name == autonomyAdminsEnvKey || e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
 				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
 				isIncidentCountEnv(e.Name) {
@@ -3806,6 +3809,15 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		Name:  mcpRelayURLEnvVar,
 		Value: mcpRelayURL(agent),
 	})
+	// Don't forward ValueFrom or accept the admin list from plugin environment.
+	// No list means that the CLI must refuse changes to autonomy.
+	if agent.Spec.Deployment != nil {
+		for _, setting := range agent.Spec.Deployment.Env {
+			if setting.Name == autonomyAdminsEnvKey && setting.ValueFrom == nil && !strings.Contains(setting.Value, "$") {
+				envVars = append(envVars, setting)
+			}
+		}
+	}
 	// The Pub/Sub platform adapter's relay, whatever the chat integration:
 	// the broker's URL exactly when the broker is told the subscription set
 	// (buildCredentialProxyEnvForPlugins), so the two cannot disagree, and

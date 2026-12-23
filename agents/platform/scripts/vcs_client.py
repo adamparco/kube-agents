@@ -218,6 +218,9 @@ RETRY_AT_FIELD = "retry_at"
 #: caller that only wants a hint from the broker tells "no broker here" from a
 #: broker that refused.
 BROKER_ENDPOINT_VAR = "CREDENTIAL_PROXY_URL"
+REVOKE_AUTO_MARKS = "revoke-auto-marks"
+GATEWAY_RELAY_ENV = "KUBE_AGENTS_MCP_RELAY_URL"
+MCP_RELAY_SUFFIX = "/v1/mcp"
 # The field in which the batch listing names its repositories, where every
 # other verb has `repository` (`vcs_broker.BATCH_REPOSITORIES_FIELD`).
 BATCH_REPOSITORIES_FIELD = "repositories"
@@ -394,6 +397,12 @@ def _call(verb: str, payload: dict, job: str = "") -> dict:
         # The batch listing names several, and each travels as one name does.
         payload = {**payload, BATCH_REPOSITORIES_FIELD: [_on_the_wire(name) for name in payload[BATCH_REPOSITORIES_FIELD]]}
     endpoint = os.environ.get(BROKER_ENDPOINT_VAR, "").strip()
+    if not endpoint and verb == REVOKE_AUTO_MARKS:
+        # The gateway deliberately has no sandbox URL. Only this emergency
+        # operation shares the dial's operator-pinned MCP relay origin.
+        relay = os.environ.get(GATEWAY_RELAY_ENV, "").strip().rstrip("/")
+        if relay.endswith(MCP_RELAY_SUFFIX):
+            endpoint = relay.removesuffix(MCP_RELAY_SUFFIX)
     if not endpoint:
         raise VcsError(
             "CREDENTIAL_PROXY_URL is not set, so there is no broker to ask. "

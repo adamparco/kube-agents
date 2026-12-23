@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -46,6 +47,19 @@ CRON_SUSPEND_ALL_KEY = "suspendAll"
 CRON_SUSPEND_OVERRIDES_KEY = "overrides"
 DEFAULT_JOBS_LOCK_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_HERMES_HOME = "/opt/data"
+# Fixed UTC audit slots. Leave intervals, one-shots and calendar expressions to Hermes.
+DAILY_SLOT = re.compile(r"([0-5]?\d) ([01]?\d|2[0-3]) \* \* \*")
+SCHEDULE_FIELD = "schedule"
+SCHEDULE_KIND_CRON = "cron"
+SCHEDULE_EXPR_FIELD = "expr"
+NEXT_RUN_FIELD = "next_run_at"
+FIRE_CLAIM_FIELD = "fire_claim"
+CRON_STATE_SCHEDULED = "scheduled"
+CRON_STATE_FIELD = "state"
+CRON_TIMEZONE_FIELD = "timezone"
+CRON_KIND_FIELD = "kind"
+CRON_ENABLED_FIELD = "enabled"
+CRON_DAY = timedelta(days=1)
 
 # npm keeps its cache in ~/.npm, and a profile's processes run with HOME at
 # <profile>/home (Hermes' _PROFILE_DIRS), so each profile kept its own ~100 MiB
@@ -546,6 +560,39 @@ def _yield_marked(job: object, profile: str | None = None) -> bool:
     )
 
 
+def _realign_future_daily_slot(job: dict) -> None:
+    """Repair a stale future tick after a built-in daily UTC schedule moved.
+
+    The old expression may already be gone after an earlier overlay. Only
+    repair an exact minute boundary on an idle, scheduled job. Catch-up,
+    claimed ticks and manual triggers keep the scheduler's timestamp.
+    """
+    schedule = job.get(SCHEDULE_FIELD)
+    raw = job.get(NEXT_RUN_FIELD)
+    if not (
+        isinstance(raw, str) and isinstance(schedule, dict)
+        and schedule.get(CRON_KIND_FIELD) == SCHEDULE_KIND_CRON
+        and job.get(CRON_STATE_FIELD) == CRON_STATE_SCHEDULED
+        and job.get(CRON_ENABLED_FIELD) is True and not job.get(FIRE_CLAIM_FIELD)
+        and not job.get(CRON_TIMEZONE_FIELD) and not schedule.get(CRON_TIMEZONE_FIELD)
+    ):
+        return
+    slot = DAILY_SLOT.fullmatch(str(schedule.get(SCHEDULE_EXPR_FIELD)))
+    if not slot:
+        return
+    try:
+        due = datetime.fromisoformat(raw)
+    except ValueError:
+        return
+    now = datetime.fromtimestamp(time.time(), timezone.utc)
+    if due.tzinfo != timezone.utc or due <= now or due.second or due.microsecond:
+        return
+    minute, hour = map(int, slot.groups())
+    if (due.hour, due.minute) != (hour, minute):
+        upcoming = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        job[NEXT_RUN_FIELD] = (upcoming if upcoming > now else upcoming + CRON_DAY).isoformat()
+
+
 def merge_cron_store(
     image: object, live: object, only_ids: tuple[str, ...] | None = None, profile: str | None = None
 ) -> object:
@@ -628,6 +675,7 @@ def merge_cron_store(
             # (suspend_cron_jobs, which runs next, applies the suspensions).
             refreshed[YIELD_MARK_PRIOR_FIELD] = bool(job.get("enabled", True))
             refreshed["enabled"] = False
+        _realign_future_daily_slot(refreshed)
         out.append(refreshed)
 
     shipped = {str(j.get("id", "")) for j in image_jobs if isinstance(j, dict)}
