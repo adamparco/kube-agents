@@ -1,4 +1,4 @@
-"""Emergency kill switch across all 5 kube-agents forge adapters.
+"""Emergency kill switch across the supported kube-agents forge adapters.
 
 Default mode is dry-run (`execute=False`). With `execute=True`, it pauses
 autonomy via `autonomy.pause` and calls `vcs_broker.clear_automerge_marks_for_forge`
@@ -31,6 +31,7 @@ SUPPORTED_FORGES = ("github", "gitlab", "gitea", "bitbucket", "bitbucket-datacen
 DEFAULT_FORGE = "github"
 FORGE_AUTH_TOKEN_ENV = "FORGE_AUTH_TOKEN"
 CREDENTIAL_PROXY_URL_ENV = "CREDENTIAL_PROXY_URL"
+GATEWAY_RELAY_ENV = "KUBE_AGENTS_MCP_RELAY_URL"
 DEFAULT_BROKER_CLEAR_VERB = "revoke-auto-marks"
 BROKER_CLEAR_VERB_ENV = "KUBEAGENTS_KILLSWITCH_BROKER_VERB"
 DEFAULT_MAX_WORKERS = 4
@@ -517,7 +518,7 @@ def run_killswitch(
         bool(via_broker)
         if via_broker is not None
         else (
-            bool(os.environ.get(CREDENTIAL_PROXY_URL_ENV, "").strip())
+            any(os.environ.get(key, "").strip() for key in (CREDENTIAL_PROXY_URL_ENV, GATEWAY_RELAY_ENV))
             and forge_adapter is None
             and api is None
             and not str(api_base or "").strip()

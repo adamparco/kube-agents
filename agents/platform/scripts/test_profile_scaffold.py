@@ -177,6 +177,27 @@ class CronStoreMergeTest(unittest.TestCase):
         ps.overlay_template(self.home, self.template, None, ("cron",))
         return json.loads((self.home / "cron" / "jobs.json").read_text())["jobs"]
 
+    def test_profile_realigns_a_superseded_future_slot_even_after_first_overlay(self):
+        for name, expr, old, expected in (
+            ("storage-csi-guard", "12 0 * * *", "2099-01-07T14:17:00+00:00", "2099-01-07T00:12:00+00:00"),
+            ("kube-system-addon-guard", "42 2 * * *", "2099-01-07T17:12:00+00:00", "2099-01-07T02:42:00+00:00"),
+            ("networking-hygiene-audit", "17 5 * * *", "2099-01-06T22:17:00+00:00", "2099-01-07T05:17:00+00:00"),
+        ):
+            definition = job(name, schedule={"kind": "cron", "expr": expr})
+            previous = dict(definition, last_run_at="2099-01-05T12:30:00Z", next_run_at=old, state="scheduled")
+            with self.subTest(name=name), unittest.mock.patch.object(ps.time, "time", return_value=4071409200):
+                updated, = self.overlay([definition], [previous])
+                self.assertEqual(updated["next_run_at"], expected)
+                self.assertEqual(updated["last_run_at"], previous["last_run_at"])
+                self.assertEqual(self.overlay([definition], [updated]), [updated])
+
+    def test_profile_keeps_catchup_and_manual_due_times(self):
+        definition = job("storage-csi-guard", schedule={"kind": "cron", "expr": "12 0 * * *"})
+        for due in ["2020-01-01T14:17:00Z", "2099-01-07T00:12:00Z", "2099-01-07T14:17:42Z", "bad"]:
+            with self.subTest(due=due):
+                original = dict(definition, next_run_at=due)
+                self.assertEqual(self.overlay([definition], [original]), [original])
+
     def test_run_history_survives_the_upgrade(self):
         merged = self.overlay(
             [job("audit", prompt="new prompt")],

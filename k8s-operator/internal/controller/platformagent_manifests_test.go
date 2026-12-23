@@ -5049,6 +5049,37 @@ func TestMergeHelpers(t *testing.T) {
 	}
 }
 
+func TestGatewayAutonomyAdministratorList(t *testing.T) {
+	const name = "KUBEAGENTS_AUTONOMY_ADMINS"
+	for _, tc := range []struct {
+		label  string
+		custom []corev1.EnvVar
+		want   string
+	}{
+		{"unset", nil, ""},
+		{"configured", []corev1.EnvVar{{Name: name, Value: "ops@example.com,operator"}}, "ops@example.com,operator"},
+		{"nonliteral", []corev1.EnvVar{{Name: name, ValueFrom: &corev1.EnvVarSource{}}}, ""},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "plane", Namespace: "test"}, Spec: agentv1alpha1.PlatformAgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{Env: tc.custom}}}
+			plugin := &agentv1alpha1.AgentPlugin{ObjectMeta: metav1.ObjectMeta{Name: "extra"}, Spec: agentv1alpha1.AgentPluginSpec{AgentRef: "plane", Image: "gcr.io/env:v1", Env: []corev1.EnvVar{{Name: name, Value: "plugin"}}}}
+			pod := buildPodTemplateSpec(agent, "c", "f", "s", "p", []*agentv1alpha1.AgentPlugin{plugin}, renderOptions{imageVolumeSupported: true})
+			got := ""
+			for _, e := range pod.Spec.Containers[0].Env {
+				if e.Name == name {
+					got = e.Value
+					if e.ValueFrom != nil {
+						t.Fatal("admin IDs must be literal")
+					}
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("autonomy admins = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBuildPodTemplateSpec_PluginEnvOverridesOperatorEnv pins the current precedence:
 // a plugin's spec.env wins over an operator-managed variable of the same name. This is
 // a deliberate capability, not an accident — see the AgentPlugin trust-boundary section
