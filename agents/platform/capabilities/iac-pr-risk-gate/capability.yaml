@@ -20,9 +20,14 @@ triggers:
       - "**/*.yml"
       - "**/*.tf"
       - "**/*.tofu"
-      - "**/*.json"
+      - "**/*.tfvars"
+      - "**/*.tf.json"
+      - "**/*.tofu.json"
+      - "**/*.tfvars.json"
       - "**/Chart.yaml"
-      - "**/kustomization*"
+      - "**/kustomization.yaml"
+      - "**/kustomization.yml"
+      - "**/kustomization.json"
   events: []
 scope:
   default: pr

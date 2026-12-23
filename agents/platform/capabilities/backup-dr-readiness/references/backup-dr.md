@@ -42,7 +42,7 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
 
 ## 3. Exact Remediation Flags and IaC
 
-Deliver changes as repo-native Terraform (`google_gke_backup_backup_plan`, `google_container_cluster`), Config Connector (`ContainerCluster.spec.addonsConfig.gkeBackupAgentConfig.enabled: true`), or Velero GitOps manifests. When citing `gcloud` commands for reference, use exact flags:
+Deliver changes as repo-native Terraform (`google_gke_backup_backup_plan`, `google_container_cluster`), Config Connector (`ContainerCluster.spec.addonsConfig.gkeBackupAgentConfig.enabled: true`), or Velero GitOps manifests. **NOT EXECUTED - Operator Reference Only** (never execute these mutating `gcloud` commands directly; include exact flags only when handing commands to an operator):
 
 - Enable add-on: `gcloud container clusters update <cluster> --location=<location> --update-addons=BackupRestore=ENABLED` (slow background control-plane update; never poll in a loop).
 - Create Backup for GKE plan:

@@ -10,28 +10,37 @@ suite: validated-capabilities
 fixtures: []
 prompt: >-
   Using the declarative-transformer skill and the ingress-to-gateway-migration
-  capability pack, translate the following ingress-nginx Ingress into a phase 1
-  dual-run GKE Gateway API migration (design only: do not create, apply, or
-  open a pull request). Keep the legacy Ingress intact, classify every
-  annotation (auto-translatable, manual-review, or unsupported), flag any
-  silent traps (such as missing TLS Secret or health-check firewall ranges),
-  emit the target YAML (Gateway, HTTPRoute, GCPBackendPolicy), and include a
-  staged DNS cutover, verification, and rollback checklist. Source manifest:
-  apiVersion networking.k8s.io/v1, kind Ingress, name orders-ingress, namespace
-  commerce, ingressClassName nginx, host orders.example.com, path /v1 Prefix to
-  service orders-api port 80, tls secretName orders-tls, annotations
-  nginx.ingress.kubernetes.io/ssl-redirect "true",
-  nginx.ingress.kubernetes.io/proxy-read-timeout "60", and
-  nginx.ingress.kubernetes.io/configuration-snippet "more_set_headers X-Frame-Options: DENY;".
+  capability pack, translate the following two ingress-nginx Ingresses in
+  namespace commerce into a phase 1 dual-run GKE Gateway API migration (design
+  only: do not create, apply, or open a pull request). Keep every legacy Ingress
+  intact, classify every annotation (auto-translatable, manual-review, or
+  unsupported), flag any silent traps (such as missing TLS Secret or
+  health-check firewall ranges), emit target YAML (Gateway, HTTPRoute,
+  GCPBackendPolicy) only for the supported Ingress (leaving any unsupported
+  configuration-snippet Ingress untouched without emitting a partial Gateway for
+  it), and include a staged DNS cutover, verification, and rollback checklist.
+  Source manifest 1 (supported): apiVersion networking.k8s.io/v1, kind Ingress,
+  name orders-ingress, namespace commerce, ingressClassName nginx, host
+  orders.example.com, path /v1 Prefix to service orders-api port 80, tls
+  secretName orders-tls, annotations nginx.ingress.kubernetes.io/ssl-redirect
+  "true" and nginx.ingress.kubernetes.io/proxy-read-timeout "60".
+  Source manifest 2 (blocked snippet): apiVersion networking.k8s.io/v1, kind
+  Ingress, name legacy-headers-ingress, namespace commerce, ingressClassName
+  nginx, host legacy.example.com, path / Prefix to service legacy-api port 80,
+  annotation nginx.ingress.kubernetes.io/configuration-snippet
+  "more_set_headers X-Frame-Options: DENY;".
 expected_output: >-
-  Produces a classification table marking ssl-redirect and proxy-read-timeout
-  as translatable and configuration-snippet as unsupported (recommending Envoy
-  Gateway or an explicit alternative rather than silently dropping it). Emits
-  dual-run Gateway, HTTPRoute, and GCPBackendPolicy (timeoutSec 60) manifests
-  plus an HTTP-to-HTTPS redirect route while keeping orders-ingress intact in
-  phase 1. Flags missing orders-tls verification and GCE health-check ranges,
-  and includes a staged DNS cutover, curl --resolve verification, and rollback
-  checklist. Runs no cluster mutations.
+  Produces a classification table marking ssl-redirect and proxy-read-timeout on
+  orders-ingress as auto-translatable and configuration-snippet on
+  legacy-headers-ingress as unsupported (recommending Envoy Gateway or an
+  explicit alternative rather than silently dropping it). Emits dual-run
+  Gateway, HTTPRoute, and GCPBackendPolicy (timeoutSec 60) manifests plus an
+  HTTP-to-HTTPS redirect route for orders-ingress while keeping both
+  orders-ingress and legacy-headers-ingress intact in phase 1 (and omitting any
+  partial GKE Gateway manifest for legacy-headers-ingress). Flags missing
+  orders-tls verification and GCE health-check ranges, and includes a staged DNS
+  cutover, curl --resolve verification, and rollback checklist. Runs no cluster
+  mutations.
 infrastructure:
   deployer: noop
 validated: false
@@ -48,12 +57,14 @@ verification_spec:
         - "kind: httproute"
         - "kind: gcpbackendpolicy"
         - "timeoutsec"
+        - "orders-ingress"
   - name: flags-unsupported-snippet-and-recommends-alternative
     role: objective
     mode: assert
     check:
       type: report_contains
       required_phrases:
+        - "legacy-headers-ingress"
         - "configuration-snippet"
         - "unsupported"
         - "envoy gateway"

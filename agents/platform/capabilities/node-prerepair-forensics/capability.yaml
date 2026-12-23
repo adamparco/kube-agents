@@ -14,6 +14,7 @@ triggers:
   chat: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - NodeNotReady
         - FailedToDrainNode
@@ -25,7 +26,7 @@ triggers:
         - Evicted
     - kind: alert
       severity_min: warning
-      reason_regex: (?i)(node|notready|pleg|kerneldeadlock|diskpressure|memorypressure|pidpressure|autorepair|repair|drain|kubelet|gcfsd|containerd)
+      reason_regex: (?i)(kubenode|node.?not.?ready|node.?down|node.?pressure|node.?unschedulable|node.?repair|node.?drain|notready|pleg|kerneldeadlock|diskpressure|memorypressure|pidpressure|autorepair|repair|drain|kubelet|gcfsd|containerd)
   pr: false
 scope:
   default: cluster

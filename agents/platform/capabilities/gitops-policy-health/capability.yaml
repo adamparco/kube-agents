@@ -19,6 +19,7 @@ triggers:
     - kind: drift
       severity_min: warning
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - FailedSync
         - SyncFailed
@@ -28,19 +29,34 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*rootsync*"
-      - "**/*reposync*"
-      - "**/*argocd*"
-      - "**/*argo*/**"
-      - "**/*flux*/**"
-      - "**/*policy*"
-      - "**/*policies*/**"
-      - "**/*gatekeeper*/**"
-      - "**/*kyverno*/**"
-      - "**/*constraint*"
-      - "**/*quota*"
-      - "**/*limitrange*"
-      - "**/config-sync/**"
+      - "**/*rootsync*.yaml"
+      - "**/*rootsync*.yml"
+      - "**/*reposync*.yaml"
+      - "**/*reposync*.yml"
+      - "**/*argocd*.yaml"
+      - "**/*argocd*.yml"
+      - "**/*argo*/**/*.yaml"
+      - "**/*argo*/**/*.yml"
+      - "**/*flux*/**/*.yaml"
+      - "**/*flux*/**/*.yml"
+      - "**/*policy*.yaml"
+      - "**/*policy*.yml"
+      - "**/*policy*.tf"
+      - "**/*policy*.tofu"
+      - "**/*policies*/**/*.yaml"
+      - "**/*policies*/**/*.yml"
+      - "**/*gatekeeper*/**/*.yaml"
+      - "**/*gatekeeper*/**/*.yml"
+      - "**/*kyverno*/**/*.yaml"
+      - "**/*kyverno*/**/*.yml"
+      - "**/*constraint*.yaml"
+      - "**/*constraint*.yml"
+      - "**/*quota*.yaml"
+      - "**/*quota*.yml"
+      - "**/*limitrange*.yaml"
+      - "**/*limitrange*.yml"
+      - "**/config-sync/**/*.yaml"
+      - "**/config-sync/**/*.yml"
 scope:
   default: fleet
   allow_override: true

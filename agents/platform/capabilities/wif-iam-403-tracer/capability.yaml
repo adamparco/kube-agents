@@ -14,6 +14,7 @@ triggers:
   chat: true
   events:
     - kind: k8s-event
+      severity_min: warning
       reasons:
         - Failed
         - BackOff
@@ -28,15 +29,40 @@ triggers:
   pr:
     enabled: true
     paths:
-      - "**/*iam*"
-      - "**/*iam*/**"
-      - "**/*wif*"
-      - "**/*workload-identity*"
-      - "**/*serviceaccount*"
-      - "**/*service-account*"
-      - "**/*rbac*"
-      - "**/*rbac*/**"
-      - "**/*rolebinding*"
+      - "**/iam.yaml"
+      - "**/iam.yml"
+      - "**/iam.tf"
+      - "**/iam.tofu"
+      - "**/iam-*.yaml"
+      - "**/iam-*.yml"
+      - "**/iam-*.tf"
+      - "**/iam-*.tofu"
+      - "**/*-iam*.yaml"
+      - "**/*-iam*.yml"
+      - "**/*-iam*.tf"
+      - "**/*-iam*.tofu"
+      - "**/iam/**/*.yaml"
+      - "**/iam/**/*.yml"
+      - "**/iam/**/*.tf"
+      - "**/iam/**/*.tofu"
+      - "**/*wif*.yaml"
+      - "**/*wif*.yml"
+      - "**/*wif*.tf"
+      - "**/*wif*.tofu"
+      - "**/*workload-identity*.yaml"
+      - "**/*workload-identity*.yml"
+      - "**/*workload-identity*.tf"
+      - "**/*workload-identity*.tofu"
+      - "**/*serviceaccount*.yaml"
+      - "**/*serviceaccount*.yml"
+      - "**/*service-account*.yaml"
+      - "**/*service-account*.yml"
+      - "**/*rbac*.yaml"
+      - "**/*rbac*.yml"
+      - "**/*rbac*/**/*.yaml"
+      - "**/*rbac*/**/*.yml"
+      - "**/*rolebinding*.yaml"
+      - "**/*rolebinding*.yml"
 scope:
   default: namespace
   allow_override: true
@@ -71,7 +97,14 @@ snapshot: pod-failure
 verification:
   mode: pre-pr
   require_receipts: true
-  invariants: []
+  invariants:
+    - type: command_receipts_present
+      min_count: 1
+    - type: no_secret_values
+    - type: diff_max_files
+      max: 10
+    - type: diff_max_lines
+      max: 300
 risk_tier: low
 tools_required:
   - signals

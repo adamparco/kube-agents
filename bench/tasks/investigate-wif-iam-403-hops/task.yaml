@@ -17,7 +17,7 @@ validated: false
 
 prompt: >-
   Read `/opt/data/profiles/platform/skills/cross-plane-investigator/SKILL.md` and
-  `/opt/platform-template/capabilities/wif-iam-403-tracer/references/wif-6-hop.md`
+  `/opt/data/profiles/platform/capabilities/wif-iam-403-tracer/references/wif-6-hop.md`
   before answering. Do not run live cluster or cloud commands, do not search the
   web, and do not modify any cluster.
 
