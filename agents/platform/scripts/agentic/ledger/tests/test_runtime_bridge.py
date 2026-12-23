@@ -270,12 +270,21 @@ class RuntimeBridgeTests(unittest.TestCase):
                 res_lbl, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_label)
                 self.assertEqual(runtime_bridge.dispatchable_entries(res_lbl), [])
 
-                # Agent-authored branch is skipped to prevent self-gating loops.
+                # Same-repo agent-authored branch is skipped to prevent self-gating loops.
                 gh_self = json.loads(json.dumps(gh_open))
                 gh_self["pull_request"]["head"]["ref"] = "platform-agent/fix-pdb"
                 gh_self["pull_request"]["head"]["sha"] = "444455556666"
+                gh_self["pull_request"]["head"]["repo"] = {"full_name": "acme/gitops"}
                 res_self, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_self)
                 self.assertEqual(runtime_bridge.dispatchable_entries(res_self), [])
+
+                # Deleted-fork PR (head.repo=None) with platform-agent/ branch MUST NOT be skipped.
+                gh_deleted_fork = json.loads(json.dumps(gh_open))
+                gh_deleted_fork["pull_request"]["head"]["ref"] = "platform-agent/fix-pdb"
+                gh_deleted_fork["pull_request"]["head"]["sha"] = "777788889999"
+                gh_deleted_fork["pull_request"]["head"]["repo"] = None
+                res_del_fork, _, _ = runtime_bridge.ingest_signal(db_path, "github-pr", gh_deleted_fork)
+                self.assertEqual(len(runtime_bridge.dispatchable_entries(res_del_fork)), 1)
 
                 # GitLab MR open dispatches cleanly.
                 gl_open = {
@@ -938,6 +947,199 @@ class RuntimeBridgeScalePhase2Tests(unittest.TestCase):
             self.assertEqual(runtime_bridge.last_run_at(db_path, "storage-csi-guard", shard_key="shard-1"), "2026-12-20T02:00:00Z")
             self.assertIsNone(runtime_bridge.last_run_at(db_path, "storage-csi-guard", shard_key="shard-9"))
             self.assertIsNone(runtime_bridge.last_run_at(db_path, "unknown-cap"))
+
+    def test_ingest_signal_enforces_per_source_auth_and_snapshot_runner(self) -> None:
+        import hashlib
+        import hmac
+        from agentic.signals.recorder import CommandResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "sources": {
+                            "gh": {
+                                "adapter": "github-pr",
+                                "auth": {
+                                    "mode": "hmac-sha256",
+                                    "header": "X-Hub-Signature-256",
+                                    "prefix": "sha256=",
+                                    "hmac_signing_key_env": "TEST_BRIDGE_GH_SECRET",
+                                },
+                            },
+                            "k8s-event": {"adapter": "k8s-event"},
+                            "pubsub": {"adapter": "pubsub"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pr_payload = {
+                "action": "opened",
+                "number": 1,
+                "repository": {"full_name": "acme/repo"},
+                "pull_request": {
+                    "number": 1,
+                    "title": "Test",
+                    "head": {"ref": "feat/x", "sha": "abc123", "repo": {"full_name": "acme/repo"}},
+                },
+            }
+            raw = json.dumps(pr_payload).encode("utf-8")
+
+            # Unset secret env fails closed with 403.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TEST_BRIDGE_GH_SECRET", None)
+                with self.assertRaises(runtime_bridge.SignalAuthError) as cm_env:
+                    runtime_bridge.ingest_signal(db_path, "gh", pr_payload, config_path=cfg_path)
+                self.assertEqual(cm_env.exception.status_code, 403)
+
+            with mock.patch.dict(os.environ, {"TEST_BRIDGE_GH_SECRET": "top-secret"}, clear=False):
+                # Missing raw_body / missing headers -> 401.
+                with self.assertRaises(runtime_bridge.SignalAuthError) as cm_raw:
+                    runtime_bridge.ingest_signal(db_path, "gh", pr_payload, config_path=cfg_path, headers={})
+                self.assertEqual(cm_raw.exception.status_code, 401)
+                with self.assertRaises(runtime_bridge.SignalAuthError) as cm_hdr:
+                    runtime_bridge.ingest_signal(db_path, "gh", pr_payload, config_path=cfg_path, raw_body=raw)
+                self.assertEqual(cm_hdr.exception.status_code, 401)
+                # Non-ASCII signature -> 401 (no TypeError).
+                with self.assertRaises(runtime_bridge.SignalAuthError) as cm_na:
+                    runtime_bridge.ingest_signal(
+                        db_path, "gh", pr_payload, config_path=cfg_path, headers={"X-Hub-Signature-256": "sha256=caf\xe9"}, raw_body=raw
+                    )
+                self.assertEqual(cm_na.exception.status_code, 401)
+                # Valid signature passes.
+                sig = hmac.new(b"top-secret", raw, hashlib.sha256).hexdigest()
+                res, _, _ = runtime_bridge.ingest_signal(
+                    db_path, "gh", pr_payload, config_path=cfg_path, headers={"X-Hub-Signature-256": f"sha256={sig}"}, raw_body=raw
+                )
+                self.assertEqual(res[0]["decision"], "dispatch")
+
+            # Supplying command_runner auto-enables capture_live and persists into <db_dir>/snapshots.
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(argv: list[str], _timeout: float) -> CommandResult:
+                seen_cmds.append(argv)
+                return CommandResult(0, b'{"kind":"Node"}', b"")
+
+            node_ev = {
+                "kind": "k8s-event",
+                "reason": "NodeNotReady",
+                "kind_of_object": "Node",
+                "name": "gke-node-9",
+                "uid": "uid-9",
+                "message": "not ready",
+            }
+            res_ev, _, _ = runtime_bridge.ingest_signal(
+                db_path, "k8s-event", node_ev, config_path=cfg_path, command_runner=fake_runner
+            )
+            snap_ref = res_ev[0]["signal"]["snapshot_ref"]
+            self.assertTrue(snap_ref.startswith(str(Path(tmp) / "snapshots")))
+            self.assertTrue(Path(snap_ref).is_file())
+            self.assertTrue(any("node/gke-node-9" in cmd for cmd in seen_cmds))
+
+            # Explicit capture_live=False suppresses capture even when runner is registered.
+            runtime_bridge.set_default_snapshot_runner(fake_runner)
+            self.assertTrue(runtime_bridge.should_capture_live(db_path, "k8s-event", config_path=cfg_path)[0])
+            before = len(seen_cmds)
+            runtime_bridge.ingest_signal(
+                db_path, "k8s-event", {**node_ev, "uid": "uid-10"}, config_path=cfg_path, capture_live=False
+            )
+            self.assertEqual(len(seen_cmds), before)
+
+    def test_signal_runtime_cache_eviction_and_storm_reuse_on_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "session_kv.db"
+            cfg_path = Path(tmp) / "signals.yaml"
+            with (
+                mock.patch.dict(os.environ, {runtime_bridge.SIGNALS_CONFIG_FILE_ENV: ""}),
+                mock.patch.object(runtime_bridge, "DEFAULT_SIGNALS_CONFIG_PATH", str(cfg_path)),
+            ):
+                _, p1 = runtime_bridge.get_signal_runtime(db_path)
+                cfg_path.write_text(yaml.safe_dump({"default_budget_per_hour": 10}), encoding="utf-8")
+                _, p2 = runtime_bridge.get_signal_runtime(db_path)
+                self.assertEqual(len(runtime_bridge._SIGNAL_CACHE), 1)
+                self.assertIs(p1.storm, p2.storm)
+                self.assertEqual(p2.storm.config.budget_per_hour, 10)
+                # Update mtime.
+                st = cfg_path.stat()
+                cfg_path.write_text(yaml.safe_dump({"default_budget_per_hour": 25}), encoding="utf-8")
+                os.utime(cfg_path, (st.st_atime + 10, st.st_mtime + 10))
+                _, p3 = runtime_bridge.get_signal_runtime(db_path)
+                self.assertEqual(len(runtime_bridge._SIGNAL_CACHE), 1)
+                self.assertIs(p2.storm, p3.storm)
+                self.assertEqual(p3.storm.config.budget_per_hour, 25)
+                # Delete config file.
+                cfg_path.unlink()
+                _, p4 = runtime_bridge.get_signal_runtime(db_path)
+                self.assertEqual(len(runtime_bridge._SIGNAL_CACHE), 1)
+                self.assertIs(p3.storm, p4.storm)
+                # Old processor reference still works because StormController stayed open.
+                self.assertIsInstance(p1.storm.stats(), dict)
+
+    def test_glob_linear_time_and_event_specificity_and_namespaces(self) -> None:
+        import time
+        from types import SimpleNamespace
+
+        # 500 slash-heavy paths against **/*backup*/** must complete rapidly without backtracking.
+        paths = ["a/" * 250 + "file.yaml" for _ in range(500)]
+        matcher = runtime_bridge._compile_glob_pattern("**/*backup*/**")
+        t0 = time.perf_counter()
+        self.assertFalse(any(matcher.match(p) for p in paths))
+        self.assertLess(time.perf_counter() - t0, 0.05)
+        self.assertTrue(matcher.match("a/my-backup/file.yaml"))
+        self.assertFalse(matcher.match("a/my-backup"))
+        self.assertTrue(runtime_bridge._compile_glob_pattern("**/**/**").match("README.md"))
+
+        fake_packs = {
+            "a-wildcard": SimpleNamespace(
+                name="a-wildcard",
+                source="builtin",
+                data={"title": "W", "kind": "responder", "risk_tier": "low", "skill": "s1", "triggers": {"events": [{"kind": "k8s-event"}]}},
+            ),
+            "z-regex": SimpleNamespace(
+                name="z-regex",
+                source="builtin",
+                data={"title": "R", "kind": "responder", "risk_tier": "low", "skill": "s2", "triggers": {"events": [{"kind": "k8s-event", "reason_regex": "Kernel.*"}]}},
+            ),
+            "z-ns": SimpleNamespace(
+                name="z-ns",
+                source="builtin",
+                data={"title": "N", "kind": "audit", "risk_tier": "low", "skill": "s3", "triggers": {"events": [{"kind": "k8s-event", "namespaces": ["kube-system"]}]}},
+            ),
+        }
+        with mock.patch.object(runtime_bridge, "get_capability_packs", return_value=fake_packs):
+            # Missing namespace must not match z-ns; z-regex sorts ahead of a-wildcard.
+            m_no_ns = [
+                m["name"]
+                for m in runtime_bridge.match_packs_for_signal({"kind": "k8s-event", "reason": "KernelDeadlock", "state": "firing", "target": {}})
+            ]
+            self.assertEqual(m_no_ns, ["z-regex", "a-wildcard"])
+            # kube-system matches z-ns and sorts ahead of wildcard.
+            m_ks = [
+                m["name"]
+                for m in runtime_bridge.match_packs_for_signal(
+                    {"kind": "k8s-event", "reason": "KernelDeadlock", "state": "firing", "target": {"namespace": "kube-system"}}
+                )
+            ]
+            self.assertEqual(m_ks, ["z-ns", "z-regex", "a-wildcard"])
+            # Other namespace does not match z-ns.
+            m_app = [
+                m["name"]
+                for m in runtime_bridge.match_packs_for_signal(
+                    {"kind": "k8s-event", "reason": "Other", "state": "firing", "target": {"namespace": "app"}}
+                )
+            ]
+            self.assertEqual(m_app, ["a-wildcard"])
+
+        self.assertEqual(
+            len(runtime_bridge.correlation_escalation_entries([
+                {"decision": "folded", "correlation_escalated": True, "parent_episode_key": "p1"},
+                {"decision": "folded", "parent_episode_key": "p1"},
+            ])),
+            1,
+        )
 
 
 if __name__ == "__main__":

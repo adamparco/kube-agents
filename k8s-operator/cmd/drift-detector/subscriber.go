@@ -158,6 +158,11 @@ const (
 	// which is the same fail-open stance the join takes everywhere else.
 	defaultBatchJoinBudget = 30 * time.Second
 
+	// defaultBatchFlushBudget bounds flushing coalesced bursts after the pull
+	// batch loop exits, derived from the pull loop context so an exhausted
+	// join budget cannot live-lock delivery of buffered groups.
+	defaultBatchFlushBudget = 15 * time.Second
+
 	// batchJoinBudgetCeiling is the largest budget worth accepting. Pub/Sub's
 	// own maximum ackDeadlineSeconds is 600, and a budget at or above the whole
 	// deadline guarantees the redelivery it exists to prevent, so the ceiling
@@ -528,6 +533,9 @@ type subscriber struct {
 	// flushBatch, when set, settles messages for which handle returned
 	// errDeferred after the batch loop exits.
 	flushBatch batchFlusher
+
+	// flushBudget overrides defaultBatchFlushBudget when positive.
+	flushBudget time.Duration
 }
 
 // noPullError is Run's answer when no pull succeeded within the first-pull
@@ -776,7 +784,13 @@ func (s *subscriber) processBatch(ctx context.Context, messages []receivedMessag
 	}
 
 	if s.flushBatch != nil {
-		flushedAck, flushedNack := s.flushBatch(handleCtx, ctx.Err() != nil)
+		flushBudget := s.flushBudget
+		if flushBudget <= 0 {
+			flushBudget = defaultBatchFlushBudget
+		}
+		flushCtx, cancelFlush := context.WithTimeout(ctx, flushBudget)
+		defer cancelFlush()
+		flushedAck, flushedNack := s.flushBatch(flushCtx, ctx.Err() != nil)
 		ackIDs = append(ackIDs, flushedAck...)
 		nackIDs = append(nackIDs, flushedNack...)
 	}

@@ -282,6 +282,10 @@ func TestDispatcher_FillsControllerRefForAnAdmittedPodEvent(t *testing.T) {
 	var payloads []InjectPayload
 	var mu sync.Mutex
 	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "features": []string{}})
+			return
+		}
 		if r.URL.Path == "/sessions" {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(createSessionResponse{SessionID: "sid-" + strconv.Itoa(len(payloads))})

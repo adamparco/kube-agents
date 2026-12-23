@@ -21,6 +21,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestInjectorCreateSession(t *testing.T) {
@@ -381,5 +383,98 @@ func TestSessionBreakerIgnoresAnswersWhileOpen(t *testing.T) {
 	*now = first.Add(time.Second)
 	if held(t, inj) {
 		t.Fatal("breaker still open past its original deadline")
+	}
+}
+
+func TestNodeFromSourceAndSignalSnapshotCapture(t *testing.T) {
+	nodeEv := &corev1.Event{
+		InvolvedObject:    corev1.ObjectReference{Kind: "Node", Name: "gke-pool-node-1"},
+		Source:            corev1.EventSource{Host: "node-controller"},
+		ReportingInstance: "node-controller",
+	}
+	if got := nodeFromSource(nodeEv); got != "gke-pool-node-1" {
+		t.Fatalf("nodeFromSource(Node) = %q, want gke-pool-node-1", got)
+	}
+	podEv := &corev1.Event{
+		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "web-0"},
+		Source:         corev1.EventSource{Host: "gke-pool-node-2"},
+	}
+	if got := nodeFromSource(podEv); got != "gke-pool-node-2" {
+		t.Fatalf("nodeFromSource(Pod) = %q, want gke-pool-node-2", got)
+	}
+
+	var gotSnapshotHeader, gotSnapshotQuery, gotInjectSnapRef string
+	var snapshotCalls int
+	advertise := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			feats := []string{}
+			if advertise {
+				feats = []string{injectFeatureSignalSnapshot}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "features": feats})
+		case "/sessions":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(createSessionResponse{SessionID: "sid-node"})
+		case "/v1/signals/k8s-event":
+			snapshotCalls++
+			gotSnapshotHeader = r.Header.Get(signalSnapshotOnlyHeader)
+			gotSnapshotQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{"snapshot_ref": "/var/lib/kube-agents/session/snapshots/abc123.json"})
+		case "/sessions/sid-node/inject":
+			var env injectMessageRequest
+			_ = json.NewDecoder(r.Body).Decode(&env)
+			var p InjectPayload
+			_ = json.Unmarshal([]byte(env.Message), &p)
+			gotInjectSnapRef = p.SnapshotRef
+			_ = json.NewEncoder(w).Encode(injectResponse{Status: "ok"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Without advertised feature, no /v1/signals/k8s-event POST is sent.
+	injOff, err := newInjector(injectorConfig{daemonURL: srv.URL, bearerToken: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if injOff.SupportsSignalSnapshot(context.Background()) {
+		t.Fatal("SupportsSignalSnapshot = true when feature absent")
+	}
+
+	// With advertised feature, dispatcher captures snapshot and attaches snapshot_ref.
+	advertise = true
+	injOn, err := newInjector(injectorConfig{daemonURL: srv.URL, bearerToken: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := newDedupCache(time.Hour, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disp := newDispatcher(
+		&flags{mode: "per-incident", dedupWindow: time.Hour},
+		newFilter(newFilterConfig([]string{"NodeNotReady"}, nil, nil, filterThresholds{settle: -1})),
+		cache,
+		injOn,
+		newMetrics(),
+	)
+	disp.Dispatch(context.Background(), TriageEvent{
+		Key:          EventKey{UID: "u-n1", Reason: "NodeNotReady"},
+		KindOfObject: "Node",
+		Name:         "gke-pool-node-1",
+		Count:        1,
+		Type:         "Warning",
+	})
+	if snapshotCalls != 1 {
+		t.Fatalf("snapshotCalls = %d, want 1", snapshotCalls)
+	}
+	if gotSnapshotHeader != "true" || gotSnapshotQuery != "snapshot_only=true" {
+		t.Fatalf("snapshot request header=%q query=%q, want true / snapshot_only=true", gotSnapshotHeader, gotSnapshotQuery)
+	}
+	if gotInjectSnapRef != "/var/lib/kube-agents/session/snapshots/abc123.json" {
+		t.Fatalf("inject snapshot_ref = %q, want snapshot path", gotInjectSnapRef)
 	}
 }

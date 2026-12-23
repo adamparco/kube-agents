@@ -6,7 +6,7 @@ import base64
 import binascii
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -39,13 +39,14 @@ from agentic.signals.schema import (
     normalize_timestamp,
     sanitize_text,
     sha256_hex,
+    strip_reserved_labels,
     to_dns_label,
     utc_now_iso,
 )
 
 BUILTIN_ADAPTERS_DIR = Path(__file__).resolve().parent / "adapters"
 YAML_SUFFIX = ".yaml"
-ADAPTER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+ADAPTER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
 INLINE_TEMPLATE_RE = re.compile(r"\{\{([^{}]+)\}\}")
 PATH_SEGMENT_RE = re.compile(
     r"""
@@ -101,13 +102,15 @@ def _adapter_search_dirs(extra_dirs: list[Path] | tuple[Path, ...] | None = None
 def _read_yaml_mapping(path: Path) -> dict[str, Any]:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise AdapterError(f"failed to load adapter {path}: {exc}") from exc
+    except OSError as exc:
+        raise AdapterError(f"failed to read adapter {path.name!r}") from exc
+    except yaml.YAMLError as exc:
+        raise AdapterError(f"failed to parse adapter {path.name!r}: invalid YAML") from exc
     if not isinstance(raw, dict):
-        raise AdapterError(f"adapter {path} must contain a YAML mapping")
+        raise AdapterError(f"adapter {path.name!r} must contain a YAML mapping")
     schema = raw.get("schema")
     if schema is not None and schema != ADAPTER_SCHEMA:
-        raise AdapterError(f"adapter {path} has unsupported schema {schema!r}")
+        raise AdapterError(f"adapter {path.name!r} has unsupported schema")
     return raw
 
 
@@ -139,36 +142,62 @@ def list_adapters(
 def resolve_adapter_path(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+    *,
+    allow_path: bool = False,
 ) -> Path:
-    """Resolve an adapter bare name or explicit file path to its YAML file."""
+    """Resolve an adapter bare name (or explicit file path when allow_path=True)."""
     candidate_text = (name_or_path or "").strip()
     if not candidate_text:
         raise AdapterError("adapter name is required")
-    if "/" in candidate_text or "\\" in candidate_text or candidate_text.endswith(YAML_SUFFIX):
+    is_path_like = (
+        "/" in candidate_text
+        or "\\" in candidate_text
+        or ".." in candidate_text
+        or candidate_text.endswith(YAML_SUFFIX)
+    )
+    if is_path_like:
+        if not allow_path:
+            raise AdapterError("invalid adapter name")
         path = Path(candidate_text)
         if not path.is_file():
-            raise AdapterError(f"adapter file not found: {candidate_text}")
+            raise AdapterError(f"adapter file not found: {path.name!r}")
         return path
     if not ADAPTER_NAME_RE.match(candidate_text):
-        raise AdapterError(f"invalid adapter name: {candidate_text!r}")
+        raise AdapterError("invalid adapter name")
     for directory in _adapter_search_dirs(extra_dirs):
+        if not directory.is_dir():
+            continue
+        root_resolved = directory.resolve()
         path = directory / f"{candidate_text}{YAML_SUFFIX}"
-        if path.is_file():
-            return path
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(root_resolved) and resolved.is_file():
+            return resolved
     raise AdapterError(f"unknown adapter: {candidate_text!r}")
 
 
 def load_adapter(
     name_or_path: str,
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
+    *,
+    allow_path: bool = False,
 ) -> dict[str, Any]:
-    """Load an adapter YAML by bare name or explicit file path."""
-    path = resolve_adapter_path(name_or_path, extra_dirs=extra_dirs)
+    """Load an adapter YAML by bare name (or explicit file path when allow_path=True)."""
+    path = resolve_adapter_path(name_or_path, extra_dirs=extra_dirs, allow_path=allow_path)
     candidate_text = (name_or_path or "").strip()
     spec = _read_yaml_mapping(path)
     default_name = (
         path.stem
-        if ("/" in candidate_text or "\\" in candidate_text or candidate_text.endswith(YAML_SUFFIX))
+        if (
+            allow_path
+            and (
+                "/" in candidate_text
+                or "\\" in candidate_text
+                or candidate_text.endswith(YAML_SUFFIX)
+            )
+        )
         else candidate_text
     )
     spec.setdefault("name", default_name)
@@ -367,6 +396,16 @@ def eval_expr(
         return None
     if not isinstance(expr, dict):
         return expr
+    when_cfg = expr.get("when")
+    if isinstance(when_cfg, dict):
+        cond_val = eval_expr(when_cfg.get("path"), item, root, meta, source)
+        cond_text = "" if cond_val is None else str(cond_val).strip().lower()
+        if "equals" in when_cfg and cond_text != str(when_cfg["equals"]).strip().lower():
+            return None
+        if "in" in when_cfg:
+            allowed_vals = {str(v).strip().lower() for v in (when_cfg.get("in") or ())}
+            if cond_text not in allowed_vals:
+                return None
     if "literal" in expr:
         return expr["literal"]
     if "coalesce" in expr:
@@ -490,9 +529,9 @@ def _decode_base64_json(encoded: str) -> Any:
     if remainder:
         compact += BASE64_PAD_CHAR * (BASE64_PAD_MOD - remainder)
     try:
-        raw_bytes = base64.b64decode(compact, validate=False)
+        raw_bytes = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise AdapterError(f"invalid base64 envelope payload: {exc}") from exc
+        raise AdapterError("invalid base64 envelope payload") from exc
     text = raw_bytes.decode("utf-8", errors="replace")
     try:
         return json.loads(text)
@@ -507,6 +546,7 @@ def _unwrap_envelope(
     meta: dict[str, Any],
     extra_dirs: list[Path] | tuple[Path, ...] | None,
     adapter_loader: Callable[[str], dict[str, Any]] | None = None,
+    allowed_delegates: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], Any, dict[str, Any], str]:
     envelope = adapter.get("envelope")
     if not isinstance(envelope, dict) or not envelope.get("unwrap_base64_json"):
@@ -529,12 +569,20 @@ def _unwrap_envelope(
         if isinstance(raw_delegate, str) and raw_delegate.strip():
             delegate_name = raw_delegate.strip()
     outer_name = str(adapter.get("name", ""))
-    fetch = adapter_loader or (lambda name: load_adapter(name, extra_dirs=extra_dirs))
+    fetch = adapter_loader or (
+        lambda name: load_adapter(name, extra_dirs=extra_dirs, allow_path=False)
+    )
     if delegate_name:
+        if not ADAPTER_NAME_RE.match(delegate_name):
+            raise AdapterError("invalid delegated adapter name")
+        if allowed_delegates is not None and delegate_name not in allowed_delegates:
+            raise AdapterError(f"delegated adapter is not allowed: {delegate_name!r}")
         inner_adapter = fetch(delegate_name)
         new_meta["envelope_adapter"] = outer_name
         return inner_adapter, inner_payload, new_meta, str(inner_adapter.get("name", delegate_name))
-    fallback_name = str(envelope.get("fallback_adapter", "generic"))
+    fallback_name = str(envelope.get("fallback_adapter", "generic")).strip()
+    if not ADAPTER_NAME_RE.match(fallback_name):
+        raise AdapterError("invalid fallback adapter name")
     inner_adapter = fetch(fallback_name)
     new_meta["envelope_adapter"] = outer_name
     return inner_adapter, inner_payload, new_meta, outer_name
@@ -568,6 +616,7 @@ def _normalize_single(
             clean_k = sanitize_text(attr_k, MAX_LABEL_KEY_LEN)
             if clean_k and clean_k not in labels:
                 labels[clean_k] = sanitize_text(attr_v, MAX_LABEL_VALUE_LEN)
+    labels = strip_reserved_labels(labels)
 
     # Expose parsed labels/annotations inside $meta so severity/state/target can reference kv tags.
     enriched_meta = dict(meta)
@@ -729,15 +778,17 @@ def _group_signals(
     return [primary]
 
 
-def _effective_max_items(configured: int, override: int | None) -> int:
-    if override is not None:
-        val = int(override)
-        if val < 1:
-            raise AdapterError("max_items must be at least 1")
-        return min(val, MAX_FAN_OUT_ITEMS_CEILING)
-    if configured <= 0:
-        return configured
-    return min(int(configured), MAX_FAN_OUT_ITEMS_CEILING)
+def _effective_max_items(configured: Any, override: int | None) -> int:
+    raw = configured if override is None else override
+    if isinstance(raw, bool):
+        raise AdapterError("max_items must be an integer >= 1")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise AdapterError("max_items must be an integer >= 1") from exc
+    if val < 1:
+        raise AdapterError("max_items must be at least 1")
+    return min(val, MAX_FAN_OUT_ITEMS_CEILING)
 
 
 def normalize_payload_with_meta(
@@ -750,6 +801,7 @@ def normalize_payload_with_meta(
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
     max_items: int | None = None,
     adapter_loader: Callable[[str], dict[str, Any]] | None = None,
+    allowed_delegates: Collection[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Normalize a raw JSON payload and return (signals, {'dropped_count': ...})."""
     if not isinstance(payload, (dict, list)):
@@ -771,7 +823,12 @@ def normalize_payload_with_meta(
             meta,
             extra_dirs,
             adapter_loader=adapter_loader,
+            allowed_delegates=allowed_delegates,
         )
+    else:
+        envelope = active_adapter.get("envelope")
+        if isinstance(envelope, dict) and envelope.get("unwrap_base64_json"):
+            raise AdapterError("envelope nesting depth exceeded")
     if not isinstance(active_payload, (dict, list)):
         raise AdapterError("unwrapped signal payload must be a JSON object or array")
 
@@ -781,18 +838,14 @@ def normalize_payload_with_meta(
         if mode not in VALID_FAN_OUT_MODES:
             raise AdapterError(f"unsupported fan_out mode: {mode!r}")
         limit = _effective_max_items(
-            int(fan_out.get("max_items", DEFAULT_MAX_FAN_OUT_ITEMS)), max_items
+            fan_out.get("max_items", DEFAULT_MAX_FAN_OUT_ITEMS), max_items
         )
         raw_items = extract_path(
             str(fan_out["path"]), active_payload, active_payload, meta, clean_source
         )
         if isinstance(raw_items, list) and raw_items:
-            if limit > 0:
-                sliced = raw_items[:limit]
-                dropped_count = max(0, len(raw_items) - limit)
-            else:
-                sliced = raw_items
-                dropped_count = 0
+            sliced = raw_items[:limit]
+            dropped_count = max(0, len(raw_items) - limit)
             signals = [
                 _normalize_single(
                     active_adapter,
@@ -831,8 +884,8 @@ def normalize_payload_with_meta(
 
     if isinstance(active_payload, list):
         limit = _effective_max_items(DEFAULT_MAX_FAN_OUT_ITEMS, max_items)
-        sliced = active_payload[:limit] if limit > 0 else active_payload
-        dropped_count = max(0, len(active_payload) - limit) if limit > 0 else 0
+        sliced = active_payload[:limit]
+        dropped_count = max(0, len(active_payload) - limit)
         return (
             [
                 _normalize_single(
@@ -877,6 +930,7 @@ def normalize_payload(
     extra_dirs: list[Path] | tuple[Path, ...] | None = None,
     max_items: int | None = None,
     adapter_loader: Callable[[str], dict[str, Any]] | None = None,
+    allowed_delegates: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Normalize a raw JSON payload into one or more kube-agents.signal/v1 dicts."""
     signals, _ = normalize_payload_with_meta(
@@ -888,6 +942,7 @@ def normalize_payload(
         extra_dirs=extra_dirs,
         max_items=max_items,
         adapter_loader=adapter_loader,
+        allowed_delegates=allowed_delegates,
     )
     return signals
 
@@ -909,9 +964,11 @@ def select_snapshot_spec(adapter: dict[str, Any], signal: dict[str, Any]) -> str
                 return spec_name
             if "regex" in rule and re.search(str(rule["regex"]), text):
                 return spec_name
-    configured = str(adapter.get("default_snapshot_spec", "")).strip()
-    if configured:
-        return configured
+    if "default_snapshot_spec" in adapter:
+        raw_default = adapter.get("default_snapshot_spec")
+        if raw_default is not None:
+            configured = str(raw_default).strip()
+            return configured
     if signal.get("kind") == KIND_DRIFT:
         return DRIFT_SNAPSHOT_SPEC
     target = signal.get("target", {})

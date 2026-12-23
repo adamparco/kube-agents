@@ -10,10 +10,10 @@ import copy
 import functools
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from agentic.capabilities import loader as cap_loader, runner as cap_runner, sch
 from agentic.ledger import aggregator, evidence, refinement, schema as ledger_schema
 from agentic.ledger.store import OutcomeStore
 from agentic.signals.adapters import AdapterError, list_adapters
-from agentic.signals.recorder import list_snapshots
+from agentic.signals.recorder import command_runner_from_sandbox_exec, list_snapshots
 from agentic.signals.schema import (
     DECISION_RATE_LIMITED,
     EMIT_ENVELOPE_DECISIONS,
@@ -33,8 +33,13 @@ from agentic.signals.schema import (
     is_dns_label,
 )
 from agentic.signals.server import (
+    ALLOWED_SIGNAL_AUTH_HEADERS as ALLOWED_SIGNAL_AUTH_HEADERS,
     ServerConfig,
+    SignalAuthError as SignalAuthError,
     SignalProcessor,
+    SourceConfig,
+    allowed_delegates_for_source,
+    enforce_request_auth,
     format_ingest_response,
     load_server_config,
 )
@@ -54,6 +59,7 @@ ISOLATE_DBS_ENV = "AGENTIC_ISOLATE_DBS"
 SESSION_KV_DB_FILENAME = "session_kv.db"
 SIGNALS_DB_FILENAME = "signals_storm.db"
 LEDGER_DB_FILENAME = "outcome_ledger.db"
+DEFAULT_SNAPSHOTS_SUBDIR = "snapshots"
 VALUE_CACHE_TTL_SECONDS = 30.0
 DEFAULT_MAX_PR_MATCHED_PACKS = 20
 DEFAULT_MAX_PR_FILTERED_PACKS = 10
@@ -74,11 +80,32 @@ _PACKS_CACHE: dict[str, dict[str, cap_loader.LoadedPack]] = {}
 _VALUE_SUMMARY_CACHE: dict[tuple[str, int, float], tuple[float, dict[str, Any]]] = {}
 _VALUE_REFINEMENTS_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _VALUE_CACHE_GEN: dict[str, int] = {}
+_DEFAULT_SNAPSHOT_RUNNER: Any = None
+
+
+def set_default_snapshot_runner(command_runner: Any) -> None:
+    """Register the process-wide snapshot command runner (e.g. sandbox_exec.run wrapper)."""
+    global _DEFAULT_SNAPSHOT_RUNNER
+    with _CACHE_LOCK:
+        _DEFAULT_SNAPSHOT_RUNNER = command_runner
+        for _, proc in _SIGNAL_CACHE.values():
+            proc.snapshot_runner = command_runner
+
+
+def get_default_snapshot_runner() -> Any:
+    """Return the currently registered default snapshot command runner, or None."""
+    with _CACHE_LOCK:
+        return _DEFAULT_SNAPSHOT_RUNNER
+
+
+make_sandbox_snapshot_runner = command_runner_from_sandbox_exec
 
 
 def reset_caches() -> None:
     """Clear cached OutcomeStore, SignalProcessor, value, and capability pack caches (for tests)."""
+    global _DEFAULT_SNAPSHOT_RUNNER
     with _CACHE_LOCK:
+        _DEFAULT_SNAPSHOT_RUNNER = None
         for store in _STORE_CACHE.values():
             close_fn = getattr(store, "close", None)
             if callable(close_fn):
@@ -87,8 +114,11 @@ def reset_caches() -> None:
                 except Exception:
                     pass
         _STORE_CACHE.clear()
+        closed_storms: set[int] = set()
         for _, proc in _SIGNAL_CACHE.values():
-            proc.storm.close()
+            if id(proc.storm) not in closed_storms:
+                closed_storms.add(id(proc.storm))
+                proc.storm.close()
         _SIGNAL_CACHE.clear()
         _PACKS_CACHE.clear()
         _VALUE_SUMMARY_CACHE.clear()
@@ -223,6 +253,27 @@ def get_outcome_store(db_path: str | Path) -> OutcomeStore:
         return store
 
 
+def _default_snapshot_dir(resolved_signals_db: Path, config: ServerConfig) -> Path:
+    if config.snapshot_dir and config.snapshot_dir.strip():
+        return Path(config.snapshot_dir)
+    return resolved_signals_db.parent / DEFAULT_SNAPSHOTS_SUBDIR
+
+
+def _effective_capture_live(
+    config: ServerConfig,
+    src_cfg: SourceConfig | None,
+    capture_live: bool | None,
+    effective_runner: Any,
+) -> bool:
+    if capture_live is not None:
+        return bool(capture_live)
+    if src_cfg is not None and src_cfg.capture_live is not None:
+        return bool(src_cfg.capture_live)
+    if config.capture_live_explicit:
+        return bool(config.capture_live)
+    return effective_runner is not None
+
+
 def get_signal_runtime(
     db_path: str | Path,
     config_path: str | Path | None = None,
@@ -267,27 +318,36 @@ def get_signal_runtime(
             platform_namespaces=config.platform_namespaces,
             platform_owners=config.platform_owners,
         )
-        storm = StormController(db_path=resolved_db, config=storm_cfg)
-        _migrate_legacy_signals(base, target)
+        stale_keys = [
+            key
+            for key in _SIGNAL_CACHE
+            if key[0] == resolved_db and key != cache_key
+        ]
+        reused_storm: StormController | None = None
+        for stale in stale_keys:
+            _, old_proc = _SIGNAL_CACHE.pop(stale)
+            if reused_storm is None and not getattr(old_proc.storm, "_closed", False):
+                reused_storm = old_proc.storm
+            elif old_proc.storm is not reused_storm:
+                old_proc.storm.close()
+        if reused_storm is not None:
+            reused_storm.update_config(storm_cfg)
+            storm = reused_storm
+        else:
+            storm = StormController(db_path=resolved_db, config=storm_cfg)
+            _migrate_legacy_signals(base, target)
         processor = SignalProcessor(
             storm,
             repo_dir=config.repo_dir or None,
             routing_config=config.routing,
-            snapshot_dir=config.snapshot_dir or None,
+            snapshot_dir=_default_snapshot_dir(target, config),
             adapters_dirs=adapters_dirs,
             snapshots_dirs=snapshots_dirs,
             default_profile=config.profile,
             default_delivery_mode=config.delivery_mode,
             default_context=config.kube_context,
+            command_runner=_DEFAULT_SNAPSHOT_RUNNER,
         )
-        stale_keys = [
-            key
-            for key in _SIGNAL_CACHE
-            if key[0] == resolved_db and key[1] == cfg_raw and key[2] != cfg_mtime
-        ]
-        for stale in stale_keys:
-            _, old_proc = _SIGNAL_CACHE.pop(stale)
-            old_proc.storm.close()
         _SIGNAL_CACHE[cache_key] = (config, processor)
         return config, processor
 
@@ -297,18 +357,22 @@ def should_capture_live(
     source: str,
     *,
     config_path: str | Path | None = None,
+    command_runner: Any = None,
 ) -> tuple[bool, str, str]:
     """Return (capture_live, adapter_name, kube_context) configured for source."""
     if not is_dns_label(source):
         return False, "", ""
-    config, _ = get_signal_runtime(db_path, config_path=config_path)
+    config, processor = get_signal_runtime(db_path, config_path=config_path)
+    effective_runner = (
+        command_runner if command_runner is not None else processor.snapshot_runner
+    )
     src_cfg = config.sources.get(source)
     if src_cfg is not None:
-        enabled = bool(config.capture_live if src_cfg.capture_live is None else src_cfg.capture_live)
+        enabled = _effective_capture_live(config, src_cfg, None, effective_runner)
         return enabled, src_cfg.adapter, src_cfg.kube_context
     if config.sources:
         return False, "", ""
-    return bool(config.capture_live), source, ""
+    return _effective_capture_live(config, None, None, effective_runner), source, ""
 
 
 def capture_signal_snapshot(
@@ -318,11 +382,15 @@ def capture_signal_snapshot(
     adapter_name: str = "",
     context: str = "",
     config_path: str | Path | None = None,
+    command_runner: Any = None,
 ) -> dict[str, Any] | None:
     """Capture a snapshot for a previously dispatched signal (e.g. from a background task)."""
     _, processor = get_signal_runtime(db_path, config_path=config_path)
     return processor.capture_snapshot_for_signal(
-        signal, adapter_name=adapter_name, context=context
+        signal,
+        adapter_name=adapter_name,
+        context=context,
+        command_runner=command_runner,
     )
 
 
@@ -368,17 +436,22 @@ def ingest_signal(
     config_path: str | Path | None = None,
     capture_live: bool | None = None,
     max_items: int | None = None,
+    headers: Mapping[str, str] | None = None,
+    raw_body: bytes | None = None,
+    command_runner: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], int | None]:
-    """Normalize, storm-control, and format an inbound webhook signal."""
+    """Normalize, authenticate, storm-control, and format an inbound webhook signal."""
     if not is_dns_label(source):
         raise AdapterError(f"invalid signal source name: {source!r}")
     config, processor = get_signal_runtime(db_path, config_path=config_path)
+    effective_runner = (
+        command_runner if command_runner is not None else processor.snapshot_runner
+    )
     src_cfg = config.sources.get(source)
     if src_cfg is not None:
-        effective_capture = (
-            bool(config.capture_live if src_cfg.capture_live is None else src_cfg.capture_live)
-            if capture_live is None
-            else bool(capture_live)
+        enforce_request_auth(src_cfg.auth, headers, raw_body)
+        effective_capture = _effective_capture_live(
+            config, src_cfg, capture_live, effective_runner
         )
         results, dropped_count = processor.process_payload_with_meta(
             adapter_name=src_cfg.adapter,
@@ -392,17 +465,22 @@ def ingest_signal(
             context=src_cfg.kube_context,
             profile=src_cfg.profile,
             delivery_mode=src_cfg.delivery_mode,
+            allowed_delegates=allowed_delegates_for_source(config, src_cfg),
+            command_runner=command_runner,
         )
     else:
         if config.sources:
             raise AdapterError(f"unknown signal source: {source!r}")
-        effective_capture = bool(config.capture_live) if capture_live is None else bool(capture_live)
+        effective_capture = _effective_capture_live(
+            config, None, capture_live, effective_runner
+        )
         results, dropped_count = processor.process_payload_with_meta(
             adapter_name=source,
             source=source,
             payload=payload,
             capture_live=effective_capture,
             max_items=max_items,
+            command_runner=command_runner,
         )
     body = format_ingest_response(results, dropped_count=dropped_count)
     retry_after: int | None = None
@@ -468,33 +546,116 @@ def _pack_summary(pack: cap_loader.LoadedPack) -> dict[str, Any]:
     }
 
 
-@functools.lru_cache(maxsize=512)
-def _compile_glob_pattern(pattern: str) -> re.Pattern[str]:
-    cleaned = pattern.strip().lstrip("/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    parts: list[str] = ["^"]
-    idx = 0
-    length = len(cleaned)
-    while idx < length:
-        if cleaned[idx : idx + 2] == "**":
-            if idx + 2 < length and cleaned[idx + 2] == "/":
-                parts.append("(?:.*/)?")
-                idx += 3
-            else:
-                parts.append(".*")
-                idx += 2
-        elif cleaned[idx] == "*":
-            parts.append("[^/]*")
-            idx += 1
-        elif cleaned[idx] == "?":
-            parts.append("[^/]")
-            idx += 1
+def _match_single_segment(pat: str, text: str) -> bool:
+    """Linear-time two-pointer wildcard matcher for a single path segment (* and ?)."""
+    if pat == "*":
+        return True
+    if "*" not in pat and "?" not in pat:
+        return pat == text
+    if "?" not in pat:
+        if pat.startswith("*") and pat.endswith("*") and pat.count("*") == 2:
+            return pat[1:-1] in text
+        if pat.startswith("*") and pat.count("*") == 1:
+            return text.endswith(pat[1:])
+        if pat.endswith("*") and pat.count("*") == 1:
+            return text.startswith(pat[:-1])
+    pi = ti = 0
+    star_pi = -1
+    star_ti = 0
+    plen, tlen = len(pat), len(text)
+    while ti < tlen:
+        if pi < plen and pat[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif pi < plen and (pat[pi] == "?" or pat[pi] == text[ti]):
+            pi += 1
+            ti += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
         else:
-            parts.append(re.escape(cleaned[idx]))
-            idx += 1
-    parts.append("$")
-    return re.compile("".join(parts))
+            return False
+    while pi < plen and pat[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+class _GlobMatcher:
+    """Non-backtracking segment-level glob matcher compatible with .match(path)."""
+
+    __slots__ = ("_segments", "_match_all", "_substring_dir")
+
+    def __init__(self, pattern: str) -> None:
+        cleaned = pattern.strip().lstrip("/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        raw_parts = [part for part in cleaned.split("/") if part]
+        collapsed: list[str] = []
+        for part in raw_parts:
+            if part == "**" and collapsed and collapsed[-1] == "**":
+                continue
+            collapsed.append(part)
+        # Preserve trailing '/**' semantics (requires at least one child segment).
+        if len(collapsed) >= 2 and collapsed[-1] == "**":
+            collapsed[-1] = "*"
+            collapsed.append("**")
+        self._segments = tuple(collapsed)
+        self._match_all = self._segments == ("**",)
+        self._substring_dir: str | None = None
+        if (
+            len(raw_parts) == 3
+            and raw_parts[0] == "**"
+            and raw_parts[2] == "**"
+            and len(raw_parts[1]) > 2
+            and raw_parts[1].startswith("*")
+            and raw_parts[1].endswith("*")
+            and raw_parts[1].count("*") == 2
+            and "?" not in raw_parts[1]
+        ):
+            self._substring_dir = raw_parts[1][1:-1]
+
+    def match(self, path: str) -> bool:
+        if not path:
+            return not self._segments
+        if self._match_all:
+            return True
+        if self._substring_dir is not None:
+            slash_idx = path.rfind("/")
+            if slash_idx == -1:
+                return False
+            return self._substring_dir in path[:slash_idx]
+        path_segs = [seg for seg in path.split("/") if seg]
+        if not path_segs:
+            return not self._segments
+        pat_segs = self._segments
+        pi = si = 0
+        star_pi = -1
+        star_si = 0
+        plen, slen = len(pat_segs), len(path_segs)
+        while si < slen:
+            if pi < plen and pat_segs[pi] == "**":
+                star_pi = pi
+                star_si = si
+                pi += 1
+            elif pi < plen and _match_single_segment(pat_segs[pi], path_segs[si]):
+                pi += 1
+                si += 1
+            elif star_pi != -1:
+                pi = star_pi + 1
+                star_si += 1
+                si = star_si
+            else:
+                return False
+        while pi < plen and pat_segs[pi] == "**":
+            pi += 1
+        return pi == plen
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_glob_pattern(pattern: str) -> _GlobMatcher:
+    return _GlobMatcher(pattern)
 
 
 def _normalize_repo_path(raw: str) -> str:
@@ -595,15 +756,39 @@ def match_packs_for_signal(
     except Exception:
         return []
 
+    target = signal.get("target") if isinstance(signal.get("target"), dict) else {}
+    sig_namespace = str(target.get("namespace") or "").strip().lower()
+    filtered_matches: list[dict[str, Any]] = []
+    for item in raw_matches:
+        kept_rules: list[dict[str, Any]] = []
+        for entry in item.get("matched_rules") or []:
+            rule = entry.get("rule") if isinstance(entry, dict) else None
+            rule_dict = rule if isinstance(rule, dict) else {}
+            ns_filter = rule_dict.get("namespaces")
+            if isinstance(ns_filter, (list, tuple, set)):
+                allowed_ns = {str(ns).strip().lower() for ns in ns_filter if str(ns).strip()}
+                if allowed_ns and sig_namespace not in allowed_ns:
+                    continue
+            kept_rules.append(entry)
+        if kept_rules:
+            filtered_item = dict(item)
+            filtered_item["matched_rules"] = kept_rules
+            filtered_matches.append(filtered_item)
+
     def _specificity(item: dict[str, Any]) -> tuple[int, str]:
         rules = [r.get("rule") or {} for r in item.get("matched_rules") or []]
         has_state_or_reason = any(
-            rule.get("reason") or rule.get("reasons") or rule.get("state") for rule in rules
+            rule.get("reason")
+            or rule.get("reasons")
+            or rule.get("reason_regex")
+            or rule.get("namespaces")
+            or rule.get("state")
+            for rule in rules
         )
         return (0 if has_state_or_reason else 1, str(item.get("name") or ""))
 
-    raw_matches.sort(key=_specificity)
-    matched = [_pack_summary(packs[m["name"]]) for m in raw_matches if m.get("name") in packs]
+    filtered_matches.sort(key=_specificity)
+    matched = [_pack_summary(packs[m["name"]]) for m in filtered_matches if m.get("name") in packs]
     cap = DEFAULT_MAX_EVENT_MATCHED_PACKS if max_packs is None else max(1, int(max_packs))
     return matched[:cap]
 
@@ -622,10 +807,19 @@ def dispatchable_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if head_ref.startswith(SELF_BRANCH_PREFIXES):
                 repo = str(labels.get("repo") or "").strip().lower()
                 head_repo = str(labels.get("head_repo") or "").strip().lower()
-                if not head_repo or not repo or head_repo == repo:
+                if head_repo and repo and head_repo == repo:
                     continue
         kept.append(entry)
     return kept
+
+
+def correlation_escalation_entries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return folded entries that crossed a cross-cluster correlation threshold or milestone."""
+    return [
+        entry
+        for entry in results
+        if entry.get("correlation_escalated") and entry.get("parent_episode_key")
+    ]
 
 
 def has_recent_pr_event(
