@@ -12,6 +12,7 @@ from typing import Any
 
 from . import autonomy, gate, killswitch, render
 from .contract import (
+    EXIT_FAIL,
     EXIT_INVALID,
     EXIT_PASS,
     VALID_MODES,
@@ -98,7 +99,14 @@ def _dump_json(payload: Any, *, compact: bool = False) -> str:
     return json.dumps(payload, indent=JSON_INDENT, sort_keys=True)
 
 
+def _validate_max_changed_files(value: int) -> int:
+    if value < 1:
+        raise ValueError("--max-changed-files must be >= 1")
+    return value
+
+
 def _cmd_render(args: argparse.Namespace) -> int:
+    max_files = _validate_max_changed_files(args.max_changed_files)
     result = render.render_changes(
         repo_dir=args.repo,
         base_ref=args.base,
@@ -107,6 +115,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         plan_json=_read_json(args.plan_json),
         provider_schema=_read_json(args.provider_schema),
         no_hooks=args.no_hooks,
+        max_changed_files=max_files,
     )
     compact = bool(args.compact)
     if args.out:
@@ -131,6 +140,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     rendered_data = _read_json(args.rendered)
     if rendered_data is not None and not isinstance(rendered_data, dict):
         raise ValueError("--rendered must be a JSON object")
+    max_files = _validate_max_changed_files(args.max_changed_files)
     result = gate.run_check(
         args.contract,
         repo_dir=args.repo,
@@ -144,12 +154,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
         plan_json=args.plan_json,
         provider_schema=args.provider_schema,
         no_hooks=args.no_hooks,
+        max_changed_files=max_files,
     )
     print(result.to_json(indent=JSON_INDENT))
     return exit_code_for_verdict(result.verdict)
 
 
 def _cmd_preflight(args: argparse.Namespace) -> int:
+    max_files = _validate_max_changed_files(args.max_changed_files)
     result, markdown = gate.run_preflight(
         repo_dir=args.repo,
         base_ref=args.base,
@@ -161,6 +173,7 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         plan_json=args.plan_json,
         provider_schema=args.provider_schema,
         no_hooks=args.no_hooks,
+        max_changed_files=max_files,
     )
     if args.format == FORMAT_JSON:
         print(result.to_json(indent=JSON_INDENT))
@@ -174,7 +187,13 @@ def _cmd_autonomy(args: argparse.Namespace) -> int:
     if action == autonomy.ACTION_STATUS:
         out = autonomy.get_status(scope=args.scope, state_file=args.state_file)
     elif action == autonomy.ACTION_PAUSE:
-        out = autonomy.pause(actor=args.actor, reason=args.reason, scope=args.scope, state_file=args.state_file)
+        out = autonomy.pause(
+            actor=args.actor,
+            reason=args.reason,
+            scope=args.scope,
+            state_file=args.state_file,
+            notify_broker=True,
+        )
     elif action == autonomy.ACTION_RESUME:
         out = autonomy.resume(
             actor=args.actor,
@@ -182,6 +201,7 @@ def _cmd_autonomy(args: argparse.Namespace) -> int:
             scope=args.scope,
             level=args.level,
             state_file=args.state_file,
+            notify_broker=True,
         )
     elif action == autonomy.ACTION_SET:
         if not args.level:
@@ -192,6 +212,7 @@ def _cmd_autonomy(args: argparse.Namespace) -> int:
             reason=args.reason,
             scope=args.scope,
             state_file=args.state_file,
+            notify_broker=True,
         )
     else:
         raise autonomy.AutonomyError(f"unknown autonomy action {action!r}")
@@ -227,6 +248,19 @@ def _cmd_killswitch(args: argparse.Namespace) -> int:
         via_broker=args.via_broker,
     )
     print(json.dumps(out, indent=JSON_INDENT, sort_keys=True))
+    has_errors = bool(out.get("errors"))
+    is_truncated = bool(out.get("truncated")) or any(
+        isinstance(item, dict) and bool(item.get("truncated"))
+        for item in (out.get("results") or {}).values()
+    )
+    broker_unreported = (
+        bool(args.execute)
+        and bool(out.get("via_broker"))
+        and (out.get("autonomy") or {}).get("scope") == autonomy.SCOPE_GLOBAL
+        and (out.get("autonomy") or {}).get("broker_reported") is False
+    )
+    if has_errors or is_truncated or broker_unreported:
+        return EXIT_FAIL
     return EXIT_PASS
 
 
@@ -242,6 +276,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--plan-json", default=None, help="Path to `tofu`/`terraform show -json` output.")
     p_render.add_argument("--provider-schema", default=None, help="Path to `providers schema -json` cache.")
     p_render.add_argument("--no-hooks", action="store_true", help="Pass --no-hooks to `helm template`.")
+    p_render.add_argument(
+        "--max-changed-files",
+        type=int,
+        default=render.DEFAULT_MAX_CHANGED_FILES,
+        help=f"Fail closed when more than this many files changed (default: {render.DEFAULT_MAX_CHANGED_FILES}).",
+    )
     p_render.add_argument("--summary", action="store_true", help="Emit a compact summary omitting raw rendered YAML and full objects.")
     p_render.add_argument("--compact", action="store_true", help="Emit compact single-line JSON without indentation.")
     p_render.add_argument("--out", default=None, help="Write full render JSON to this file and print a summary to stdout.")
@@ -260,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--provider-schema", default=None, help="Path to `providers schema -json` cache.")
     p_check.add_argument("--mode", choices=VALID_MODES, default=None, help="Override verification mode.")
     p_check.add_argument("--no-hooks", action="store_true", help="Pass --no-hooks to `helm template`.")
+    p_check.add_argument(
+        "--max-changed-files",
+        type=int,
+        default=render.DEFAULT_MAX_CHANGED_FILES,
+        help=f"Fail closed when more than this many files changed (default: {render.DEFAULT_MAX_CHANGED_FILES}).",
+    )
     p_check.set_defaults(func=_cmd_check)
 
     p_pre = sub.add_parser("preflight", help="Render, check, and risk-grade a PR range.")
@@ -274,6 +320,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--provider-schema", default=None, help="Path to `providers schema -json` cache.")
     p_pre.add_argument("--format", choices=(FORMAT_MD, FORMAT_JSON), default=FORMAT_MD, help="Output format.")
     p_pre.add_argument("--no-hooks", action="store_true", help="Pass --no-hooks to `helm template`.")
+    p_pre.add_argument(
+        "--max-changed-files",
+        type=int,
+        default=render.DEFAULT_MAX_CHANGED_FILES,
+        help=f"Fail closed when more than this many files changed (default: {render.DEFAULT_MAX_CHANGED_FILES}).",
+    )
     p_pre.set_defaults(func=_cmd_preflight)
 
     p_auto = sub.add_parser("autonomy", help="Inspect or change cross-platform autonomy state.")

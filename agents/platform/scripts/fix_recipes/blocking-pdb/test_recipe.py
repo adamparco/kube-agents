@@ -89,6 +89,26 @@ class BlockingPdbTest(unittest.TestCase):
         self.assertTrue(all(r["passed"] for r in checks.checks(change, {"items": [pdb, dep]})))
         self.assertEqual(checks.checks(change, {"items": []})[0]["status"], "unknown")
 
+        # minAvailable 99% at replicas=2 requires ceil(1.98)=2 pods, blocking all evictions.
+        dep2 = {**dep, "spec": {**dep["spec"], "replicas": 2}}
+        pct_block = SimpleNamespace(name="api-pdb", namespace="shop", values={"spec.minAvailable": "99%"})
+        res_block = {r["name"]: r for r in checks.checks(pct_block, {"items": [pdb, dep2]})}
+        self.assertFalse(res_block[checks.CHECK_ALLOWS]["passed"])
+        pct_ok = SimpleNamespace(name="api-pdb", namespace="shop", values={"spec.minAvailable": "50%"})
+        res_ok = {r["name"]: r for r in checks.checks(pct_ok, {"items": [pdb, dep2]})}
+        self.assertTrue(res_ok[checks.CHECK_ALLOWS]["passed"])
+        # Dual-field PDB with maxUnavailable=1 and minAvailable=100% must fail.
+        dual = SimpleNamespace(
+            name="api-pdb", namespace="shop", values={"spec.maxUnavailable": 1, "spec.minAvailable": "100%"}
+        )
+        res_dual = {r["name"]: r for r in checks.checks(dual, {"items": [pdb, dep]})}
+        self.assertFalse(res_dual[checks.CHECK_ALLOWS]["passed"])
+
+        # Recipe declares health: none (PDB is not a workload) and no fixed applied_value probe.
+        recipe = registry.recipe(fix.KIND)
+        self.assertEqual(recipe.health, "none")
+        self.assertEqual(recipe.applied, "")
+
 
 if __name__ == "__main__":
     unittest.main()

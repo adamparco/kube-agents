@@ -45,7 +45,10 @@ MAX_DETAIL_CHARS = 4000
 DEFAULT_EXCLUDED_SYSTEM_NAMESPACES = ("kube-system",)
 WEBHOOK_KINDS = frozenset({"ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"})
 WEBHOOK_FAILURE_IGNORE = "Ignore"
-NS_NAME_LABEL_KEYS = frozenset({"kubernetes.io/metadata.name", "name"})
+# Only the API-server-enforced metadata.name label is guaranteed present on kube-system.
+NS_NAME_LABEL_KEYS = frozenset({"kubernetes.io/metadata.name"})
+MAX_LIST_UNWRAP_DEPTH = 8
+MAX_LIST_UNWRAP_OBJECTS = 100_000
 POD_BEARING_KINDS = frozenset({
     "Pod",
     "Deployment",
@@ -57,7 +60,20 @@ POD_BEARING_KINDS = frozenset({
     "CronJob",
 })
 WORKLOAD_REPLICA_KINDS = frozenset({"Deployment", "StatefulSet", "ReplicaSet", "ReplicationController"})
-DANGEROUS_CAPABILITIES = frozenset({"ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE", "DAC_OVERRIDE"})
+DANGEROUS_CAPABILITIES = frozenset({
+    "ALL",
+    "SYS_ADMIN",
+    "NET_ADMIN",
+    "SYS_PTRACE",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_BOOT",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "BPF",
+    "PERFMON",
+})
 CONTAINER_LIST_KEYS = ("containers", "initContainers", "ephemeralContainers")
 K8S_OPAQUE_KIND = "Sec" + "ret"
 OPAQUE_DATA_FIELDS = ("data", "stringData")
@@ -133,25 +149,54 @@ def _resolve_path(obj: Any, path: str) -> Any:
     return current
 
 
-def _as_comparable_number(value: Any, *, prefer_memory: bool = False) -> float | None:
+def _strict_eq(left: Any, right: Any) -> bool:
+    """Compare equality without conflating `bool` and `int` (`True == 1`)."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    return bool(left == right)
+
+
+def _as_typed_quantity(value: Any, *, prefer_memory: bool = False) -> tuple[str, float] | None:
+    """Parse a number or Kubernetes quantity into `(unit_kind, normalized_value)`.
+
+    CPU quantities are normalized to whole cores so `"500m"` compares cleanly as
+    `0.5` against plain numeric `1` or `0.5`. Memory quantities are normalized to
+    bytes.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(float(value)) else None
+        num = float(value)
+        if not math.isfinite(num):
+            return None
+        return ("number", num)
     if isinstance(value, str):
-        pct = parse_percent(value)
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        pct = parse_percent(cleaned)
         if pct is not None:
-            return float(pct)
-        if prefer_memory:
-            return parse_memory_bytes(value)
-        mem = parse_memory_bytes(value)
-        if mem is not None and any(ch in value for ch in "KMGTPE"):
-            return mem
-        cpu = parse_cpu_millicores(value)
-        if cpu is not None:
-            return cpu
-        return mem
+            return ("percent", float(pct))
+        if re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", cleaned):
+            num = float(cleaned)
+            return ("number", num) if math.isfinite(num) else None
+        has_mem_suffix = any(ch in cleaned for ch in "kKMGTPE")
+        if prefer_memory or has_mem_suffix:
+            mem = parse_memory_bytes(cleaned)
+            if mem is not None:
+                return ("memory", mem)
+        cpu_m = parse_cpu_millicores(cleaned)
+        if cpu_m is not None:
+            return ("cpu", cpu_m / MILLICORES_PER_CORE)
+        mem = parse_memory_bytes(cleaned)
+        if mem is not None:
+            return ("memory", mem)
     return None
+
+
+def _as_comparable_number(value: Any, *, prefer_memory: bool = False) -> float | None:
+    parsed = _as_typed_quantity(value, prefer_memory=prefer_memory)
+    return None if parsed is None else parsed[1]
 
 
 def _compare_values(actual: Any, op: str, expected: Any, *, path_hint: str = "") -> tuple[bool | None, str]:
@@ -165,21 +210,17 @@ def _compare_values(actual: Any, op: str, expected: Any, *, path_hint: str = "")
     if actual is _MISSING:
         return False, "field missing"
     if op == "==":
-        if isinstance(actual, bool) or isinstance(expected, bool):
-            return (type(actual) is type(expected) and actual == expected), f"{actual!r} == {expected!r}"
-        return actual == expected, f"{actual!r} == {expected!r}"
+        return _strict_eq(actual, expected), f"{actual!r} == {expected!r}"
     if op == "!=":
-        if isinstance(actual, bool) or isinstance(expected, bool):
-            return not (type(actual) is type(expected) and actual == expected), f"{actual!r} != {expected!r}"
-        return actual != expected, f"{actual!r} != {expected!r}"
+        return (not _strict_eq(actual, expected)), f"{actual!r} != {expected!r}"
     if op == "in":
         if not isinstance(expected, (list, tuple, set, frozenset)):
             return None, "`in` requires a list value"
-        return actual in expected, f"{actual!r} in {list(expected)!r}"
+        return any(_strict_eq(actual, item) for item in expected), f"{actual!r} in {list(expected)!r}"
     if op == "not_in":
         if not isinstance(expected, (list, tuple, set, frozenset)):
             return None, "`not_in` requires a list value"
-        return actual not in expected, f"{actual!r} not_in {list(expected)!r}"
+        return (not any(_strict_eq(actual, item) for item in expected)), f"{actual!r} not_in {list(expected)!r}"
     if op == "matches":
         if not isinstance(expected, str) or len(expected) > MAX_REGEX_CHARS:
             return None, "`matches` requires a bounded regex string"
@@ -190,10 +231,14 @@ def _compare_values(actual: Any, op: str, expected: Any, *, path_hint: str = "")
         return bool(pattern.search(str(actual))), f"{actual!r} matches /{expected}/"
     if op in (">", ">=", "<", "<="):
         prefer_memory = "memory" in path_hint.lower()
-        left = _as_comparable_number(actual, prefer_memory=prefer_memory)
-        right = _as_comparable_number(expected, prefer_memory=prefer_memory)
-        if left is None or right is None:
+        left_q = _as_typed_quantity(actual, prefer_memory=prefer_memory)
+        right_q = _as_typed_quantity(expected, prefer_memory=prefer_memory)
+        if left_q is None or right_q is None:
             return None, f"cannot compare non-numeric values {actual!r} and {expected!r}"
+        l_kind, left = left_q
+        r_kind, right = right_q
+        if l_kind != r_kind and l_kind != "number" and r_kind != "number":
+            return None, f"cannot compare incompatible quantities {actual!r} ({l_kind}) and {expected!r} ({r_kind})"
         ops = {
             ">": left > right,
             ">=": left >= right,
@@ -226,7 +271,7 @@ def _filter_objects(objects: Sequence[Mapping[str, Any]], spec: Mapping[str, Any
         if isinstance(where, Mapping):
             ok = True
             for w_path, w_val in where.items():
-                if _resolve_path(obj, str(w_path)) != w_val:
+                if not _strict_eq(_resolve_path(obj, str(w_path)), w_val):
                     ok = False
                     break
             if not ok:
@@ -235,10 +280,53 @@ def _filter_objects(objects: Sequence[Mapping[str, Any]], spec: Mapping[str, Any
     return matched
 
 
+class _MalformedObjectListError(ValueError):
+    """Raised when a Kubernetes `List` or `*List` object has malformed or excessive `items`."""
+
+
+def _unwrap_list_item(
+    obj: Mapping[str, Any],
+    out: list[Mapping[str, Any]],
+    *,
+    depth: int = 0,
+    parent_root: str | None = None,
+) -> None:
+    kind = obj.get("kind")
+    is_generic_list = kind == "List"
+    is_typed_list = isinstance(kind, str) and kind.endswith("List") and "items" in obj
+    if not is_generic_list and not is_typed_list:
+        if len(out) >= MAX_LIST_UNWRAP_OBJECTS:
+            raise _MalformedObjectListError(f"expanded List exceeded {MAX_LIST_UNWRAP_OBJECTS} objects")
+        if parent_root is not None and "_source_root" not in obj:
+            out.append({**obj, "_source_root": parent_root})
+        else:
+            out.append(obj)
+        return
+    if depth >= MAX_LIST_UNWRAP_DEPTH:
+        raise _MalformedObjectListError(f"nested {kind} exceeded max depth {MAX_LIST_UNWRAP_DEPTH}")
+    items = obj.get("items")
+    if not isinstance(items, list):
+        raise _MalformedObjectListError(f"{_object_label(obj)} has malformed non-list `items`")
+    raw_root = obj.get("_source_root")
+    root = str(raw_root) if isinstance(raw_root, str) else parent_root
+    for idx, item in enumerate(items):
+        if len(out) >= MAX_LIST_UNWRAP_OBJECTS:
+            raise _MalformedObjectListError(f"expanded {kind} exceeded {MAX_LIST_UNWRAP_OBJECTS} objects")
+        if not isinstance(item, Mapping):
+            raise _MalformedObjectListError(f"{_object_label(obj)}.items[{idx}] is not a mapping")
+        _unwrap_list_item(item, out, depth=depth + 1, parent_root=root)
+
+
 def _target_objects(rendered: Mapping[str, Any], spec: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     key = "objects_before" if spec.get("target") == "before" else "objects_after"
     raw = rendered.get(key)
-    return [item for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        return []
+    out: list[Mapping[str, Any]] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            _unwrap_list_item(item, out)
+    return out
 
 
 def _pod_spec_of(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -290,13 +378,19 @@ def _selector_matches(selector: Mapping[str, Any], labels: Mapping[str, Any]) ->
             key = str(expr.get("key") or "")
             op = str(expr.get("operator") or "")
             values = expr.get("values") or []
-            if op == "In" and labels.get(key) not in values:
-                return False
-            if op == "NotIn" and labels.get(key) in values:
-                return False
-            if op == "Exists" and key not in labels:
-                return False
-            if op == "DoesNotExist" and key in labels:
+            if op == "In":
+                if labels.get(key) not in values:
+                    return False
+            elif op == "NotIn":
+                if labels.get(key) in values:
+                    return False
+            elif op == "Exists":
+                if key not in labels:
+                    return False
+            elif op == "DoesNotExist":
+                if key in labels:
+                    return False
+            else:
                 return False
     return bool(match_labels or expressions)
 
@@ -611,6 +705,15 @@ def _eval_no_cred_values(
             after_text = str(entry.get("after") or "")
             for label in _scan_text_for_credentials(after_text):
                 findings.append(f"{entry.get('path') or 'manifest'} contains {label}")
+    raw_files = rendered.get("raw_files")
+    if isinstance(raw_files, Mapping):
+        for rel, pair in sorted(raw_files.items()):
+            if not isinstance(pair, Mapping):
+                continue
+            after_text = pair.get("after")
+            if isinstance(after_text, str) and after_text:
+                for label in _scan_text_for_credentials(after_text):
+                    findings.append(f"{rel} contains {label}")
     raw_diff = str(rendered.get("diff") or "")
     added_only = "\n".join(line[1:] for line in raw_diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
     for label in _scan_text_for_credentials(added_only):
@@ -619,7 +722,20 @@ def _eval_no_cred_values(
             findings.append(tag)
     if findings:
         return AssertionResult(name, VERDICT_FAIL, _format_items(sorted(set(findings))))
+    if rendered.get("diff_truncated"):
+        return AssertionResult(name, VERDICT_UNKNOWN, "diff was truncated; cannot verify absence of inline credentials")
     return AssertionResult(name, VERDICT_PASS, "no inline credential values detected")
+
+
+def _normalize_capability(raw: Any) -> str:
+    return str(raw or "").strip().upper().removeprefix("CAP_")
+
+
+def _has_custom_selinux(sec_ctx: Mapping[str, Any]) -> bool:
+    selinux = sec_ctx.get("seLinuxOptions")
+    if not isinstance(selinux, Mapping):
+        return False
+    return any(bool(str(selinux.get(k) or "").strip()) for k in ("type", "user", "role"))
 
 
 def _eval_no_privileged(
@@ -630,7 +746,7 @@ def _eval_no_privileged(
     context: Mapping[str, Any],
 ) -> AssertionResult:
     del receipts, context
-    strict = bool(spec.get("strict", False))
+    strict = bool(spec.get("strict", True))
     violations: list[str] = []
     checked = 0
     for obj in _target_objects(rendered, spec):
@@ -642,6 +758,19 @@ def _eval_no_privileged(
         for host_flag in ("hostNetwork", "hostPID", "hostIPC"):
             if pod_spec.get(host_flag) is True:
                 violations.append(f"{label} sets {host_flag}=true")
+        volumes = pod_spec.get("volumes")
+        if isinstance(volumes, list):
+            for vol in volumes:
+                if isinstance(vol, Mapping) and vol.get("hostPath") is not None:
+                    vname = str(vol.get("name") or "volume")
+                    violations.append(f"{label} mounts hostPath volume {vname}")
+        pod_ctx = pod_spec.get("securityContext")
+        if isinstance(pod_ctx, Mapping):
+            pod_uid = pod_ctx.get("runAsUser")
+            if is_strict_int(pod_uid) and int(pod_uid) == 0:
+                violations.append(f"{label} sets pod securityContext.runAsUser=0")
+            if strict and _has_custom_selinux(pod_ctx):
+                violations.append(f"{label} sets custom pod securityContext.seLinuxOptions")
         for list_key in CONTAINER_LIST_KEYS:
             containers = pod_spec.get(list_key)
             if not isinstance(containers, list):
@@ -655,15 +784,21 @@ def _eval_no_privileged(
                     continue
                 if ctx.get("privileged") is True:
                     violations.append(f"{label}[{cname}] sets privileged=true")
-                if strict and ctx.get("allowPrivilegeEscalation") is True:
-                    violations.append(f"{label}[{cname}] sets allowPrivilegeEscalation=true")
-                if strict and ctx.get("runAsUser") == 0:
-                    violations.append(f"{label}[{cname}] sets runAsUser=0")
+                proc_mount = str(ctx.get("procMount") or "").strip().lower()
+                if proc_mount == "unmasked":
+                    violations.append(f"{label}[{cname}] sets procMount=Unmasked")
                 caps = ctx.get("capabilities")
-                if strict and isinstance(caps, Mapping):
-                    added = [str(c) for c in (caps.get("add") or []) if str(c) in DANGEROUS_CAPABILITIES]
+                if isinstance(caps, Mapping):
+                    added = [str(c) for c in (caps.get("add") or []) if _normalize_capability(c) in DANGEROUS_CAPABILITIES]
                     if added:
                         violations.append(f"{label}[{cname}] adds capabilities {', '.join(added)}")
+                if strict and ctx.get("allowPrivilegeEscalation") is True:
+                    violations.append(f"{label}[{cname}] sets allowPrivilegeEscalation=true")
+                ctr_uid = ctx.get("runAsUser")
+                if strict and is_strict_int(ctr_uid) and int(ctr_uid) == 0:
+                    violations.append(f"{label}[{cname}] sets runAsUser=0")
+                if strict and _has_custom_selinux(ctx):
+                    violations.append(f"{label}[{cname}] sets custom seLinuxOptions")
     if violations:
         return AssertionResult(name, VERDICT_FAIL, _format_items(violations))
     return AssertionResult(name, VERDICT_PASS, f"checked {checked} pod-bearing object(s), none privileged")
@@ -766,7 +901,15 @@ def _eval_memory_headroom(
     context: Mapping[str, Any],
 ) -> AssertionResult:
     del receipts
-    multiplier = float(spec.get("multiplier", DEFAULT_MEMORY_HEADROOM_MULTIPLIER))
+    raw_mult = spec.get("multiplier", DEFAULT_MEMORY_HEADROOM_MULTIPLIER)
+    if isinstance(raw_mult, bool):
+        return AssertionResult(name, VERDICT_UNKNOWN, "memory_headroom multiplier must be a finite positive number")
+    try:
+        multiplier = float(raw_mult)
+    except (TypeError, ValueError):
+        return AssertionResult(name, VERDICT_UNKNOWN, f"unreadable memory_headroom multiplier {raw_mult!r}")
+    if not math.isfinite(multiplier) or multiplier <= 0:
+        return AssertionResult(name, VERDICT_UNKNOWN, f"invalid memory_headroom multiplier {raw_mult!r}")
     resource_field = "limits" if spec.get("field") == "limits" else "requests"
     objs = _filter_objects(_target_objects(rendered, spec), spec)
     failures: list[str] = []
@@ -924,17 +1067,23 @@ def _eval_pdb_allows_disruption(
             if is_strict_int(raw_max):
                 if int(raw_max) < 1:
                     failures.append(f"{label} sets maxUnavailable={raw_max}")
+            else:
+                max_pct = parse_percent(raw_max)
+                if max_pct is None:
+                    unknowns.append(f"{label} has unreadable maxUnavailable={raw_max!r}")
+                elif max_pct == 0:
+                    failures.append(f"{label} sets maxUnavailable={raw_max!r}")
+            if not has_min:
                 continue
-            pct = parse_percent(raw_max)
-            if pct is None:
-                unknowns.append(f"{label} has unreadable maxUnavailable={raw_max!r}")
-                continue
-            if pct == 0:
-                failures.append(f"{label} sets maxUnavailable={raw_max!r}")
-                continue
-            continue
         raw_min = pspec["minAvailable"]
-        pct = parse_percent(raw_min)
+        min_is_int = is_strict_int(raw_min)
+        pct = parse_percent(raw_min) if not min_is_int else None
+        if not min_is_int and pct is None:
+            unknowns.append(f"{label} has unreadable minAvailable={raw_min!r}")
+            continue
+        if min_is_int and int(raw_min) < 0:
+            unknowns.append(f"{label} has negative minAvailable={raw_min}")
+            continue
         if pct == MAX_PERCENT:
             failures.append(f"{label} sets minAvailable=100%")
             continue
@@ -947,21 +1096,18 @@ def _eval_pdb_allows_disruption(
             ctx_by_ns=ctx_by_ns,
             ctx_all=ctx_all,
         )
-        multi = [r for r in matched_replicas if r >= MIN_MULTI_REPLICA]
-        if not multi:
-            if not matched_replicas and (is_strict_int(raw_min) or pct is not None):
-                unknowns.append(f"{label} uses minAvailable={raw_min!r} with no matching workload replicas")
+        if not matched_replicas:
+            unknowns.append(f"{label} uses minAvailable={raw_min!r} with no matching workload replicas")
             continue
-        for rep in multi:
-            if is_strict_int(raw_min):
+        active = [r for r in matched_replicas if r >= 1]
+        for rep in active:
+            if min_is_int:
                 if rep <= int(raw_min):
                     failures.append(f"{label} minAvailable={raw_min} blocks eviction for replicas={rep}")
             elif pct is not None:
                 needed = math.ceil(rep * pct / PERCENT_DIVISOR)
                 if rep - needed < 1:
                     failures.append(f"{label} minAvailable={raw_min!r} blocks eviction for replicas={rep}")
-            else:
-                unknowns.append(f"{label} has unreadable minAvailable={raw_min!r}")
     if failures:
         return AssertionResult(name, VERDICT_FAIL, _format_items(failures))
     if unknowns:
@@ -980,8 +1126,13 @@ def _eval_autopilot_ratio(
     mode = str(spec.get("cluster_mode") or context.get("cluster_mode") or "").strip().lower()
     if context.get("autopilot") is False or mode == CLUSTER_MODE_STANDARD:
         return AssertionResult(name, VERDICT_PASS, "skipped outside Autopilot mode")
-    min_ratio = float(spec.get("min_ratio", AUTOPILOT_MIN_GIB_PER_CORE))
-    max_ratio = float(spec.get("max_ratio", AUTOPILOT_MAX_GIB_PER_CORE))
+    try:
+        min_ratio = float(spec.get("min_ratio", AUTOPILOT_MIN_GIB_PER_CORE))
+        max_ratio = float(spec.get("max_ratio", AUTOPILOT_MAX_GIB_PER_CORE))
+    except (TypeError, ValueError):
+        return AssertionResult(name, VERDICT_UNKNOWN, "autopilot_ratio bounds must be numeric")
+    if not math.isfinite(min_ratio) or not math.isfinite(max_ratio) or min_ratio < 0 or max_ratio <= 0 or min_ratio > max_ratio:
+        return AssertionResult(name, VERDICT_UNKNOWN, f"invalid autopilot_ratio bounds ({min_ratio}, {max_ratio})")
     objs = _filter_objects(_target_objects(rendered, spec), spec)
     failures: list[str] = []
     unknowns: list[str] = []
@@ -1063,7 +1214,10 @@ def evaluate_invariant(
     evaluator = EVALUATORS.get(inv_type)
     if evaluator is None:
         return AssertionResult(name, VERDICT_UNKNOWN, f"unknown invariant type {inv_type!r}")
-    result = evaluator(name, spec, rendered, receipts, ctx)
+    try:
+        result = evaluator(name, spec, rendered, receipts, ctx)
+    except _MalformedObjectListError as exc:
+        result = AssertionResult(name, VERDICT_UNKNOWN, str(exc))
     capped = _cap_detail(result.detail)
     if capped != result.detail:
         return AssertionResult(result.name, result.status, capped)

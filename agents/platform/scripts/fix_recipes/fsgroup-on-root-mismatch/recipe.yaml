@@ -5,11 +5,8 @@ title: Volume fsGroup OnRootMismatch
 dial_environment: dev
 owner: platform
 eval_case: post-merge-fsgroup-on-root-mismatch
-applied: field_equals
-applied_resource: deployments.apps
-applied_noun: deployment
-applied_field: spec.template.spec.securityContext.fsGroupChangePolicy
-applied_value: OnRootMismatch
+# Permits editing either `fsGroupChangePolicy` or `fsGroup` (0 -> non-root GID),
+# so apply confirmation comes from the GitOps reconciler rather than `field_equals`.
 health: restart_flat
 verify: edit-manifest
 edit_api_version: apps/v1

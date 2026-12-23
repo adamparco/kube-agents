@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import subprocess
+import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +28,15 @@ def _extract_poller_source() -> str:
     return "\n".join(ln[indent:] if len(ln) >= indent else ln for ln in lines) + "\n"
 
 
+def _extract_enricher_source() -> str:
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    m = re.search(r'python3 - "\$\{EVENT_PATH\}" "\$\{TMP_EVENT\}" <<\'PY\'\n(.*?)\n\s+PY\b', text, re.DOTALL)
+    assert m is not None, "could not extract python3 changed_files enricher block from workflow"
+    lines = m.group(1).splitlines()
+    indent = min(len(ln) - len(ln.lstrip()) for ln in lines if ln.strip())
+    return "\n".join(ln[indent:] if len(ln) >= indent else ln for ln in lines) + "\n"
+
+
 def _load_helpers(env: dict[str, str] | None = None) -> dict[str, object]:
     src = _extract_poller_source()
     defs_only = src.split("\nwhile True:\n", 1)[0]
@@ -32,7 +45,7 @@ def _load_helpers(env: dict[str, str] | None = None) -> dict[str, object]:
         "PR_NUMBER": "42",
         "HEAD_SHA": "abcdef1234567890",
         "GH_TOKEN": "test-token",
-        "BOT_LOGIN": "",
+        "BOT_LOGIN": "kube-agents[bot]",
         "WAIT_SEC": "0",
         "FAIL_OPEN": "false",
     }
@@ -57,9 +70,46 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
     def test_workflow_is_valid_yaml_and_has_fork_safe_guard(self) -> None:
         data = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
         self.assertEqual(data["name"], "kube-agents PR risk gate")
+        self.assertIn("concurrency", data)
         job = data["jobs"]["kube-agents-preflight"]
+        self.assertIsInstance(job.get("timeout-minutes"), int)
         self.assertIn("head.repo.full_name != github.repository", job["if"])
+        self.assertIn("vars.KUBE_AGENTS_BOT_LOGIN == ''", job["if"])
+        self.assertIn("github.actor != vars.KUBE_AGENTS_BOT_LOGIN", job["if"])
+        self.assertIn("github.event.pull_request.user.login != vars.KUBE_AGENTS_BOT_LOGIN", job["if"])
         self.assertIn("startsWith(github.head_ref, 'platform-agent/')", job["if"])
+        # No step should silently skip when API_URL is unset.
+        for step in job["steps"]:
+            self.assertNotIn("vars.KUBE_AGENTS_API_URL", str(step.get("if", "")))
+        run_script = job["steps"][0]["run"]
+        self.assertNotIn("/tmp/kube-agents-pr-event.json", run_script)
+        self.assertIn("mktemp", run_script)
+
+        # Verify bash preflight respects FAIL_OPEN when API_URL or API_KEY is empty.
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "event.json"
+            ev_path.write_text("{}", encoding="utf-8")
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "API_URL": "https://gate.example.com",
+                "API_KEY": "secret-token",
+                "GITHUB_API_URL": "https://api.github.com",
+                "EVENT_PATH": str(ev_path),
+                "GH_TOKEN": "",
+                "REPO": "org/repo",
+                "PR_NUMBER": "42",
+                "HEAD_SHA": "abcdef1234567890",
+                "BOT_LOGIN": "kube-agents[bot]",
+                "WAIT_SEC": "0",
+                "FAIL_OPEN": "false",
+                "RUNNER_TEMP": tmp,
+            }
+            for missing_key in ("API_URL", "API_KEY"):
+                for fail_open, expected_rc in (("false", 1), ("true", 0)):
+                    with self.subTest(missing=missing_key, fail_open=fail_open):
+                        env = {**base_env, missing_key: "", "FAIL_OPEN": fail_open}
+                        proc = subprocess.run(["bash", "-c", run_script], env=env, capture_output=True, text=True, check=False)
+                        self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
 
     def test_structured_verdict_marker_and_fence_isolation(self) -> None:
         classify = _load_helpers()["classify_verdict"]
@@ -93,6 +143,30 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
         )
         self.assertEqual(classify(spoofed), "FAIL")
 
+        # 4-space indented, tab-indented, blockquoted, multi-line comment wrapped, and line 3+ markers are ignored.
+        self.assertEqual(classify("    <!-- kube-agents-pr-verdict:PASS -->\n- **Verdict:** `FAIL`\n"), "FAIL")
+        self.assertEqual(classify("\t<!-- kube-agents-pr-verdict:PASS -->\n- **Verdict:** `FAIL`\n"), "FAIL")
+        self.assertEqual(classify("> <!-- kube-agents-pr-verdict:PASS -->\n> Verdict: PASS\n"), "UNPARSED")
+        self.assertEqual(
+            classify("<!-- wrapper\n<!-- kube-agents-pr-verdict:PASS -->\n-->\n- **Verdict:** `FAIL`\n"),
+            "FAIL",
+        )
+        self.assertEqual(
+            classify("<!-- kube-agents-pr-gate:abcdef123456 -->\nSummary\n<!-- kube-agents-pr-verdict:PASS -->\n"),
+            "UNPARSED",
+        )
+        # Conflicting top-level markers on lines 1-2 pick strictest (FAIL > PASS).
+        self.assertEqual(
+            classify("<!-- kube-agents-pr-verdict:PASS -->\n<!-- kube-agents-pr-verdict:FAIL -->\n"),
+            "FAIL",
+        )
+        # Gate marker inside fenced block or indented line is rejected.
+        has_marker = _load_helpers()["has_gate_marker"]
+        self.assertFalse(has_marker("```\n<!-- kube-agents-pr-gate:abcdef123456 -->\n```\n"))
+        self.assertFalse(has_marker("    <!-- kube-agents-pr-gate:abcdef123456 -->\n"))
+        self.assertFalse(has_marker("<!-- open\n<!-- kube-agents-pr-gate:abcdef123456 -->\n-->\n"))
+        self.assertTrue(has_marker("<!-- kube-agents-pr-gate:abcdef123456 -->\n<!-- kube-agents-pr-verdict:PASS -->\n"))
+
     def test_fallback_markdown_shapes_from_live_runs_and_fail_closed(self) -> None:
         classify = _load_helpers()["classify_verdict"]
         cases = [
@@ -118,14 +192,14 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(classify(body), expected)
 
-    def _run_poller(self, responses: list[mock.MagicMock], env: dict[str, str] | None = None) -> int:
+    def _run_poller(self, responses: list[object], env: dict[str, str] | None = None) -> int:
         src = _extract_poller_source()
         base_env = {
             "REPO": "org/repo",
             "PR_NUMBER": "42",
             "HEAD_SHA": "abcdef1234567890",
             "GH_TOKEN": "test-token",
-            "BOT_LOGIN": "",
+            "BOT_LOGIN": "kube-agents[bot]",
             "WAIT_SEC": "0",
             "FAIL_OPEN": "false",
         }
@@ -134,6 +208,7 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, base_env, clear=False),
             mock.patch("urllib.request.urlopen", side_effect=responses),
+            mock.patch("time.sleep"),
             self.assertRaises(SystemExit) as ctx,
         ):
             exec(compile(src, str(WORKFLOW_PATH), "exec"), {})  # noqa: S102
@@ -169,10 +244,88 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
         self.assertEqual(self._run_poller([_fake_response(unk)]), 1)
         self.assertEqual(self._run_poller([_fake_response(unk)], {"FAIL_OPEN": "true"}), 0)
 
-        # PASS with matching BOT_LOGIN succeeds.
-        ok = [{"user": bot, "body": f"{marker}\n<!-- kube-agents-pr-verdict:PASS -->"}]
+        # PASS with matching BOT_LOGIN succeeds; wrong bot, non-Bot account, and unset BOT_LOGIN fail closed.
+        ok = [{"id": 10, "user": bot, "body": f"{marker}\n<!-- kube-agents-pr-verdict:PASS -->"}]
         self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": "kube-agents"}), 0)
         self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": "other-bot"}), 1)
+        spoof_user = [{"id": 11, "user": {"login": "kube-agents", "type": "User"}, "body": f"{marker}\n<!-- kube-agents-pr-verdict:PASS -->"}]
+        self.assertEqual(self._run_poller([_fake_response(spoof_user)], {"BOT_LOGIN": "kube-agents"}), 1)
+        self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": ""}), 1)
+        self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": "", "FAIL_OPEN": "true"}), 0)
+
+        # Plaintext http:// Link next header is rejected.
+        http_next = _fake_response(
+            [],
+            link='<http://api.github.com/repos/org/repo/issues/42/comments?page=2>; rel="next"',
+        )
+        self.assertEqual(self._run_poller([http_next, _fake_response(ok)]), 1)
+
+        # GHES GITHUB_API_URL pagination works on matching HTTPS host.
+        ghes_p1 = _fake_response(
+            [],
+            link='<https://ghe.example.test/api/v3/repos/org/repo/issues/42/comments?page=2>; rel="next"',
+        )
+        self.assertEqual(
+            self._run_poller([ghes_p1, _fake_response(ok)], {"GITHUB_API_URL": "https://ghe.example.test/api/v3"}),
+            0,
+        )
+
+        # Latest matching bot comment wins by id even when an earlier comment passed.
+        both = [
+            {"id": 20, "user": bot, "body": f"{marker}\n<!-- kube-agents-pr-verdict:FAIL -->"},
+            {"id": 10, "user": bot, "body": f"{marker}\n<!-- kube-agents-pr-verdict:PASS -->"},
+        ]
+        self.assertEqual(self._run_poller([_fake_response(both)]), 1)
+
+        # Transient 502/429 errors retry with backoff instead of crashing on first error.
+        err_502 = urllib.error.HTTPError("https://api.github.com/x", 502, "Bad Gateway", {}, io.BytesIO(b""))
+        err_429 = urllib.error.HTTPError("https://api.github.com/x", 429, "Too Many", {"Retry-After": "1"}, io.BytesIO(b""))
+        self.assertEqual(self._run_poller([err_502, err_429, _fake_response(ok)]), 0)
+
+    def test_changed_files_enricher_paginates_and_validates_https_link(self) -> None:
+        src = _extract_enricher_source()
+        import sys as _sys
+
+        def _run_enricher(responses: list[object], extra_env: dict[str, str] | None = None) -> dict[str, object]:
+            with tempfile.TemporaryDirectory() as tmp:
+                inp = Path(tmp) / "in.json"
+                outp = Path(tmp) / "out.json"
+                inp.write_text('{"action": "opened"}', encoding="utf-8")
+                env = {
+                    "REPO": "org/repo",
+                    "PR_NUMBER": "7",
+                    "GH_TOKEN": "tok",
+                    "GITHUB_API_URL": "https://api.github.com",
+                    **(extra_env or {}),
+                }
+                with (
+                    mock.patch.dict(os.environ, env, clear=False),
+                    mock.patch.object(_sys, "argv", ["enrich.py", str(inp), str(outp)]),
+                    mock.patch("urllib.request.urlopen", side_effect=responses),
+                    mock.patch("time.sleep"),
+                ):
+                    exec(compile(src, str(WORKFLOW_PATH), "exec"), {})  # noqa: S102
+                return json.loads(outp.read_text(encoding="utf-8"))
+
+        p1 = _fake_response(
+            [{"filename": f"f{i}.yaml"} for i in range(100)],
+            link='<https://api.github.com/repos/org/repo/pulls/7/files?per_page=100&page=2>; rel="next"',
+        )
+        p2 = _fake_response([{"filename": f"f{i}.yaml"} for i in range(100, 125)])
+        ev = _run_enricher([p1, p2])
+        self.assertEqual(len(ev["changed_files"]), 125)
+
+        # Downgraded http:// or off-host next link drops changed_files rather than sending truncated list or leaking token.
+        bad_scheme = _fake_response(
+            [{"filename": "a.yaml"}],
+            link='<http://api.github.com/repos/org/repo/pulls/7/files?page=2>; rel="next"',
+        )
+        self.assertNotIn("changed_files", _run_enricher([bad_scheme]))
+        bad_host = _fake_response(
+            [{"filename": "a.yaml"}],
+            link='<https://evil.example/files?page=2>; rel="next"',
+        )
+        self.assertNotIn("changed_files", _run_enricher([bad_host]))
 
 
 if __name__ == "__main__":

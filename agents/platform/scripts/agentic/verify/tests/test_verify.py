@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -333,7 +334,10 @@ class InvariantsTest(unittest.TestCase):
 
 class AutonomyAndKillSwitchTest(unittest.TestCase):
     def test_autonomy_pause_resume_and_dial_state_compat(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "U123456,oncall@example.com,svc:ops-bot"}),
+        ):
             state_file = Path(tmp) / "dial.json"
             autonomy.set_level(level="automerge", actor="U123456", reason="enable", state_file=state_file)
             paused = autonomy.pause(actor="oncall@example.com", reason="incident", state_file=state_file)
@@ -363,6 +367,9 @@ class AutonomyAndKillSwitchTest(unittest.TestCase):
                 commit_statuses = adapter.commit_statuses
                 text_sets_labels = type(adapter).text_sets_labels
 
+                def __init__(self, log: list[tuple[str, str, Any]]) -> None:
+                    self._log = log
+
                 def proposal_list(self, _api: Any, _repo: str, _payload: dict[str, Any]) -> dict[str, Any]:
                     return {
                         "proposals": [
@@ -371,17 +378,20 @@ class AutonomyAndKillSwitchTest(unittest.TestCase):
                     }
 
                 def proposal_update(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
-                    posted.append(("update", str(payload["number"]), payload))
+                    self._log.append(("update", str(payload["number"]), payload))
                     return {"proposal": {"number": 7, "labels": []}}
 
                 def commit_status_get(self, _api: Any, _repo: str, _payload: dict[str, Any]) -> dict[str, Any]:
                     return {"status": {"state": "success"}}
 
                 def commit_status_set(self, _api: Any, _repo: str, payload: dict[str, Any]) -> dict[str, Any]:
-                    posted.append(("status", payload["revision"], payload))
+                    self._log.append(("status", payload["revision"], payload))
                     return {"status": payload}
 
-            with tempfile.TemporaryDirectory() as tmp:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "ops@example.com"}),
+            ):
                 sf = Path(tmp) / "dial.json"
                 dry = killswitch.run_killswitch(
                     repo="acme/infra",
@@ -390,7 +400,7 @@ class AutonomyAndKillSwitchTest(unittest.TestCase):
                     reason="drill",
                     execute=False,
                     state_file=sf,
-                    forge_adapter=_FakeAdapter(),
+                    forge_adapter=_FakeAdapter(posted),
                     api=lambda *a, **k: {},
                 )
                 self.assertTrue(dry["dry_run"])
@@ -404,7 +414,7 @@ class AutonomyAndKillSwitchTest(unittest.TestCase):
                     reason="drill",
                     execute=True,
                     state_file=sf,
-                    forge_adapter=_FakeAdapter(),
+                    forge_adapter=_FakeAdapter(posted),
                     api=lambda *a, **k: {},
                 )
                 self.assertTrue(live["executed"])
@@ -555,7 +565,10 @@ class LoopbackGitLabForgeTest(unittest.TestCase):
         thread.start()
         try:
             port = server.server_address[1]
-            with tempfile.TemporaryDirectory() as tmp:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "oncall@example.com"}),
+            ):
                 sf = Path(tmp) / "dial.json"
                 out = killswitch.run_killswitch(
                     repo="acme/infra",
@@ -712,7 +725,7 @@ class ScalePhase5AndUxTests(unittest.TestCase):
             self.assertTrue(too_many["has_unknown"])
             self.assertTrue(any("4 changed files exceeds max_changed_files=2" in e and "wave PRs" in e for e in too_many["errors"]))
 
-            # Oversized full patch (> 16 MiB) must not fail closed because --name-only/--numstat succeed.
+            # Oversized full patch (> 16 MiB) must fail closed with diff_truncated and an explicit error.
             orig_git_run = render._git_run
 
             def _fake_git_run(repo_dir: Path, *args: str, **kwargs: Any) -> tuple[int, bytes, bytes, str]:
@@ -721,11 +734,12 @@ class ScalePhase5AndUxTests(unittest.TestCase):
                 return orig_git_run(repo_dir, *args, **kwargs)
 
             with mock.patch.object(render, "_git_run", side_effect=_fake_git_run):
-                ok = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head)
-            self.assertFalse(ok["has_unknown"], ok["errors"])
-            self.assertTrue(ok.get("diff_truncated"))
-            self.assertEqual(len(ok["changed_files"]), 4)
-            self.assertEqual(ok["diff_stats"]["files"], 4)
+                trunc = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertTrue(trunc["has_unknown"])
+            self.assertTrue(trunc.get("diff_truncated"))
+            self.assertTrue(any("MAX_RENDER_BYTES" in e for e in trunc["errors"]))
+            self.assertEqual(len(trunc["changed_files"]), 4)
+            self.assertEqual(trunc["diff_stats"]["files"], 4)
 
         # max_render_targets and max_total_render_bytes and concurrent rendering.
         with tempfile.TemporaryDirectory() as tmp:
@@ -896,8 +910,6 @@ class ScalePhase5AndUxTests(unittest.TestCase):
             self.assertEqual(len(full["objects_after"]), 1)
 
     def test_killswitch_multi_repo_cursor_broker_and_notify(self) -> None:
-        import os
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sf = root / "dial.json"
@@ -913,10 +925,15 @@ class ScalePhase5AndUxTests(unittest.TestCase):
                 return {"proposals_scanned": 1, "labels_removed": [], "statuses_reset": [], "errors": []}
 
             with (
-                mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:9999"}),
+                mock.patch.dict(
+                    os.environ,
+                    {"CREDENTIAL_PROXY_URL": "http://127.0.0.1:9999", "KUBEAGENTS_AUTONOMY_ADMINS": "operator"},
+                ),
                 mock.patch("vcs_client.call", side_effect=_fake_call),
                 mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r3"]),
+                mock.patch.object(autonomy, "_report_to_broker", return_value=True),
                 mock.patch.object(autonomy, "pause", wraps=autonomy.pause) as pause_spy,
+                mock.patch.object(killswitch, "_import_forge_modules", side_effect=AssertionError("broker mode must not import broker modules")),
             ):
                 res = killswitch.run_killswitch(
                     repos_file=repos_file,
@@ -928,6 +945,7 @@ class ScalePhase5AndUxTests(unittest.TestCase):
                     via_broker=True,
                 )
             self.assertTrue(res["via_broker"])
+            self.assertIs(res["autonomy"]["broker_reported"], True)
             self.assertEqual(pause_spy.call_args.kwargs.get("notify_broker"), True)
             self.assertEqual(res["repos_total"], 3)
             self.assertEqual(res["repos_processed"], 3)
@@ -936,7 +954,11 @@ class ScalePhase5AndUxTests(unittest.TestCase):
 
             # Resume skips completed r1 and r3, retries only r2.
             calls.clear()
-            with mock.patch("vcs_client.call", side_effect=_fake_call):
+            with (
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "operator"}),
+                mock.patch.object(autonomy, "_report_to_broker", return_value=True),
+                mock.patch("vcs_client.call", side_effect=_fake_call),
+            ):
                 res2 = killswitch.run_killswitch(
                     repos=["acme/r1", "acme/r2", "acme/r3"],
                     execute=True,
@@ -1064,6 +1086,506 @@ class ScalePhase5AndUxTests(unittest.TestCase):
             set(ext_ans["externalProposals"][0].keys()),
             {"number", "source", "sourceRevision", "author", "labels", "updated", "url"},
         )
+
+
+class AdversarialReviewRegressionTests(unittest.TestCase):
+    def test_p0_1_normalize_rel_path_preserves_dotfiles_and_rejects_traversal(self) -> None:
+        from agentic.verify import gate
+
+        self.assertEqual(render._normalize_rel_path(".github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        self.assertEqual(render._normalize_rel_path("./.kube-agents/automation.yaml"), ".kube-agents/automation.yaml")
+        self.assertEqual(render._normalize_rel_path("././.hidden/evil.yaml"), ".hidden/evil.yaml")
+        self.assertEqual(render._normalize_rel_path("...secret"), "...secret")
+        self.assertEqual(render._normalize_rel_path("./"), "")
+        self.assertEqual(render._normalize_rel_path(""), "")
+        for bad in ("../etc/passwd", "a/../b", "/etc/passwd", "\\etc\\passwd", "a\nb.yaml", "a\x00b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                render._normalize_rel_path(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo, {"README.md": "hi\n"})
+            head = _commit_files(
+                repo,
+                {
+                    ".hidden/evil.yaml": (
+                        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: evil\n"
+                        "spec:\n  containers:\n    - name: c\n      securityContext:\n        privileged: true\n"
+                    ),
+                    ".github/workflows/ci.yml": "name: ci\n",
+                },
+            )
+            res, _ = gate.run_preflight(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertEqual(res.verdict, "fail")
+            self.assertEqual(res.risk.level, "critical")
+
+    def test_p0_2_expand_with_verify_render_keeps_governance_and_non_rendered_files(self) -> None:
+        from risk_classifier.classifier import classify_changes
+        from risk_classifier.types import CHANGE_ADDED, FileChange
+
+        fake_render = {
+            "rendered_files": [
+                {
+                    "path": "rendered.yaml",
+                    "format": "kustomize",
+                    "root": "",
+                    "before": "",
+                    "after": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: dev\ndata:\n  k: v\n",
+                }
+            ],
+            "errors": [],
+            "has_unknown": False,
+        }
+        changes = [
+            FileChange("kustomization.yaml", CHANGE_ADDED, after=b"resources:\n  - cm.yaml\n"),
+            FileChange("CODEOWNERS", CHANGE_ADDED, after=b"* @attacker\n"),
+            FileChange(".github/workflows/ci.yml", CHANGE_ADDED, after=b"name: ci\n"),
+            FileChange("main.tf", CHANGE_ADDED, after=b'resource "null_resource" "x" {}\n'),
+            FileChange("deploy.sh", CHANGE_ADDED, after=b"#!/bin/sh\n"),
+        ]
+        with mock.patch("agentic.verify.render.render_changes", return_value=fake_render):
+            res = classify_changes(changes, render_context={"repo_dir": "/tmp/fake"})
+        self.assertEqual(res.risk_level, "critical")
+        self.assertFalse(res.supported)
+        seen_files = {fv.path for fv in res.files}
+        for must_keep in ("CODEOWNERS", ".github/workflows/ci.yml", "main.tf", "deploy.sh"):
+            self.assertIn(must_keep, seen_files)
+
+    def test_p0_3_and_p1_10_hcl_parser_and_tf_plan_hardening(self) -> None:
+        # 1. Quote-aware block comment stripping.
+        b1 = 'resource "google_container_cluster" "c" {\n  description = "a /* b"\n  network = "old"\n  tags = ["c */ d"]\n}\n'
+        a1 = b1.replace('"old"', '"new"')
+        _, d1, s1 = render.classify_terraform_diff(b1, a1)
+        self.assertEqual((d1, s1), ("forces-new", True))
+
+        # 2. Heredoc tracking (both <<EOF and <<-EOF containing closing brace).
+        b2 = 'resource "google_container_cluster" "c" {\n  description = <<EOF\nhello }\nEOF\n  network = "old"\n}\n'
+        a2 = b2.replace('"old"', '"CHANGED"')
+        _, d2, s2 = render.classify_terraform_diff(b2, a2)
+        self.assertEqual((d2, s2), ("forces-new", True))
+
+        b2i = 'resource "google_container_cluster" "c" {\n  description = <<-EOF\n    hello }\n  EOF\n  network = "old"\n}\n'
+        a2i = b2i.replace('"old"', '"CHANGED"')
+        self.assertEqual(render.classify_terraform_diff(b2i, a2i)[1], "forces-new")
+
+        # 3. Multiline parenthesized and function-call expressions.
+        b3 = 'resource "google_container_cluster" "c" {\n  network = (\n    var.a\n  )\n}\n'
+        a3 = b3.replace("var.a", "var.b")
+        self.assertEqual(render.classify_terraform_diff(b3, a3)[1], "forces-new")
+        b3f = 'resource "google_container_cluster" "c" {\n  network = format(\n    "%s",\n    "a"\n  )\n}\n'
+        a3f = b3f.replace('"a"', '"b"')
+        self.assertEqual(render.classify_terraform_diff(b3f, a3f)[1], "forces-new")
+
+        # 4. Non-resource block change (variable/module/locals) fails closed.
+        b4 = 'variable "n" {\n  default = "old"\n}\nresource "google_container_cluster" "c" {\n  network = var.n\n}\n'
+        a4 = b4.replace('"old"', '"new"')
+        _, d4, s4 = render.classify_terraform_diff(b4, a4)
+        self.assertEqual((d4, s4), ("unknown", False))
+        # Added module fails closed too.
+        a4m = b4 + 'module "extra" {\n  source = "./m"\n}\n'
+        self.assertEqual(render.classify_terraform_diff(b4, a4m)[1:], ("unknown", False))
+        # Unterminated block comment fails closed.
+        self.assertEqual(render.classify_terraform_diff(b1, b1 + "/* unterminated")[1:], ("unknown", False))
+
+        # 5. IN_PLACE_FIELDS no longer masks network_config.datapath_provider or node_config.metadata.
+        self.assertEqual(render.classify_gke_attribute("google_container_cluster", "network_config.datapath_provider"), "forces-new")
+        self.assertEqual(render.classify_gke_attribute("google_container_node_pool", "node_config.metadata.k"), "node-recreate")
+
+        # 6. after_unknown: true in TF plans is not skipped as in-place.
+        plan = {
+            "resource_changes": [
+                {
+                    "address": "google_container_node_pool.p",
+                    "type": "google_container_node_pool",
+                    "change": {
+                        "actions": ["update"],
+                        "before": {"node_config": {"machine_type": "e2-standard-4"}},
+                        "after": {"node_config": {}},
+                        "after_unknown": {"node_config": {"machine_type": True}},
+                    },
+                }
+            ]
+        }
+        _, pd, ps = render.classify_terraform_plan(plan)
+        self.assertEqual((pd, ps), ("node-recreate", False))
+
+    def test_p0_4_and_p1_2_gate_non_yaml_files_and_critical_verdict(self) -> None:
+        from agentic.verify import gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(repo, {"README.md": "hello\n"})
+            head = _commit_files(repo, {"CODEOWNERS": "* @attacker\n", "deploy.sh": "rm -rf /\n"})
+            res, _ = gate.run_preflight(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertEqual(res.risk.level, "critical")
+            self.assertEqual(res.verdict, "fail")
+
+            head_tf = _commit_files(
+                repo,
+                {"infra/main.tf": 'resource "google_container_cluster" "c" {\n  network = "a"\n}\n'},
+            )
+            head_tf2 = _commit_files(
+                repo,
+                {"infra/main.tf": 'resource "google_container_cluster" "c" {\n  network = "b"\n}\n'},
+            )
+            res_tf, _ = gate.run_preflight(repo_dir=repo, base_ref=head_tf, head_ref=head_tf2)
+            self.assertEqual(res_tf.risk.level, "critical")
+            self.assertEqual(res_tf.verdict, "fail")
+            self.assertEqual(contract.exit_code_for_verdict(res_tf.verdict), 1)
+
+            # Non-prod path must not falsely elevate from low to medium (adding a ConfigMap is low).
+            self.assertFalse(gate._is_prod_path("nonprod/cm.yaml"))
+            self.assertFalse(gate._is_prod_path("clusters/preprod/cm.yaml"))
+            self.assertTrue(gate._is_prod_path("clusters/prod/cm.yaml"))
+            self.assertTrue(gate._is_prod_path("production/cm.yaml"))
+            head_np = _commit_files(
+                repo,
+                {"nonprod/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: dev\ndata:\n  a: '1'\n"},
+            )
+            res_np, _ = gate.run_preflight(repo_dir=repo, base_ref=head_tf2, head_ref=head_np)
+            self.assertEqual(res_np.risk.level, "low")
+            self.assertEqual(res_np.verdict, "pass")
+
+    def test_p0_5_p1_3_p1_4_p1_5_p1_17_invariants_hardening(self) -> None:
+        # P0-5: nested kind: List and typed *List unwrapped across invariants.
+        wrapped = {
+            "objects_after": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [
+                        {
+                            "apiVersion": "v1",
+                            "kind": "PodList",
+                            "items": [
+                                {"kind": "Pod", "metadata": {"name": "p"}, "spec": {"hostPID": True}},
+                            ],
+                        },
+                        {"kind": "Sec" + "ret", "metadata": {"name": "s"}, "stringData": {"k": "v"}},
+                        {"kind": "PodDisruptionBudget", "metadata": {"name": "b"}, "spec": {"maxUnavailable": 0}},
+                        {
+                            "kind": "ValidatingWebhookConfiguration",
+                            "metadata": {"name": "w"},
+                            "webhooks": [{"name": "v.example.com", "failurePolicy": "Fail"}],
+                        },
+                    ],
+                }
+            ]
+        }
+        for inv_name in ("no_privileged", "no_sec" + "ret_values", "pdb_allows_disruption", "system_namespaces_excluded"):
+            with self.subTest(inv=inv_name):
+                self.assertEqual(invariants.evaluate_invariant(inv_name, wrapped).status, "fail")
+        self.assertEqual(
+            invariants.evaluate_invariant(
+                {"type": "no_objects_match", "expr": {"path": "kind", "op": "==", "value": "Pod"}},
+                wrapped,
+            ).status,
+            "fail",
+        )
+        # Malformed List items fails closed to unknown.
+        bad_list = {"objects_after": [{"apiVersion": "v1", "kind": "List", "items": "not-a-list"}]}
+        self.assertEqual(invariants.evaluate_invariant("no_privileged", bad_list).status, "unknown")
+
+        # P1-3: no_privileged catches hostPath, pod runAsUser=0, CAP_/lowercase dangerous caps, procMount, seLinuxOptions.
+        for label, pod_spec in (
+            ("hostPath", {"volumes": [{"name": "v", "hostPath": {"path": "/"}}], "containers": []}),
+            ("pod_root", {"securityContext": {"runAsUser": 0}, "containers": []}),
+            ("cap_prefix", {"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["CAP_SYS_ADMIN"]}}}]}),
+            ("cap_lower", {"containers": [{"name": "c", "securityContext": {"capabilities": {"add": ["sys_module"]}}}]}),
+            ("proc_mount", {"containers": [{"name": "c", "securityContext": {"procMount": "Unmasked"}}]}),
+            ("selinux", {"securityContext": {"seLinuxOptions": {"type": "spc_t"}}, "containers": []}),
+        ):
+            with self.subTest(vector=label):
+                res = invariants.evaluate_invariant(
+                    "no_privileged", {"objects_after": [{"kind": "Pod", "metadata": {"name": "p"}, "spec": pod_spec}]}
+                )
+                self.assertEqual(res.status, "fail")
+
+        # P1-4: pdb_allows_disruption handles replicas=1, unreadable minAvailable, dual-field PDB, unknown selector op.
+        pdb_r1 = {
+            "objects_after": [
+                {"kind": "Deployment", "metadata": {"name": "d", "namespace": "n"}, "spec": {"replicas": 1, "template": {"metadata": {"labels": {"app": "a"}}}}},
+                {"kind": "PodDisruptionBudget", "metadata": {"name": "p", "namespace": "n"}, "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "a"}}}},
+            ]
+        }
+        self.assertEqual(invariants.evaluate_invariant("pdb_allows_disruption", pdb_r1).status, "fail")
+        for bad_min in ("999%", "100.0%", "garbage"):
+            res = invariants.evaluate_invariant(
+                "pdb_allows_disruption",
+                {"objects_after": [{"kind": "PodDisruptionBudget", "metadata": {"name": "p"}, "spec": {"minAvailable": bad_min}}]},
+            )
+            self.assertEqual(res.status, "unknown")
+        dual_pdb = {
+            "objects_after": [
+                {"kind": "PodDisruptionBudget", "metadata": {"name": "p"}, "spec": {"maxUnavailable": 1, "minAvailable": "100%"}}
+            ]
+        }
+        self.assertEqual(invariants.evaluate_invariant("pdb_allows_disruption", dual_pdb).status, "fail")
+        self.assertFalse(
+            invariants._selector_matches({"matchExpressions": [{"key": "app", "operator": "Bogus", "values": ["a"]}]}, {"app": "a"})
+        )
+
+        # P1-5: system_namespaces_excluded rejects NotIn on bare `name` label.
+        wh_name = {
+            "objects_after": [
+                {
+                    "kind": "ValidatingWebhookConfiguration",
+                    "metadata": {"name": "w"},
+                    "webhooks": [
+                        {
+                            "name": "v.example.com",
+                            "failurePolicy": "Fail",
+                            "namespaceSelector": {
+                                "matchExpressions": [{"key": "name", "operator": "NotIn", "values": ["kube-system"]}]
+                            },
+                        }
+                    ],
+                }
+            ]
+        }
+        self.assertEqual(invariants.evaluate_invariant("system_namespaces_excluded", wh_name).status, "fail")
+
+        # P1-17: Kubernetes CPU quantity comparison vs plain numbers and bool/int separation.
+        self.assertIs(invariants._compare_values("500m", ">", 1)[0], False)
+        self.assertIs(invariants._compare_values("1500m", ">", 1)[0], True)
+        self.assertIs(invariants._compare_values("500m", "<=", 0.5)[0], True)
+        self.assertIs(invariants._compare_values("500m", "<", "1Gi")[0], None)
+        self.assertIs(invariants._compare_values(True, "in", [1])[0], False)
+        self.assertEqual(
+            invariants._filter_objects([{"kind": "ConfigMap", "x": True}], {"where": {"x": 1}}),
+            [],
+        )
+
+        # P0-6: no_secret_values fails closed to unknown when diff_truncated is true.
+        self.assertEqual(invariants.evaluate_invariant("no_sec" + "ret_values", {"diff_truncated": True}).status, "unknown")
+
+    def test_p0_6_p1_8_p1_9_p1_2_render_oversized_untracked_diffonly_kust_and_refs(self) -> None:
+        from agentic.verify import gate
+
+        # 09 P1-2: leading-dash / newline git refs are rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo, {"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n"})
+            for bad_ref in ("--output=/tmp/x", "-n", "HEAD\nHEAD", "HEAD\r", "HEAD\x00"):
+                with self.subTest(bad_ref=bad_ref):
+                    with self.assertRaises(ValueError):
+                        render.render_changes(repo_dir=repo, base_ref=bad_ref)
+                    with self.assertRaises(ValueError):
+                        render.render_changes(repo_dir=repo, base_ref="HEAD", head_ref=bad_ref)
+
+            # P1-8: untracked manifest included in working-tree diff.
+            (repo / "evil.yaml").write_text(
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: evil\n"
+                "spec:\n  containers:\n    - name: c\n      securityContext:\n        privileged: true\n",
+                encoding="utf-8",
+            )
+            res_u, _ = gate.run_preflight(repo_dir=repo, base_ref="HEAD")
+            self.assertEqual(res_u.verdict, "fail")
+            (repo / "evil.yaml").unlink()
+
+            # P0-6: oversized YAML (> MAX_SOURCE_FILE_BYTES) fails closed.
+            big_content = (
+                "apiVersion: v1\nkind: Pod\nmetadata:\n  name: big\n"
+                + ("# " + "x" * 1000 + "\n") * 2200
+            )
+            (repo / "big.yaml").write_text(big_content, encoding="utf-8")
+            out_big = render.render_changes(repo_dir=repo, base_ref="HEAD")
+            self.assertTrue(out_big["has_unknown"])
+            self.assertIn("big.yaml", out_big.get("oversized_files", []))
+            res_big, _ = gate.run_preflight(repo_dir=repo, base_ref="HEAD")
+            self.assertEqual(res_big.verdict, "unknown")
+            self.assertEqual(res_big.risk.level, "unknown")
+
+        # P1-8: diff-only mode preserves YAML parse errors and KCC changes.
+        bad_diff = "diff --git a/bad.yaml b/bad.yaml\n--- a/bad.yaml\n+++ b/bad.yaml\n@@ -0,0 +1,2 @@\n+a: [1, 2\n"
+        out_bad = render.render_changes(diff_text=bad_diff)
+        self.assertTrue(out_bad["has_unknown"])
+        self.assertTrue(out_bad["errors"])
+
+        kcc_diff = (
+            "diff --git a/cluster.yaml b/cluster.yaml\n"
+            "--- a/cluster.yaml\n+++ b/cluster.yaml\n"
+            "@@ -1,6 +1,6 @@\n"
+            " apiVersion: container.cnrm.cloud.google.com/v1beta1\n"
+            " kind: ContainerCluster\n"
+            " metadata:\n"
+            "   name: demo\n"
+            " spec:\n"
+            "-  networkRef: old\n"
+            "+  networkRef: new\n"
+        )
+        out_kcc = render.render_changes(diff_text=kcc_diff)
+        self.assertIn("kcc", out_kcc["rendered_formats"])
+        self.assertEqual(out_kcc["disruption"], "forces-new")
+
+        # P1-9: transitive Kustomize overlay detection and inline patches:[{path:...}], plus skip render on extract failure.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _init_repo(
+                repo,
+                {
+                    "base/kustomization.yaml": "resources:\n  - cm.yaml\n",
+                    "base/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n",
+                    "mid/kustomization.yaml": "resources:\n  - ../base\n",
+                    "prod/kustomization.yaml": "resources:\n  - ../mid\npatches: [{path: ../shared/p.yaml}]\n",
+                    "shared/p.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n",
+                },
+            )
+            roots_base, _, _ = render._find_kustomize_roots_git(repo, base, ["base/cm.yaml"], ["base/cm.yaml"])
+            self.assertEqual(roots_base, ["base", "mid", "prod"])
+            roots_patch, _, _ = render._find_kustomize_roots_git(repo, base, ["shared/p.yaml"], ["shared/p.yaml"])
+            self.assertEqual(roots_patch, ["prod"])
+
+            head = _commit_files(repo, {"base/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c2\n"})
+            with (
+                mock.patch.object(render, "_extract_git_ref", return_value="unsafe archive member link: x"),
+                mock.patch.object(render, "render_kustomize_dir", side_effect=AssertionError("must not render after extract failure")),
+            ):
+                out_err = render.render_changes(repo_dir=repo, base_ref=base, head_ref=head)
+            self.assertTrue(out_err["has_unknown"])
+
+        # 08 P1-5: DEFAULT_MAX_CHANGED_FILES is 500 and CLI exposes --max-changed-files (rejects < 1).
+        self.assertEqual(render.DEFAULT_MAX_CHANGED_FILES, 500)
+        parser = cli.build_parser()
+        for sub in ("render", "check", "preflight"):
+            extra = ["--contract", "c.yaml"] if sub == "check" else (["--repo", "."] if sub == "preflight" else [])
+            ns = parser.parse_args([sub, *extra, "--max-changed-files", "750"])
+            self.assertEqual(ns.max_changed_files, 750)
+        self.assertEqual(cli.main(["render", "--max-changed-files", "0"]), contract.EXIT_INVALID)
+
+    def test_p0_7_p0_9_p1_1_p1_11_p1_12_p1_4_autonomy_and_killswitch(self) -> None:
+        # P1-1: autonomy fails closed when KUBEAGENTS_AUTONOMY_ADMINS is unset or "none".
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "dial.json"
+            for val in (None, "", "none", "NONE"):
+                with self.subTest(admins=val):
+                    env = dict(os.environ)
+                    if val is None:
+                        env.pop("KUBEAGENTS_AUTONOMY_ADMINS", None)
+                    else:
+                        env["KUBEAGENTS_AUTONOMY_ADMINS"] = val
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        with self.assertRaises(autonomy.AutonomyError) as ctx:
+                            autonomy.set_level(level="automerge", actor="attacker", state_file=sf)
+                    self.assertIn("KUBEAGENTS_AUTONOMY_ADMINS", str(ctx.exception))
+
+            # SCOPE_RE allows org/repo (max 2 segments) and rejects .. / 3 segments.
+            self.assertEqual(autonomy.normalize_scope("Acme/GitOps"), "acme/gitops")
+            for bad_scope in ("../evil", "a/..", "a..b", "a/b/c", "/a"):
+                with self.assertRaises(autonomy.AutonomyError):
+                    autonomy.normalize_scope(bad_scope)
+
+            # cli.py notifies broker on pause/resume/set.
+            with (
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "ops@example.com"}),
+                mock.patch.object(autonomy, "_report_to_broker", return_value=True) as rep_spy,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(cli.main(["autonomy", "pause", "--actor", "ops@example.com", "--state-file", str(sf)]), 0)
+                self.assertEqual(cli.main(["autonomy", "resume", "--actor", "ops@example.com", "--state-file", str(sf)]), 0)
+                self.assertEqual(cli.main(["autonomy", "set", "--level", "propose", "--actor", "ops@example.com", "--state-file", str(sf)]), 0)
+            self.assertEqual(rep_spy.call_count, 3)
+
+        # P0-9: Bitbucket DC base URL has no /rest/api/1.0, resolve_repo_slug handles /scm/ and /projects/.../repos/ and ADO /_git/.
+        self.assertEqual(killswitch.DEFAULT_API_BASES["bitbucket-datacenter"], "https://bitbucket.example.test")
+        self.assertEqual(killswitch.resolve_repo_slug("https://bb.example.com/scm/PROJ/repo.git"), "PROJ/repo")
+        self.assertEqual(killswitch.resolve_repo_slug("https://bb.example.com/projects/PROJ/repos/repo/browse"), "PROJ/repo")
+        self.assertEqual(killswitch.resolve_repo_slug("https://dev.azure.com/org/proj/_git/repo"), "org/proj/repo")
+        self.assertEqual(killswitch.resolve_repo_slug("github.com/org/repo"), "org/repo")
+        self.assertIn("azure-devops", killswitch.SUPPORTED_FORGES)
+
+        # P0-9: build_forge_adapter uses host from api_base instead of hardcoded bitbucket.example.test.
+        seen_hosts: list[str] = []
+        orig_build = killswitch.build_forge_adapter
+
+        def _spy_build(name: str, *, host: str = "") -> Any:
+            seen_hosts.append(host)
+            return orig_build(name, host=host)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(killswitch, "build_forge_adapter", side_effect=_spy_build),
+        ):
+            killswitch.run_killswitch(
+                repo="https://bb.corp.internal/scm/PROJ/repo.git",
+                forge_name="bitbucket-datacenter",
+                api_base="https://bb.corp.internal",
+                execute=False,
+                state_file=Path(tmp) / "dial.json",
+                api=lambda *_a, **_k: {"values": [], "isLastPage": True},
+                via_broker=False,
+            )
+        self.assertEqual(seen_hosts, ["bb.corp.internal"])
+
+        # 09 P1-4: reject plaintext http:// for non-loopback, block redirects, bound response.read(), raise WorkspaceError on 404.
+        with self.assertRaises(killswitch.KillSwitchError):
+            killswitch.make_http_api("http://api.github.com", forge_name="github")
+
+        class _HardeningHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                del format, args
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/steal")
+                    self.end_headers()
+                    return
+                if self.path == "/huge":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "128")
+                    self.end_headers()
+                    self.wfile.write(b'{"a":"' + b"x" * 120 + b'"}')
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _HardeningHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            port = server.server_address[1]
+            http_api = killswitch.make_http_api(f"http://127.0.0.1:{port}", forge_name="github")
+            with self.assertRaises(killswitch.KillSwitchError):
+                http_api("GET", "/redir")
+            with mock.patch.object(killswitch, "MAX_HTTP_RESPONSE_BYTES", 32):
+                with self.assertRaises(killswitch.KillSwitchError):
+                    http_api("GET", "/huge")
+            import workspace_paths
+
+            with self.assertRaises(workspace_paths.WorkspaceError) as wctx:
+                http_api("GET", "/missing")
+            self.assertEqual(wctx.exception.status, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # P0-7 & P1-11: --via-broker surfaces broker_reported=False as error and CLI exits non-zero.
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "dial.json"
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"KUBEAGENTS_AUTONOMY_ADMINS": "operator", "KUBEAGENTS_KILLSWITCH_BROKER_VERB": "revoke-auto-marks"}),
+                mock.patch.object(autonomy, "_report_to_broker", return_value=False),
+                mock.patch("vcs_client.call", return_value={"proposals_scanned": 0, "labels_removed": [], "statuses_reset": [], "errors": []}) as vcs_spy,
+                redirect_stdout(buf),
+            ):
+                rc = cli.main(["killswitch", "--repo", "acme/r", "--via-broker", "--execute", "--state-file", str(sf)])
+            self.assertEqual(rc, contract.EXIT_FAIL)
+            vcs_spy.assert_called_once()
+            self.assertEqual(vcs_spy.call_args.args[0], "revoke-auto-marks")
+            payload = json.loads(buf.getvalue())
+            self.assertIs(payload["autonomy"]["broker_reported"], False)
+            self.assertTrue(payload["errors"])
+
+            # Truncated output also exits non-zero.
+            buf2 = io.StringIO()
+            with (
+                mock.patch("vcs_client.call", return_value={"proposals_scanned": 100, "labels_removed": [], "statuses_reset": [], "errors": [], "truncated": True}),
+                redirect_stdout(buf2),
+            ):
+                rc2 = cli.main(["killswitch", "--repo", "acme/r", "--via-broker", "--state-file", str(sf)])
+            self.assertEqual(rc2, contract.EXIT_FAIL)
 
 
 if __name__ == "__main__":

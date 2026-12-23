@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from agentic.verify.declarative_recipe import (
@@ -48,21 +49,27 @@ def _evaluate(change: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             check_result(CHECK_WORKLOAD, False, "no matching workload found for selector", UNKNOWN),
         ]
     total_replicas = sum(int((w.get("spec") or {}).get("replicas", 1) or 0) for w in workloads)
-    allows = False
-    detail = "no eviction allowance declared"
+    checks_allow: list[bool] = []
+    details: list[str] = []
     if "spec.maxUnavailable" in values:
         mv = values["spec.maxUnavailable"]
-        allows = (is_strict_int(mv) and mv >= 1) or (parse_percent(mv) or 0) >= 1
-        detail = f"maxUnavailable={mv!r}"
-    elif "spec.minAvailable" in values:
+        checks_allow.append((is_strict_int(mv) and mv >= 1) or (parse_percent(mv) or 0) >= 1)
+        details.append(f"maxUnavailable={mv!r}")
+    if "spec.minAvailable" in values:
         mv = values["spec.minAvailable"]
         if is_strict_int(mv):
-            allows = total_replicas > mv
-            detail = f"minAvailable={mv} with replicas={total_replicas}"
+            checks_allow.append(total_replicas > mv)
+            details.append(f"minAvailable={mv} with replicas={total_replicas}")
         else:
             pct = parse_percent(mv)
-            allows = pct is not None and pct < MAX_PERCENT and total_replicas >= MIN_MULTI_REPLICA
-            detail = f"minAvailable={mv!r} with replicas={total_replicas}"
+            if pct is not None and total_replicas >= 1:
+                needed = math.ceil(total_replicas * pct / MAX_PERCENT)
+                checks_allow.append((total_replicas - needed) >= 1)
+            else:
+                checks_allow.append(False)
+            details.append(f"minAvailable={mv!r} with replicas={total_replicas}")
+    allows = bool(checks_allow) and all(checks_allow)
+    detail = "; ".join(details) if details else "no eviction allowance declared"
     settled_results = [rollout_settled(w) for w in workloads]
     healthy = all(ok for ok, _ in settled_results)
     return [

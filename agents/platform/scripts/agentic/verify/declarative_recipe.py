@@ -288,6 +288,13 @@ class DeclarativeEditRecipe:
         try:
             if doc_index is None:
                 doc_index = _find_matching_doc(manifest, self.api_version, self.object_kind, obj_name, namespace)
+            else:
+                if not is_strict_int(doc_index) or doc_index < 0:
+                    return None
+                doc_api = yaml_edit.read_scalar(manifest, doc_index, ["apiVersion"])
+                doc_kind = yaml_edit.read_scalar(manifest, doc_index, ["kind"])
+                if (doc_api, doc_kind) != (self.api_version, self.object_kind):
+                    return None
             if not is_strict_int(doc_index):
                 return None
             updated = manifest

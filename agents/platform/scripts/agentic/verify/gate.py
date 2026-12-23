@@ -68,6 +68,12 @@ STATUS_LABELS = {
 PROD_PATH_MARKERS = ("/prod/", "/production/", "prod/", "production/")
 
 
+def _is_prod_path(path: str) -> bool:
+    """Return True when a repo-relative path contains an exact `prod` or `production` directory segment."""
+    parts = [p for p in str(path).replace("\\", "/").lower().split("/") if p]
+    return any(seg in ("prod", "production") for seg in parts[:-1])
+
+
 def _max_risk(first: str, second: str) -> str:
     return second if RISK_ORDER.get(second, RISK_ORDER[RISK_UNKNOWN]) > RISK_ORDER.get(first, RISK_ORDER[RISK_UNKNOWN]) else first
 
@@ -81,9 +87,12 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
     reasons: list[str] = []
     errors = [str(e) for e in (rendered.get("errors") or [])]
     reasons.extend(errors)
+    oversized_files = {str(p) for p in (rendered.get("oversized_files") or ())}
 
     file_changes: list[FileChange] = []
     seen_paths: set[str] = set()
+    covered_paths: set[str] = set()
+    rendered_pkg_roots: list[tuple[str, str]] = []
     for entry in rendered.get("rendered_files") or []:
         if not isinstance(entry, Mapping):
             continue
@@ -97,36 +106,70 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
             ctype = CHANGE_ADDED
         else:
             ctype = CHANGE_DELETED
+        is_rendered = fmt in (renderer.FORMAT_HELM, renderer.FORMAT_KUSTOMIZE)
+        if is_rendered:
+            if isinstance(entry.get("covered_files"), Sequence) and not isinstance(entry.get("covered_files"), (str, bytes)):
+                covered_paths.update(str(p) for p in entry["covered_files"])
+            else:
+                rendered_pkg_roots.append((fmt, str(entry.get("root") or "")))
         file_changes.append(
             FileChange(
                 path=path,
                 change_type=ctype,
                 before=before_text.encode("utf-8") if before_text else None,
                 after=after_text.encode("utf-8") if after_text else None,
-                rendered=fmt in (renderer.FORMAT_HELM, renderer.FORMAT_KUSTOMIZE),
+                rendered=is_rendered,
             )
         )
         seen_paths.add(path)
 
+    def _is_covered_source(rel_path: str) -> bool:
+        if rel_path in covered_paths:
+            return True
+        return any(renderer._is_rendered_package_input(rel_path, fmt, root) for fmt, root in rendered_pkg_roots)
+
     for rel, pair in sorted((rendered.get("raw_files") or {}).items()):
-        if not isinstance(pair, Mapping) or rel in seen_paths:
+        rel_str = str(rel)
+        if not isinstance(pair, Mapping) or rel_str in seen_paths or _is_covered_source(rel_str):
             continue
-        low = str(rel).lower()
-        if low.endswith(renderer.TF_ALL_SUFFIXES):
-            before_text = pair.get("before")
-            after_text = pair.get("after")
-            ctype = CHANGE_MODIFIED if (before_text is not None and after_text is not None) else (
-                CHANGE_ADDED if after_text is not None else CHANGE_DELETED
+        before_text = pair.get("before")
+        after_text = pair.get("after")
+        is_oversized = rel_str in oversized_files or (before_text is None and after_text is None)
+        if before_text is not None and after_text is not None:
+            ctype = CHANGE_MODIFIED
+        elif after_text is not None:
+            ctype = CHANGE_ADDED
+        elif before_text is not None:
+            ctype = CHANGE_DELETED
+        else:
+            ctype = CHANGE_MODIFIED
+        file_changes.append(
+            FileChange(
+                path=rel_str,
+                change_type=ctype,
+                before=before_text.encode("utf-8") if isinstance(before_text, str) else None,
+                after=after_text.encode("utf-8") if isinstance(after_text, str) else None,
+                oversized=is_oversized,
             )
-            file_changes.append(
-                FileChange(
-                    path=str(rel),
-                    change_type=ctype,
-                    before=before_text.encode("utf-8") if isinstance(before_text, str) else None,
-                    after=after_text.encode("utf-8") if isinstance(after_text, str) else None,
-                )
+        )
+        seen_paths.add(rel_str)
+
+    # Forward any remaining changed files (including non-YAML/non-TF, binary, or skipped files)
+    # so governance files like CODEOWNERS and scripts can never be silently ignored.
+    changed_files = [str(p) for p in (rendered.get("changed_files") or ())]
+    for rel_str in changed_files:
+        if rel_str in seen_paths or _is_covered_source(rel_str):
+            continue
+        file_changes.append(
+            FileChange(
+                path=rel_str,
+                change_type=CHANGE_MODIFIED,
+                before=None,
+                after=None,
+                oversized=(rel_str in oversized_files or bool(rendered.get("diff_truncated"))),
             )
-            seen_paths.add(str(rel))
+        )
+        seen_paths.add(rel_str)
 
     level = RISK_LOW
     supported = not errors and not bool(rendered.get("has_unknown"))
@@ -147,18 +190,19 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
             if isinstance(ch, Mapping):
                 reasons.append(f"{ch.get('resource')}.{ch.get('field')}: {ch.get('disruption')}")
         level = DISRUPTION_TO_RISK.get(disruption, RISK_UNKNOWN)
-    elif rendered.get("has_unknown") or errors:
+    elif rendered.get("has_unknown") or errors or changed_files:
         level = RISK_UNKNOWN
         supported = False
 
-    if repo_dir is not None and any(any(m in str(p).lower() for m in PROD_PATH_MARKERS) for p in (rendered.get("changed_files") or [])):
-        if level == RISK_LOW and rendered.get("changed_files"):
+    if repo_dir is not None and any(_is_prod_path(p) for p in changed_files):
+        if level == RISK_LOW and changed_files:
             level = RISK_MEDIUM
 
     attr_risk = DISRUPTION_TO_RISK.get(disruption, RISK_UNKNOWN)
     if rendered.get("attribute_changes"):
         level = _max_risk(level, attr_risk)
-    if level == RISK_UNKNOWN:
+    if rendered.get("has_unknown") or errors or not supported:
+        level = _max_risk(level, RISK_UNKNOWN)
         supported = False
 
     deduped_reasons = tuple(dict.fromkeys(reasons))[:MAX_REASONS_IN_SUMMARY]
@@ -180,6 +224,8 @@ def _compute_blockers(
             blockers.append(f"assertion failed ({item.name}): {item.detail}")
         elif item.status == VERDICT_UNKNOWN:
             blockers.append(f"assertion unknown ({item.name}): {item.detail}")
+    if risk.level == RISK_CRITICAL:
+        blockers.append("risk level is critical")
     if not risk.supported:
         blockers.append(f"risk is unsupported (level={risk.level})")
     if risk.disruption in (DISRUPTION_NODE_RECREATE, DISRUPTION_FORCES_NEW, DISRUPTION_UNKNOWN):
@@ -221,6 +267,7 @@ def run_check(
     plan_json: Mapping[str, Any] | str | Path | None = None,
     provider_schema: Mapping[str, Any] | str | Path | None = None,
     no_hooks: bool = False,
+    max_changed_files: int = renderer.DEFAULT_MAX_CHANGED_FILES,
 ) -> VerifyResult:
     """Run rendering, invariant evaluation, and risk grading for a contract."""
     norm_contract = normalize_contract(contract) if isinstance(contract, Mapping) else load_contract(contract)
@@ -236,6 +283,7 @@ def run_check(
             plan_json=_load_json_optional(plan_json),
             provider_schema=_load_json_optional(provider_schema),
             no_hooks=no_hooks,
+            max_changed_files=max_changed_files,
         )
     inv_list = list(norm_contract["invariants"])
     if norm_contract.get("require_receipts") and not any(
@@ -247,12 +295,16 @@ def run_check(
 
     assertions = inv_engine.evaluate_all(inv_list, rendered, receipts=receipts, context=ctx)
     rendered_unknown = bool(rendered.get("has_unknown") or rendered.get("errors"))
+    risk = _assess_risk(rendered, repo_dir=repo_dir)
     verdict = compute_verdict(
         assertions,
         allow_empty=bool(norm_contract.get("allow_empty")),
         rendered_unknown=rendered_unknown,
     )
-    risk = _assess_risk(rendered, repo_dir=repo_dir)
+    if risk.level == RISK_CRITICAL or risk.disruption == DISRUPTION_FORCES_NEW:
+        verdict = VERDICT_FAIL
+    elif (not risk.supported or risk.level == RISK_UNKNOWN) and verdict == VERDICT_PASS:
+        verdict = VERDICT_UNKNOWN
     blockers, automerge_eligible = _compute_blockers(assertions, risk, rendered, ctx, norm_contract)
     if verdict != VERDICT_PASS:
         automerge_eligible = False
@@ -447,6 +499,7 @@ def run_preflight(
     plan_json: Mapping[str, Any] | str | Path | None = None,
     provider_schema: Mapping[str, Any] | str | Path | None = None,
     no_hooks: bool = False,
+    max_changed_files: int = renderer.DEFAULT_MAX_CHANGED_FILES,
 ) -> tuple[VerifyResult, str]:
     """Run PR preflight and return `(VerifyResult, markdown_summary)`."""
     effective_contract = contract if contract is not None else default_preflight_contract()
@@ -462,5 +515,6 @@ def run_preflight(
         plan_json=plan_json,
         provider_schema=provider_schema,
         no_hooks=no_hooks,
+        max_changed_files=max_changed_files,
     )
     return result, format_preflight_markdown(result)
