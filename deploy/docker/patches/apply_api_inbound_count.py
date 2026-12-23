@@ -5,12 +5,13 @@ model-run cron jobs once ``status.usage.lastHumanActiveTime`` is old, and that
 field moves only when ``chatMessagesInboundTotal`` does. The chat_metrics
 plugin counts that total on ``pre_gateway_dispatch``, which Hermes runs for a
 platform adapter's events alone: the API server (``/v1/chat/completions``,
-``/v1/responses``, ``/v1/runs``) runs its own turn lifecycle and never fires
-it. So an install driven only through the agent API read as idle from its
-creation, and its scheduled audits hibernated while people used it (#10207).
+``/v1/responses``, ``/v1/runs`` and the Web Console's two session chat
+routes) runs its own turn lifecycle and never fires it. So an install driven
+only through the agent API read as idle from its creation, and its scheduled
+audits hibernated while people used it (#10207).
 
 One anchored insertion in ``gateway/platforms/api_server.py``'s ``connect()``
-wraps each handler of those three routes, and their ``/p/<profile>/`` mirrors,
+wraps each handler of those five routes, and their ``/p/<profile>/`` mirrors,
 as the route table is registered. After the handler answers below 400, the
 wrapper records the turn on chat_metrics' registry under ``api_server``, which
 the plugin labels ``api``. The registry comes from
@@ -19,8 +20,8 @@ puts the plugins directory on ``sys.path``, imports once and logs once at INFO
 when the plugin is missing; any other failure is logged at WARNING. A turn carrying any
 non-empty value of one of three headers is no person's and is not counted:
 ``X-Kube-Agents-Relay`` (the hermes-bridge's relayed turns, a chat message the
-A2A gateway already counted or an inject-door turn the docs keep out, and the
-deploy's connectivity ping), ``X-Kube-Agents-Wake-Turn`` (a Hermes wake
+A2A gateway already counted or an inject-door turn the docs keep out, and
+session-kv's automated triage turns), ``X-Kube-Agents-Wake-Turn`` (a Hermes wake
 self-post) and ``X-Kube-Agents-Eval-Run`` (an eval harness turn). The helper is
 appended to the module; the marker is the trailing comment on the inserted
 line.
@@ -55,8 +56,10 @@ COUNTED_ROUTES = (
     ("POST", "/v1/chat/completions"),
     ("POST", "/v1/responses"),
     ("POST", "/v1/runs"),
-    ("POST", "/api/sessions/{id}/chat"),
-    ("POST", "/api/sessions/{id}/chat/stream"),
+    # Match Hermes' route-table literals, including the parameter name, before
+    # the router substitutes a concrete session ID for the Web Console request.
+    ("POST", "/api/sessions/{session_id}/chat"),
+    ("POST", "/api/sessions/{session_id}/chat/stream"),
 )
 # The first status that is not an answered turn.
 STATUS_CEILING = 400
