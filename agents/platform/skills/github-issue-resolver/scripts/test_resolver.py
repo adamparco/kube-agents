@@ -1277,6 +1277,10 @@ class HandleClaimTest(ResolverTest):
             forge.one("issue-update")["labelsAdd"], [resolver.IN_PROGRESS]
         )
         self.assertEqual(forge.issues["acme/toolkit"][0]["labels"], [resolver.IN_PROGRESS])
+        notice = forge.one("issue-comment")["body"]
+        self.assertIn("reply here", notice)
+        self.assertIn("verify", notice)
+        self.assertNotIn("worklog", notice)
 
     def test_the_claims_own_comment_is_not_printed_as_the_reporters(self):
         """Comments are read before the claim's comment is posted, so it neither
@@ -1292,7 +1296,7 @@ class HandleClaimTest(ResolverTest):
                 self.assertEqual(payload["status"], "CLAIMED")
                 self.assertEqual(len(payload["comments"]), count)
                 self.assertFalse(payload["comments_truncated"])
-                self.assertNotIn("Platform Agent Triaging", json.dumps(payload["comments"]))
+                self.assertNotIn(resolver.CLAIM_NOTICE, json.dumps(payload["comments"]))
 
     def test_an_issue_that_is_not_free_is_not_claimed(self):
         """#10030: closed, already claimed, or skip-labelled issues are refused, with nothing written."""
