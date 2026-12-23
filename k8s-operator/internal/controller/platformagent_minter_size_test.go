@@ -20,13 +20,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"text/template"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -36,9 +39,14 @@ import (
 // the real text so the size it measures is the size an install renders.
 const minterChartTemplatePath = "../../../charts/kube-agents/templates/github-minter.yaml"
 
-// chartMinterDefaultPolicy returns the chart's default.yaml with its two Helm
-// values substituted.
 func chartMinterDefaultPolicy(t *testing.T) string {
+	t.Helper()
+	return chartMinterPolicy(t, "none")
+}
+
+// Render the actual default.yaml block, including Helm whitespace trimming,
+// so the size tests measure the bytes the controller receives.
+func chartMinterPolicy(t *testing.T, status string) string {
 	t.Helper()
 	raw, err := os.ReadFile(minterChartTemplatePath)
 	if err != nil {
@@ -60,14 +68,51 @@ func chartMinterDefaultPolicy(t *testing.T) string {
 		sb.WriteString(strings.TrimPrefix(line, blockIndent))
 		sb.WriteString("\n")
 	}
-	policy := strings.NewReplacer(
-		"{{ $allowedSa }}", "agent@example.iam.gserviceaccount.com",
-		"{{ $repo }}", "gitops",
-	).Replace(sb.String())
+	const inputs = `{{ $allowedSa := "agent@example.iam.gserviceaccount.com" }}{{ $repo := "gitops" }}{{ $status := . }}`
+	tmpl, err := template.New("default.yaml").Funcs(template.FuncMap{"quote": strconv.Quote}).Parse(inputs + sb.String())
+	if err != nil {
+		t.Fatalf("parsing the chart's default.yaml: %v", err)
+	}
+	var out strings.Builder
+	if err := tmpl.Execute(&out, status); err != nil {
+		t.Fatalf("rendering the chart's default.yaml: %v", err)
+	}
+	policy := out.String()
 	if strings.Contains(policy, "{{") {
 		t.Fatalf("the chart's default.yaml carries a template value this test does not substitute:\n%s", policy)
 	}
 	return policy
+}
+
+func TestTheMinterInheritsCommitStatusesOnlyForManagedWrites(t *testing.T) {
+	for _, status := range []string{"none", "read", "write"} {
+		t.Run(status, func(t *testing.T) {
+			policy := chartMinterPolicy(t, status)
+			managed := renderRepoPolicy(policy, []string{"managed"})
+			var doc struct {
+				Scope map[string]struct {
+					Permissions map[string]string `json:"permissions"`
+				} `json:"scope"`
+			}
+			if err := yaml.Unmarshal([]byte(managed), &doc); err != nil {
+				t.Fatal(err)
+			}
+			if len(doc.Scope) != 3 {
+				t.Fatalf("want three managed scopes, got %v", doc.Scope)
+			}
+			for name, scope := range doc.Scope {
+				got, present := scope.Permissions["statuses"]
+				want := name == "platform-agent-scope" && status != "none"
+				if present != want || (want && got != status) {
+					t.Errorf("unexpected commit status permission for %s: %v", name, scope.Permissions)
+				}
+			}
+			read, ok := renderReadOnlyPolicy(policy, []string{"context"})
+			if !ok || strings.Contains(read, "statuses:") || strings.Contains(read, "write") {
+				t.Errorf("expected a contents-only context policy, got %q", read)
+			}
+		})
+	}
 }
 
 // Five hundred managed repositories render under the ConfigMap limit. Each
@@ -77,11 +122,19 @@ func chartMinterDefaultPolicy(t *testing.T) string {
 // onboarded. The quadratic rendering is measured beside the real one so the
 // test is known to fail on it.
 func TestTheMinterConfigMapStaysUnderTheLimitAtFiveHundredRepositories(t *testing.T) {
+	for _, status := range []string{"none", "write"} {
+		t.Run(status, func(t *testing.T) {
+			checkMinterConfigMapSize(t, chartMinterPolicy(t, status))
+		})
+	}
+}
+
+func checkMinterConfigMapSize(t *testing.T, policy string) {
+	t.Helper()
 	const (
 		repositories = 500
 		sizeLimit    = 1 << 20
 	)
-	policy := chartMinterDefaultPolicy(t)
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},

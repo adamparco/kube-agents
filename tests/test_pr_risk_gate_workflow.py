@@ -73,11 +73,9 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
         self.assertIn("concurrency", data)
         job = data["jobs"]["kube-agents-preflight"]
         self.assertIsInstance(job.get("timeout-minutes"), int)
-        self.assertIn("head.repo.full_name != github.repository", job["if"])
-        self.assertIn("vars.KUBE_AGENTS_BOT_LOGIN == ''", job["if"])
-        self.assertIn("github.actor != vars.KUBE_AGENTS_BOT_LOGIN", job["if"])
-        self.assertIn("github.event.pull_request.user.login != vars.KUBE_AGENTS_BOT_LOGIN", job["if"])
-        self.assertIn("startsWith(github.head_ref, 'platform-agent/')", job["if"])
+        # Every PR, including bot-authored and fork PRs, must earn its own result.
+        self.assertNotIn("if", job)
+        self.assertNotIn("github.head_ref", str(job))
         # No step should silently skip when API_URL is unset.
         for step in job["steps"]:
             self.assertNotIn("vars.KUBE_AGENTS_API_URL", str(step.get("if", "")))
@@ -110,6 +108,35 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
                         env = {**base_env, missing_key: "", "FAIL_OPEN": fail_open}
                         proc = subprocess.run(["bash", "-c", run_script], env=env, capture_output=True, text=True, check=False)
                         self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+
+    def test_required_check_cannot_report_success_on_skip_or_notification_only(self) -> None:
+        job = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]["kube-agents-preflight"]
+        self.assertNotIn("if", job, "a skipped required job reports success")
+        self.assertIn("kube-agents-advisory", job["name"])
+        self.assertIn("kube-agents-preflight", job["name"])
+        self.assertIn("KUBE_AGENTS_PR_GATE_FAIL_OPEN", job["name"])
+        self.assertIn("KUBE_AGENTS_PR_GATE_WAIT_SEC", job["name"])
+        # GitHub expressions coerce an absent value to zero in a loose comparison.
+        # Default the inputs in the job name just as in the runner environment.
+        self.assertIn("(vars.KUBE_AGENTS_PR_GATE_WAIT_SEC || '1200') == '0'", job["name"])
+        self.assertIn("(vars.KUBE_AGENTS_PR_GATE_FAIL_OPEN || 'false') == 'true'", job["name"])
+
+    def test_watcher_delivery_requires_a_head_bound_bot_result_without_gateway_secrets(self) -> None:
+        job = yaml.safe_load(WORKFLOW_PATH.read_text())["jobs"]["kube-agents-preflight"]
+        step = job["steps"][0]
+        self.assertIn("KUBE_AGENTS_PR_GATE_DELIVERY", step["env"].get("DELIVERY", ""))
+        self.assertGreaterEqual(job["timeout-minutes"], 25)
+        self.assertIn("1200", step["env"]["WAIT_SEC"])
+        # Execute the real shell wrapper with no network: all these combinations must stop early.
+        for mode, wait, message in (("watcher", "0", "positive"), ("watcher", "3", "BOT_LOGIN"),
+                                    ("bogus", "30", "DELIVERY"), ("webhook", "-1", "WAIT_SEC")):
+            with self.subTest(mode=mode, wait=wait):
+                env = {"PATH": os.environ["PATH"], "API_URL": "", "API_KEY": "", "DELIVERY": mode,
+                       "WAIT_SEC": wait, "FAIL_OPEN": "false", "BOT_LOGIN": "", "REPO": "org/repo",
+                       "HEAD_SHA": "a" * 40, "PR_NUMBER": "2", "GH_TOKEN": "", "GITHUB_API_URL": "https://api.github.com"}
+                proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(message, proc.stdout + proc.stderr)
 
     def test_structured_verdict_marker_and_fence_isolation(self) -> None:
         classify = _load_helpers()["classify_verdict"]
@@ -252,6 +279,10 @@ class TestPRRiskGateWorkflow(unittest.TestCase):
         self.assertEqual(self._run_poller([_fake_response(spoof_user)], {"BOT_LOGIN": "kube-agents"}), 1)
         self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": ""}), 1)
         self.assertEqual(self._run_poller([_fake_response(ok)], {"BOT_LOGIN": "", "FAIL_OPEN": "true"}), 0)
+
+        for text in (f"{marker}\nVerdict: PASS", f"{marker}\n## Passed", "<!-- kube-agents-pr-verdict:PASS -->\n" + marker):
+            with self.subTest(text=text):
+                self.assertEqual(self._run_poller([_fake_response([{"user": bot, "body": text}])]), 1)
 
         # Plaintext http:// Link next header is rejected.
         http_next = _fake_response(

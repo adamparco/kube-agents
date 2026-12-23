@@ -249,6 +249,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "calloutStatusNetworkPolicy": {
+          "type": "boolean"
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -1134,6 +1137,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "commitStatuses": {
+          "type": "string",
+          "enum": ["none", "read", "write"]
+        },
         "enabled": {
           "type": "boolean"
         },
