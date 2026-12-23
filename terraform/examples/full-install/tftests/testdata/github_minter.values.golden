@@ -102,6 +102,8 @@
     - "roles/compute.viewer"
     - "roles/container.clusterViewer"
     - "roles/container.viewer"
+    - "roles/containeranalysis.occurrences.viewer"
+    - "roles/gkebackup.viewer"
     - "roles/gkehub.viewer"
     - "roles/iam.securityReviewer"
     - "roles/iam.serviceAccountUser"

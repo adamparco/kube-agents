@@ -1403,29 +1403,40 @@ minute with existing enabled model-run audits. These schedules act as the safety
 sweep behind push triggers (Kubernetes events, drift, alerts, advisories, and PR
 webhooks):
 
-- Daily: `cert-and-secret-expiry` (`15 6 * * *`), `gitops-policy-health` (`30 6 * * *`),
-  `storage-csi-guard` (`45 6 * * *`), `cve-advisory-triage` (`0 7 * * *`),
-  `kube-system-addon-guard` (`10 8 * * *`), `networking-hygiene-audit` (`15 8 * * *`).
-- Weekly: `golden-blueprint-drift` (`5 7 * * 1`), `backup-dr-readiness` (`35 7 * * 1`),
-  `maintenance-policy-precedence` (`55 7 * * 1`), `observability-bill-shock`
-  (`0 9 * * 1`), `working-set-rightsizing` (`30 9 * * 1`), `extended-channel-and-cuds`
-  (`0 10 * * 1`), `burst-aware-gpu-tpu-efficiency` (`30 10 * * 1`),
-  `ingress-to-gateway-migration` (`25 8 * * 2`), `standard-to-autopilot-migration`
-  (`25 8 * * 3`).
+- Daily: `storage-csi-guard` (`12 0 * * *`), `cert-and-secret-expiry` (`12 1 * * *`),
+  `kube-system-addon-guard` (`42 2 * * *`), `gitops-policy-health` (`17 4 * * *`),
+  `networking-hygiene-audit` (`17 5 * * *`), `cve-advisory-triage` (`12 11 * * *`).
+- Weekly: `golden-blueprint-drift` (`42 12 * * 1`), `backup-dr-readiness` (`42 12 * * 2`),
+  `ingress-to-gateway-migration` (`47 19 * * 2`), `maintenance-policy-precedence`
+  (`42 12 * * 3`), `standard-to-autopilot-migration` (`47 19 * * 3`),
+  `observability-bill-shock` (`42 12 * * 4`), `working-set-rightsizing` (`47 19 * * 4`),
+  `extended-channel-and-cuds` (`42 12 * * 5`), `burst-aware-gpu-tpu-efficiency`
+  (`47 19 * * 5`).
 
-Ten daily/Monday `pre-pr` jobs open verified draft pull requests for confirmed, fixable
-findings in managed repositories (respecting autonomy pause/killswitch and deduplicating
-open PRs). The three `advisory` jobs (`maintenance-policy-precedence`,
-`extended-channel-and-cuds`, `burst-aware-gpu-tpu-efficiency`) and two migration discovery
-jobs (`ingress-to-gateway-migration`, `standard-to-autopilot-migration`) open or update
-one deduplicated forge issue (`<!-- kube-agents-finding:<pack>:<fingerprint> -->`) when
-findings exist. All except `cve-advisory-triage` (short clean receipt) reply `[SILENT]`
-when clean. Disable any entry with `PlatformAgent` `spec.schedules.overrides` or pause all
-built-in jobs with `spec.schedules.suspendAll: true`.
+Twelve packs have `verification.mode: pre-pr`: ten run in `wave-pr` mode (six daily, four
+weekly), opening verified draft pull requests for confirmed, fixable findings in managed
+repositories (respecting autonomy pause/killswitch and deduplicating open PRs) and
+summarizing remaining waves in one rollup issue labeled `kube-agents:advisory` with
+`<!-- kube-agents-finding:<pack>:deferred-waves -->` so the issue resolver does not
+auto-triage it; two are migration discovery packs (`ingress-to-gateway-migration`,
+`standard-to-autopilot-migration`) running in `rollup-issue` mode with label
+`kube-agents:migration`. The remaining three are `advisory` report-only packs
+(`maintenance-policy-precedence`, `extended-channel-and-cuds`,
+`burst-aware-gpu-tpu-efficiency`) opening or updating one deduplicated forge issue labeled
+`kube-agents:advisory` with `<!-- kube-agents-finding:<pack>:<fingerprint> -->`. All fifteen
+reply `[SILENT]` when clean (zero findings, unevaluated targets, or errors). Disable any
+entry with `PlatformAgent` `spec.schedules.overrides` or pause all built-in jobs with
+`spec.schedules.suspendAll: true`.
+
+Because all fifteen entries are model-run jobs, the idle policy (`CRON_IDLE_THROTTLE_DAYS`,
+default 7 days to throttle and 14 days to hibernate) holds them when an install receives no
+Slack, Google Chat, or counted agent-API turns (Web Console turns do not move
+`lastHumanActiveTime` yet); set `CRON_IDLE_THROTTLE_DAYS=0` in `platformAgent.deployment.env`
+to disable idle holding.
 
 The `github-repo-watcher` job also runs the `pr_risk_gate` sweep every 10 minutes as a
 fallback when push webhooks (`POST /v1/signals/github-pr` or `gitlab-mr`) are not
-configured (enabled by default, bounded by `PR_RISK_GATE_MAX_PER_TICK`, default `3`;
+configured (enabled by default, bounded by `PR_RISK_GATE_MAX_PER_TICK`, default `10`;
 disable with `PR_RISK_GATE_ENABLED=false`). Both paths share the
 `<!-- kube-agents-pr-gate:<sha12> -->` marker so they never duplicate comments. To prevent
 fast GitHub auto-merge from bypassing review, configure the synchronous required status

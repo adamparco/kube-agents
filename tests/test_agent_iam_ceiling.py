@@ -55,6 +55,8 @@ READ_ONLY_ROLES = [
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/gkebackup.viewer",
+    "roles/containeranalysis.occurrences.viewer",
     "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
@@ -89,6 +91,12 @@ ROLE_APIS = {
     # The readiness report's rollout-sequence precheck lists RolloutSequences
     # through the GKE Hub API.
     "roles/gkehub.viewer": "gkehub.googleapis.com",
+    # The backup-dr-readiness capability pack reads Backup for GKE plans,
+    # backups, restore plans, and restores through the relay.
+    "roles/gkebackup.viewer": "gkebackup.googleapis.com",
+    # The cve-advisory-triage capability pack reads Container Analysis
+    # vulnerability occurrences through the relay.
+    "roles/containeranalysis.occurrences.viewer": "containeranalysis.googleapis.com",
     # The cost and upgrade-readiness audits corroborate findings with Cloud
     # Recommender recommendations and GKE DiagnosisInsights.
     "roles/recommender.viewer": "recommender.googleapis.com",

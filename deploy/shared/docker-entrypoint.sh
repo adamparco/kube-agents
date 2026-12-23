@@ -42,6 +42,12 @@ readonly SHUTDOWN_DIAG_ARGV_HEADER="--- ps auxf (top 60 by cpu) ---"
 # Cluster Agent profile that still holds it to its template's value
 # (migrate_stale_timeout_from_template).
 readonly OLD_SHIPPED_STALE_TIMEOUT_SECONDS=600
+# The context-file character cap (context_file_max_chars) every profile shipped
+# with before agents/platform/SOUL.md grew past 100,000 chars. Non-force-synced
+# config.yaml files (default front door, cluster profiles, and platformFrontDoor)
+# move from this exact old shipped value to their template's value
+# (migrate_context_file_max_chars_from_template).
+readonly OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS=100000
 readonly TSE_TEMPLATE="/opt/tse-template"
 readonly DEFAULTS_PLUGINS_DIR="/opt/defaults/plugins"
 # The plugins under DEFAULTS_PLUGINS_DIR that step 2b does not force-sync: installed into
@@ -863,6 +869,51 @@ print(f"[ENTRYPOINT] stale timeout migrate: {PROVIDERS_KEY}.{PROVIDER}.{STALE_KE
 STALEEOF
 }
 
+# Move a live config.yaml's top-level context_file_max_chars from the old shipped
+# default (100000) to the template's value, leaving any custom value untouched.
+# $1 = the template, $2 = the live file.
+#
+# Non-force-synced configs (step 2d, step 2.6 cluster loop, and step 2.6b under
+# platformFrontDoor) only run fill-only backfill, so an upgraded volume would
+# stay pinned at 100000 and silently truncate agents/platform/SOUL.md. Atomic
+# rename avoids torn writes, matching migrate_stale_timeout_from_template.
+migrate_context_file_max_chars_from_template() {
+    "$INSTALL_DIR/.venv/bin/python3" - "$1" "$2" "$OLD_SHIPPED_CONTEXT_FILE_MAX_CHARS" <<'CTXCAPEOF'
+import os
+import sys
+
+import yaml
+
+template_path, live_path, old_value = sys.argv[1], sys.argv[2], int(sys.argv[3])
+CAP_KEY = "context_file_max_chars"
+
+with open(template_path) as fh:
+    template = yaml.safe_load(fh) or {}
+with open(live_path) as fh:
+    live = yaml.safe_load(fh) or {}
+
+if not isinstance(template, dict) or not isinstance(live, dict):
+    raise SystemExit(0)
+target = template.get(CAP_KEY)
+current = live.get(CAP_KEY)
+if (
+    isinstance(current, bool)
+    or isinstance(target, bool)
+    or current != old_value
+    or not isinstance(target, int)
+    or target == old_value
+):
+    raise SystemExit(0)
+
+live[CAP_KEY] = target
+tmp_path = live_path + ".ctxcap.tmp"
+with open(tmp_path, "w") as fh:
+    yaml.safe_dump(live, fh, sort_keys=False, default_flow_style=False)
+os.replace(tmp_path, live_path)
+print(f"[ENTRYPOINT] context_file_max_chars migrate: {CAP_KEY} {current} -> {target}")
+CTXCAPEOF
+}
+
 # Make a live config.yaml send the User-Agent its image template sends on every remote
 # MCP server the two have in common, and change nothing else. $1 = the template, $2 =
 # the live file.
@@ -1023,6 +1074,8 @@ elif [ -f "$CHAT_TEMPLATE_CONFIG" ]; then
     # three-way merge kept getting wrong in the other direction.
     backfill_config_from_template "$CHAT_TEMPLATE_CONFIG" "$TARGET_DIR/config.yaml" \
         || echo "WARN: could not backfill $TARGET_DIR/config.yaml from $CHAT_TEMPLATE_CONFIG; the agent may be running on Hermes defaults for keys the image template owns" >&2
+    migrate_context_file_max_chars_from_template "$CHAT_TEMPLATE_CONFIG" "$TARGET_DIR/config.yaml" \
+        || echo "WARN: context_file_max_chars migration failed for $TARGET_DIR/config.yaml; the agent keeps its old context-file cap" >&2
 fi
 
 # Managed scope fails OPEN by design: a missing directory, or a config.yaml that does not
@@ -1831,6 +1884,8 @@ if [ -d "$CLUSTER_TEMPLATE" ]; then
         if [ -f "$CLUSTER_TEMPLATE/config.yaml" ] && [ -f "$d/config.yaml" ] && [ -w "$d/config.yaml" ]; then
             migrate_stale_timeout_from_template "$CLUSTER_TEMPLATE/config.yaml" "$d/config.yaml" \
                 || { echo "WARN: stale timeout migration failed for $d/config.yaml; this cluster agent keeps its old model-call bound" >&2; _cluster_clean=0; }
+            migrate_context_file_max_chars_from_template "$CLUSTER_TEMPLATE/config.yaml" "$d/config.yaml" \
+                || { echo "WARN: context_file_max_chars migration failed for $d/config.yaml; this cluster agent keeps its old context-file cap" >&2; _cluster_clean=0; }
         fi
         # Second targeted self-heal, same file, same reason it is not force-synced: the
         # User-Agent the profile's remote MCP calls carry is image-owned, and lives in
@@ -1912,6 +1967,9 @@ if platform_is_front_door && [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] \
         backfill_config_from_template \
             "$PLATFORM_TEMPLATE/config.yaml" "$TARGET_DIR/profiles/platform/config.yaml" \
             || echo "WARN: could not backfill profiles/platform/config.yaml from $PLATFORM_TEMPLATE/config.yaml; the front door may be missing keys the image template owns" >&2
+        migrate_context_file_max_chars_from_template \
+            "$PLATFORM_TEMPLATE/config.yaml" "$TARGET_DIR/profiles/platform/config.yaml" \
+            || echo "WARN: context_file_max_chars migration failed for profiles/platform/config.yaml; SOUL.md may be truncated at the old cap" >&2
         # The fill leaves lists alone, so the image-owned values inside one — the
         # remote MCP User-Agent, and a relayed server's whole args and token entry —
         # are repaired in place, exactly as the cluster loop above does for its

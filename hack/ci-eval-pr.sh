@@ -448,7 +448,7 @@ readonly EVAL_ARM_CLEAR_TIMEOUT_SECONDS=600
 # (scripts/test_ci_pause_scheduled_audits.py holds both). A pass over the
 # other model-run jobs and stage audits together can outlast it: a pause once
 # the stage is past some of its audits, or the resume of all that were paused.
-readonly EVAL_PAUSE_AUDITS_TIMEOUT_SECONDS=300
+readonly EVAL_PAUSE_AUDITS_TIMEOUT_SECONDS=720
 readonly EVAL_PAUSE_AUDITS_ATTEMPTS=3
 readonly EVAL_PAUSE_AUDITS_DECIDED_EXIT=3
 # How long each pause attempt waits for the gateway to settle (ready_gateway_pod): an

@@ -13,6 +13,7 @@ data:
     default_budget_per_hour: 60
     dedup_window_seconds: 900
     fold_window_seconds: 300
+    resolved_window_seconds: 3600
     capture_live: false
     sources:
       alertmanager:
@@ -28,40 +29,59 @@ data:
         adapter: pubsub
         budget_per_hour: 60
 ---
-# Snippet to merge into your PlatformAgent spec (or Helm platformAgent values):
+# Snippet to merge into Helm `platformAgent` values (survives helm upgrade and
+# preserves the chart's existing redaction-rules mount at
+# /etc/kube-agents-redaction):
 #
-# spec:
+# platformAgent:
 #   networkPolicy:
 #     agentAPIClients:
 #       - podLabels:
 #           app.kubernetes.io/name: alertmanager-forwarder
 #   deployment:
+#     # Projects the `signals.yaml` key of this ConfigMap read-only at
+#     # /etc/kube-agents-signals/signals.yaml (must exist in the release namespace).
+#     signalsConfigMap: platform-agent-signals
 #     env:
 #       - name: CRON_IDLE_THROTTLE_DAYS
-#         value: "0"      # disable idle cron throttling/hibernation for installs driven via Web Console, A2A, or proactive PRs without Slack/Google Chat traffic
+#         value: "0"      # disable idle cron throttling/hibernation (defaults: 7d throttle, 14d hibernate) for installs driven via Web Console, A2A, or proactive PRs without Slack/Google Chat traffic
 #       - name: PR_RISK_GATE_ENABLED
 #         value: "true"   # set "false" to disable the 10-minute fallback PR sweep
 #       - name: PR_RISK_GATE_MAX_PER_TICK
-#         value: "10"     # raise from 3 (e.g. 10) for larger fleets/multi-repo installs
+#         value: "10"     # default 10 per 10-minute tick; lower to throttle fallback PR queue rate
 #       - name: VALUE_LEDGER_HOST_MONTHLY_USD
 #         value: "185"    # monthly hosting baseline used in the outcome ledger Value & ROI summary
-#     # Note: when patching a Helm-rendered PlatformAgent directly, keep the
-#     # existing redaction-rules volume and mount (/etc/kube-agents-redaction)
-#     # alongside signals-config so redaction rules are not dropped.
-#     extraVolumes:
-#       - name: signals-config
-#         configMap:
-#           name: platform-agent-signals
-#           optional: true
-#     extraVolumeMounts:
-#       - name: signals-config
-#         mountPath: /etc/kube-agents-signals
-#         readOnly: true
+#       # Optional drift-detector classification lists (forwarded to agent-api-auth):
+#       # - name: DRIFT_DETECTOR_AUTOMATION_PRINCIPALS
+#       #   value: "config-sync-sa@my-project.iam.gserviceaccount.com"
+#       # - name: DRIFT_DETECTOR_HUMAN_DOMAINS
+#       #   value: "example.com"
 #   schedules:
 #     suspendAll: false
 #     overrides:
 #       - name: standard-to-autopilot-migration
 #         suspend: false
+#
+# If managing a raw PlatformAgent CR without Helm (for example via Kustomize),
+# mount the ConfigMap with spec.deployment.extraVolumes / extraVolumeMounts
+# instead of signalsConfigMap. When patching a Helm-rendered PlatformAgent
+# directly, prefer Helm values above because helm upgrade overwrites manual CR
+# patches, and keep any existing redaction-rules volume and mount
+# (/etc/kube-agents-redaction) alongside signals-config:
+#
+# spec:
+#   deployment:
+#     extraVolumes:
+#       - name: signals-config
+#         configMap:
+#           name: platform-agent-signals
+#           items:
+#             - key: signals.yaml
+#               path: signals.yaml
+#     extraVolumeMounts:
+#       - name: signals-config
+#         mountPath: /etc/kube-agents-signals
+#         readOnly: true
 #
 # Fleet-scale delivery overlay example (1,000+ clusters):
 # Place a repo pack extension at `.kube-agents/capabilities/<pack>/capability.yaml`

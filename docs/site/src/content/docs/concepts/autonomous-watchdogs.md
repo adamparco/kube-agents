@@ -122,10 +122,10 @@ The entries that share the Platform Agent's roster without being audits. The tab
 | `chat-delivery-watch` | script, `chat_delivery_watch.py` | Every 30 minutes | Chat Delivery Watch |
 | `cert-and-secret-expiry` | prompt | `12 1 * * *` | Certificate, ExternalSecret, and Webhook CA Expiry |
 | `gitops-policy-health` | prompt | `17 4 * * *` | GitOps, Policy, and Quota Health Audit |
-| `storage-csi-guard` | prompt | `17 14 * * *` | Storage and CSI Hygiene Audit |
+| `storage-csi-guard` | prompt | `12 0 * * *` | Storage and CSI Hygiene Audit |
 | `cve-advisory-triage` | prompt | `12 11 * * *` | CVE and Security Bulletin Fleet Impact |
-| `kube-system-addon-guard` | prompt | `12 17 * * *` | Kube-System Add-On Health and Ownership Guard |
-| `networking-hygiene-audit` | prompt | `17 22 * * *` | Networking and Gateway API Hygiene Audit |
+| `kube-system-addon-guard` | prompt | `42 2 * * *` | Kube-System Add-On Health and Ownership Guard |
+| `networking-hygiene-audit` | prompt | `17 5 * * *` | Networking and Gateway API Hygiene Audit |
 | `golden-blueprint-drift` | prompt | `42 12 * * 1` | Golden Blueprint Drift Audit |
 | `backup-dr-readiness` | prompt | `42 12 * * 2` | Backup and Disaster Recovery Readiness Audit |
 | `observability-bill-shock` | prompt | `42 12 * * 4` | Observability Bill Shock Optimizer |
@@ -173,7 +173,9 @@ The entries that share the Platform Agent's roster without being audits. The tab
 
 ### Pollers file cards; watchdogs deliver reports
 
-`github-repo-watcher` shares the Platform Agent's roster, yet it acts as a poller. It runs `github_scan_gate.py` as a `no_agent` subprocess every ten minutes across every declared VCS provider. The script runs these sweeps: open issues (`issues`), pull-request comments (`pr_comments`), memory proposals (`memory_proposals`), repository memory (`repo_memory`), nightly memory dreams (`memory_dream`), and repositories it could not list for a day (`listing_none`). Almost every tick finds nothing to wake the model, prints nothing, and costs zero tokens. When an issue or pull-request sweep finds work, it files a kanban card for the Platform Agent. One poll covers every sweep so separate jobs do not multiply credential API traffic.
+`github-repo-watcher` shares the Platform Agent's roster, yet it acts as a poller. It runs `github_scan_gate.py` as a `no_agent` subprocess every ten minutes across every declared VCS provider. Its sweeps cover open issues (`issues`), pull-request comments (`pr_comments`), the fallback pull-request risk gate (`pr_risk_gate`), memory proposals (`memory_proposals`), repository memory (`repo_memory`), nightly memory dreams (`memory_dream`), and repositories it could not list for a day (`listing_none`).
+
+`pr_risk_gate` runs by default (`PR_RISK_GATE_MAX_PER_TICK` defaults to 10; set `PR_RISK_GATE_ENABLED=false` to disable it). Almost every tick finds nothing to wake the model, prints nothing, and costs zero tokens. When an issue or pull-request sweep finds work, it files a kanban card for the Platform Agent. One poll covers every sweep so separate jobs do not multiply credential API traffic.
 
 That inversion is the point: a prompt job spends model turns — persona, skill, and a deterministic API call — to be told "nothing to do" almost every time. The trade-off is that a card is not a cron run: the roster's `skills`, `model` and `deliver` do not reach the work the card produces. The worker fallback described above does reach it. That is acceptable for a poller, whose product goes to GitHub rather than to a chat channel, and unacceptable for a watchdog, whose product _is_ the delivery — which is why the audit watchdogs are prompt jobs and stay that way. `agents/platform/cron/README.md` holds the full argument.
 
@@ -246,7 +248,9 @@ Two environment variables on the agent container tune it: `CRON_IDLE_THROTTLE_DA
 
 Set the two through the chart value `platformAgent.deployment.env`. On an `install.sh` install, that is a `TF_VAR_extra_helm_values` line in `install.env`. [Breaking changes in recent releases](/install/upgrade/#breaking-changes-in-recent-releases) shows the line for `KAGE_SLACK_UX`, names the run that applies the line, and shows how to merge the entry into a line that is already there. On a hand-driven Terraform apply, it is `extra_helm_values` in `terraform.tfvars`. A hand edit of the CR's `spec.deployment.env` can be lost at the next chart apply.
 
-The field counts every chat message the gateway accepts, and every turn posted to the agent API's `/v1/chat/completions`, `/v1/responses` or `/v1/runs` that it answers. Turns that kube-agents components send themselves carry a marker header and do not count: the A2A inject door's, the evaluation harness's and the agent's own wake turns. An install driven only that way, an evaluation install for instance, idles like one nobody uses; set `CRON_IDLE_THROTTLE_DAYS=0` there. Turns a person sends through the web console do not count yet either, so an install used only through the console idles the same way.
+The field counts every chat message the gateway accepts, and every turn posted to the agent API's `/v1/chat/completions`, `/v1/responses` or `/v1/runs` that it answers. Turns that kube-agents components send themselves carry a marker header and do not count: the A2A inject door's, the evaluation harness's and the agent's own wake turns. An install driven only that way, an evaluation install for instance, idles like one nobody uses; set `CRON_IDLE_THROTTLE_DAYS=0` there. Turns a person sends through the web console (`POST /api/sessions/{id}/chat` and `/chat/stream`) do not count yet either, so an install used only through the console idles the same way.
+
+The fifteen scheduled capability-pack jobs are model-run jobs and are held on the same 7-day/14-day schedule unless `CRON_IDLE_THROTTLE_DAYS=0` is set. By contrast, `github-repo-watcher` (including `pr_risk_gate`) is a `no_agent` script and is not held.
 
 While the field is absent but `status.usage.chatMessagesInboundTotal` counts messages, the signal is unknown: an operator upgraded, or rolled back and returned, since the last message, or a served CRD predates the field. That reading replaces the cached one, so within about ten minutes of the message nothing new is held. A job already held runs at the slot it was pushed to, since no reading says when the person wrote. A served CRD that predates the counter too leaves the install idling from its creation time; the supported upgrade path refreshes the CRDs, a hand `helm upgrade` may not.
 
