@@ -68,6 +68,7 @@ VALUE_METHODOLOGY = (
 )
 
 RECEIPT_COLUMNS = ("receipt_runs_sampled", *evidence.receipt_counts([]))
+OPENING_STATES = ("open", "merged", "closed", "unknown")
 CSV_COLUMNS = (
     "capability",
     "runs_total",
@@ -100,6 +101,8 @@ CSV_COLUMNS = (
     "prs_state_unknown",
     "pr_runs_unidentified",
     *RECEIPT_COLUMNS,
+    "confirmed_github_openings",
+    *(f"confirmed_github_{state}" for state in OPENING_STATES),
 )
 
 
@@ -607,6 +610,16 @@ def format_markdown(summary: dict[str, Any]) -> str:
         lines.append("")
         lines.append("*Partial LLM cost attribution: not every run recorded `token_usage.cost_usd`.")
 
+    if "proposal_activity" in summary:
+        activity = summary["proposal_activity"]
+        lines.extend(["", "## Confirmed proposal activity", ""])
+        if activity is None:
+            lines.append("Opening data unavailable.")
+        else:
+            states = ", ".join(f"{activity['by_state'][state]} {state}" for state in OPENING_STATES)
+            lines.append(f"{activity['opened']} confirmed GitHub openings with known origin: {states}.")
+            lines.append("Openings may overlap tracked PRs. They are not additional runs or verified fixes.")
+
     ev_block = summary.get("evidence") if isinstance(summary.get("evidence"), dict) else {}
     ev_runs = ev_block.get("runs") if isinstance(ev_block.get("runs"), list) else []
     lines.extend(
@@ -688,14 +701,12 @@ def format_csv(summary: dict[str, Any]) -> str:
         writer.writerow(
             _csv_row(_safe_csv_text(cap), metrics, evidence_sha256=cap_ev, report_sha256=report_digest)
         )
-    writer.writerow(
-        _csv_row(
-            CSV_TOTAL_LABEL,
-            summary["totals"],
-            evidence_sha256=ev_digest,
-            report_sha256=report_digest,
-        )
-    )
+    total = _csv_row(CSV_TOTAL_LABEL, summary["totals"], evidence_sha256=ev_digest, report_sha256=report_digest)
+    activity = summary.get("proposal_activity")
+    if activity is not None:
+        total["confirmed_github_openings"] = activity["opened"]
+        total.update({f"confirmed_github_{state}": activity["by_state"][state] for state in OPENING_STATES})
+    writer.writerow(total)
     return buf.getvalue()
 
 
