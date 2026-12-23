@@ -1903,6 +1903,23 @@ console.log(JSON.stringify([stayed, stream.scrollTop, rows]));`
 	}
 }
 
+func TestPageChannelHandoffDoesNotClaimWorkIsRunning(t *testing.T) {
+	script := `const bgWork = {}, noteSkills = () => {}, nowSeconds = () => 1;
+const escapeHtml = String, skillRowHtml = () => "";
+` + pageJS(t, "noteMessageActivity", "noteDelegations", "renderMessageActivityHtml", "noteCardOutcome", "CARD_DONE_STATUS", "CARD_BLOCKED_STATUS", "cardOutcomeState") + `
+const m = { _sid: "alert", steps: [{ delegation: true, task_id: "t_1" }] };
+noteMessageActivity(m._sid, m, true);
+const first = renderMessageActivityHtml(m);
+const running = bgWork.alert.t_1.state === "running" || /working in the background|thread-dot busy/.test(first);
+noteCardOutcome(m._sid, { task_id: "t_1", status: "completed" });
+const finished = renderMessageActivityHtml(m).includes("finished");
+noteMessageActivity("console", m);
+console.log([running, finished, bgWork.console.t_1.state].join(","));`
+	if got, want := runPageJS(t, script), "false,true,running"; got != want {
+		t.Errorf("channel running, finished after a report, console state = %s, want %s", got, want)
+	}
+}
+
 func TestPageCardOutcomeReadsMultiWordWakeHeads(t *testing.T) {
 	script := pageJS(t, "CARD_DONE_STATUS", "CARD_BLOCKED_STATUS", "cardOutcomeState") + `
 console.log(["completed", "gave up (retries exhausted)", "blocked; needs attention", "crashed (worker exited); dispatcher will retry", "timed out; dispatcher will retry", "in_progress"].map(cardOutcomeState).join(","));`
