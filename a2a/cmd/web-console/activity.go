@@ -90,6 +90,8 @@ const (
 	// turn into an existing cron-... session, so later sub-daily runs are
 	// distinguished from a console user's reply.
 	scheduledReportMarker = "[scheduled]"
+	// silentReplyMarker ends a planning turn without posting an answer.
+	silentReplyMarker = "[SILENT]"
 )
 
 var (
@@ -160,9 +162,8 @@ func classifySession(id, source, title string) string {
 
 // sessionSummary is the list row's subject and latest-reply lines.
 //
-// Replies counts the assistant rows with text among the session's newest
-// messagesPageLimit messages, so it is exact for a short session and a floor
-// for a long one.
+// Replies counts visible assistant replies and terminal specialist reports
+// among the newest messagesPageLimit messages, a floor for long sessions.
 type sessionSummary struct {
 	Subject string   `json:"subject"`
 	Latest  string   `json:"latest"`
@@ -248,9 +249,9 @@ func (s *server) attachSummaries(parent context.Context, sessions []recentSessio
 	wg.Wait()
 }
 
-// summarize reads a session's first user message and its last assistant
-// message with text. ok is false when either read fails, so a failure is not
-// cached as an empty summary.
+// summarize reads the first user message and latest reply. A specialist's
+// report supersedes the handoff until the planner posts its own answer.
+// A failed read isn't cached as an empty summary.
 func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, bool) {
 	var out sessionSummary
 	first, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=oldest&limit=%d&offset=0",
@@ -281,23 +282,42 @@ func (s *server) summarize(ctx context.Context, sid string) (sessionSummary, boo
 	if failure != nil {
 		return out, false
 	}
-	var agents []string
-	for i := len(latest) - 1; i >= 0; i-- {
-		_, mSkills := extractMessageToolActivity(latest[i])
-		skills = mergeSkills(skills, mSkills...)
-		if hasText(latest[i]) {
-			skills = mergeSkills(skills, extractTextSkills(kind, sid, *latest[i].Content, nil)...)
-			if latest[i].Role == roleUser {
-				if card, ok := s.parseKanbanCard(*latest[i].Content); ok && card.Assignee != "" {
-					agents = mergeSkills(agents, card.Assignee)
-				}
+	// Notifications arrive as user rows. Only promote a report to the
+	// agent's reply line for a task this session actually delegated.
+	filed := make(map[string]int64)
+	for _, page := range [][]hermesMessage{first, latest} {
+		for _, m := range page {
+			if id := delegatedTaskID(m); id != "" {
+				filed[id] = m.ID
 			}
 		}
-		if latest[i].Role != roleAssistant || !hasText(latest[i]) {
+	}
+	var agents []string
+	for i := len(latest) - 1; i >= 0; i-- {
+		m := latest[i]
+		_, mSkills := extractMessageToolActivity(m)
+		skills = mergeSkills(skills, mSkills...)
+		if !showMessage(m, nil) {
 			continue
 		}
+		text := *m.Content
+		skills = mergeSkills(skills, extractTextSkills(kind, sid, text, nil)...)
+		if m.Role == roleUser {
+			card, ok := s.parseKanbanCard(text)
+			if !ok {
+				continue
+			}
+			agents = mergeSkills(agents, card.Assignee)
+			if start, ok := filed[card.TaskID]; !ok || start >= m.ID || !isTerminalKanbanStatus(card.Status) {
+				continue
+			}
+			text = card.Summary
+			if text == "" || silentReply(text) {
+				text = card.Status
+			}
+		}
 		if out.Replies == 0 {
-			out.Latest = summaryLine(*latest[i].Content)
+			out.Latest = summaryLine(text)
 		}
 		out.Replies++
 	}
@@ -396,7 +416,7 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	textRows := func(rows []hermesMessage) bool {
 		n := 0
 		for _, m := range rows {
-			if hasText(m) {
+			if showMessage(m, nil) {
 				n++
 			}
 		}
@@ -432,7 +452,7 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 			pendingSteps = append(pendingSteps, steps...)
 		}
 		pendingSkills = mergeSkills(pendingSkills, skills...)
-		if hasText(m) {
+		if showMessage(m, pendingSteps) {
 			ann := annotatedText{msg: m}
 			if m.Role == roleAssistant {
 				ann.steps = foldDelegations(pendingSteps)
@@ -473,6 +493,16 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func silentReply(text string) bool {
+	return strings.EqualFold(strings.TrimSpace(text), silentReplyMarker)
+}
+
+// showMessage keeps a silent assistant row only as a container for activity
+// such as the delegation that lets the page track a specialist's work.
+func showMessage(m hermesMessage, pendingSteps []messageStep) bool {
+	return hasText(m) && (m.Role != roleAssistant || len(pendingSteps) > 0 || !silentReply(*m.Content))
+}
+
 // buildSessionMessage tags a user or assistant row with its author and
 // extracts a card for automated prompts (event watcher, scheduler, or kanban
 // task completion).
@@ -486,6 +516,9 @@ func (s *server) buildSessionMessage(kind, sid string, isFirstUser bool, m herme
 		Timestamp: m.Timestamp,
 	}
 	if m.Role != roleUser {
+		if silentReply(content) {
+			msg.Content = ""
+		}
 		msg.Skills = extractTextSkills(kind, sid, content, nil)
 		return msg
 	}
@@ -773,6 +806,14 @@ func extractMessageToolActivity(m hermesMessage) ([]messageStep, []string) {
 		}
 	}
 	return steps, skills
+}
+
+// delegatedTaskID also accepts older tool results without a tool name.
+func delegatedTaskID(m hermesMessage) string {
+	if m.Role != roleTool || m.Content == nil || (m.ToolName != nil && *m.ToolName != toolKanbanCreate) {
+		return ""
+	}
+	return kanbanCreateTaskID(*m.Content)
 }
 
 // kanbanCreateTaskID reads the task_id out of a kanban_create result row.

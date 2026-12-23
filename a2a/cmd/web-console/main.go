@@ -957,7 +957,7 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			pendingSteps = append(pendingSteps, steps...)
 		}
 		pendingSkills = mergeSkills(pendingSkills, skills...)
-		if !hasText(m) {
+		if !showMessage(m, pendingSteps) {
 			continue
 		}
 		msg := s.buildSessionMessage(kindConsole, sid, false, m)
@@ -1002,9 +1002,8 @@ func (s *server) pageMessages(ctx context.Context, sid string, after int64, enou
 	return rows, reachedStart, nil
 }
 
-// hasText reports whether a message is a user or assistant row with text,
-// the only rows the page shows. Tool rows and tool-call-only assistant rows
-// are not.
+// hasText includes silent assistant turns: they end the turn for the busy
+// check even though they don't post an answer.
 func hasText(m hermesMessage) bool {
 	return (m.Role == roleAssistant || m.Role == roleUser) && m.Content != nil && strings.TrimSpace(*m.Content) != ""
 }
@@ -1480,11 +1479,9 @@ func (s *server) delegatedWaitStatus(rows []hermesMessage, beforeID int64) strin
 		if m.ID <= beforeID {
 			continue
 		}
-		if m.Role == roleTool && m.Content != nil && (m.ToolName == nil || *m.ToolName == toolKanbanCreate) {
-			if id := kanbanCreateTaskID(*m.Content); id != "" && !pending[id] {
-				pending[id] = true
-				orderedIDs = append(orderedIDs, id)
-			}
+		if id := delegatedTaskID(m); id != "" && !pending[id] {
+			pending[id] = true
+			orderedIDs = append(orderedIDs, id)
 		}
 		if m.Role == roleUser && m.Content != nil {
 			if card, ok := s.parseKanbanCard(*m.Content); ok && pending[card.TaskID] && isTerminalKanbanStatus(card.Status) {
@@ -1524,11 +1521,9 @@ func (s *server) resolveDelegatedTurn(rows []hermesMessage, beforeID int64) (str
 		if m.ID <= beforeID {
 			continue
 		}
-		if m.Role == roleTool && m.Content != nil && (m.ToolName == nil || *m.ToolName == toolKanbanCreate) {
-			if id := kanbanCreateTaskID(*m.Content); id != "" && !pending[id] {
-				pending[id] = true
-				orderedIDs = append(orderedIDs, id)
-			}
+		if id := delegatedTaskID(m); id != "" && !pending[id] {
+			pending[id] = true
+			orderedIDs = append(orderedIDs, id)
 		}
 		if m.Role == roleUser && m.Content != nil {
 			if card, ok := s.parseKanbanCard(*m.Content); ok && pending[card.TaskID] && isTerminalKanbanStatus(card.Status) {
@@ -1542,7 +1537,7 @@ func (s *server) resolveDelegatedTurn(rows []hermesMessage, beforeID int64) (str
 		}
 		if m.Role == roleAssistant && m.Content != nil && lastCardMsgID > 0 && m.ID > lastCardMsgID {
 			if text := strings.TrimSpace(*m.Content); text != "" {
-				if strings.EqualFold(text, "[SILENT]") {
+				if silentReply(text) {
 					wakeSilent = true
 				} else {
 					synthesis = text
