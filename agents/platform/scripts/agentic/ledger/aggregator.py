@@ -11,18 +11,21 @@ import csv
 import io
 import json
 import math
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from . import schema
+from . import evidence, schema
 from .store import OutcomeStore
 
 DEFAULT_SUMMARY_DAYS = 30
 DEFAULT_HOST_MONTHLY_USD = 0.0
+HOST_MONTHLY_USD_ENV = "VALUE_LEDGER_HOST_MONTHLY_USD"
 PERCENTILE_95 = 0.95
 PERCENT_MULTIPLIER = 100.0
 CSV_TOTAL_LABEL = "TOTAL"
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+MAX_CSV_RECEIPT_DIGESTS = 20
 
 LLM_COST_SOURCE_ATTRIBUTED = "attributed"
 LLM_COST_SOURCE_PARTIAL = "partial"
@@ -53,7 +56,8 @@ VALUE_METHODOLOGY = (
     "(llm_cost_usd + host_monthly_usd * (days / 30.0)). "
     "Returns null when total_agent_cost_usd == 0 or verified_monthly_usd == 0. "
     "modeled_monthly_usd is never merged into verified_monthly_usd or ROI. "
-    "Reverted runs are excluded from verified_monthly_usd. "
+    "Only runs with status=verified (excluding reverted, open, and closed PRs) "
+    "count toward verified_monthly_usd. "
     "Non-mutating PR-gate reviews (trigger_kind=pr) are excluded from prs_opened and PR merge rates. "
     "pr_merge_rate = prs_merged / prs_opened; pr_unedited_rate = prs_merged_unedited / prs_merged. "
     "Per-capability host cost is prorated by run share."
@@ -78,10 +82,30 @@ CSV_COLUMNS = (
     "modeled_monthly_usd",
     "verified_monthly_usd",
     "llm_cost_usd",
+    "runs_with_cost",
+    "cost_attribution_coverage",
+    "llm_cost_source",
     "estimated_host_cost_usd",
     "total_agent_cost_usd",
     "verified_roi_ratio",
+    "evidence_sha256",
+    "receipt_sha256s",
+    "report_sha256",
 )
+
+
+def default_host_monthly_usd(env_var: str = HOST_MONTHLY_USD_ENV) -> float:
+    """Return validated monthly host cost from ``env_var``, or ``0.0`` when unset/invalid."""
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return float(DEFAULT_HOST_MONTHLY_USD)
+    try:
+        val = float(raw)
+    except (ValueError, OverflowError):
+        return float(DEFAULT_HOST_MONTHLY_USD)
+    if not math.isfinite(val) or val < 0.0 or val > schema.MAX_USD:
+        return float(DEFAULT_HOST_MONTHLY_USD)
+    return val
 
 
 def _llm_cost_source(runs_total: int, runs_with_cost: int) -> str:
@@ -139,16 +163,31 @@ def _aggregate_groups(
                     prs_merged_unedited += count
             elif pr_state == schema.PR_STATE_CLOSED:
                 prs_closed += count
-        modeled_monthly_usd += float(grp["modeled_monthly_usd"])
-        if status != schema.STATUS_REVERTED:
-            verified_monthly_usd += float(grp["verified_monthly_usd"])
-        llm_cost_usd += float(grp["token_cost_usd"])
+        modeled_val = float(grp["modeled_monthly_usd"])
+        verified_val = float(grp["verified_monthly_usd"])
+        cost_val = float(grp["token_cost_usd"])
+        if not (math.isfinite(modeled_val) and math.isfinite(verified_val) and math.isfinite(cost_val)):
+            raise schema.ValidationError("ledger contains non-finite USD totals")
+        modeled_monthly_usd += modeled_val
+        if status == schema.STATUS_VERIFIED and pr_state not in (
+            schema.PR_STATE_CLOSED,
+            schema.PR_STATE_OPEN,
+        ):
+            verified_monthly_usd += verified_val
+        llm_cost_usd += cost_val
         runs_with_cost += int(grp.get("runs_with_cost", 0))
 
     modeled_monthly_usd = max(0.0, modeled_monthly_usd)
     verified_monthly_usd = max(0.0, verified_monthly_usd)
     llm_cost_usd = max(0.0, llm_cost_usd)
     runs_with_cost = max(0, min(runs_with_cost, runs_total))
+    if not (
+        math.isfinite(modeled_monthly_usd)
+        and math.isfinite(verified_monthly_usd)
+        and math.isfinite(llm_cost_usd)
+        and math.isfinite(estimated_host_cost_usd)
+    ):
+        raise schema.ValidationError("aggregated USD totals are not finite")
 
     prs_merged = prs_merged_unedited + prs_merged_edited
     pr_merge_rate = (
@@ -165,14 +204,28 @@ def _aggregate_groups(
 
     total_agent_cost = llm_cost_usd + estimated_host_cost_usd
     verified_window_usd = verified_monthly_usd * (days / schema.DAYS_PER_MONTH)
+    if not (math.isfinite(total_agent_cost) and math.isfinite(verified_window_usd)):
+        raise schema.ValidationError("aggregated cost or savings window is not finite")
     if total_agent_cost <= 0.0 or verified_monthly_usd <= 0.0:
         verified_roi_ratio: float | None = None
     else:
-        verified_roi_ratio = round(verified_window_usd / total_agent_cost, schema.RATE_ROUND_DIGITS)
+        ratio = verified_window_usd / total_agent_cost
+        if not math.isfinite(ratio):
+            raise schema.ValidationError("verified_roi_ratio is not finite")
+        verified_roi_ratio = round(ratio, schema.RATE_ROUND_DIGITS)
 
     cost_coverage = (
         round(runs_with_cost / runs_total, schema.RATE_ROUND_DIGITS) if runs_total > 0 else None
     )
+    cost_source = _llm_cost_source(runs_total, runs_with_cost)
+    if cost_source == LLM_COST_SOURCE_ATTRIBUTED:
+        roi_cost_basis = "full"
+    elif cost_source == LLM_COST_SOURCE_PARTIAL:
+        roi_cost_basis = "partial"
+    elif cost_source == LLM_COST_SOURCE_UNATTRIBUTED and estimated_host_cost_usd > 0.0:
+        roi_cost_basis = "host_only"
+    else:
+        roi_cost_basis = "none"
 
     return {
         "runs_total": runs_total,
@@ -194,7 +247,8 @@ def _aggregate_groups(
         "llm_cost_usd": round(llm_cost_usd, schema.COST_ROUND_DIGITS),
         "runs_with_cost": runs_with_cost,
         "cost_attribution_coverage": cost_coverage,
-        "llm_cost_source": _llm_cost_source(runs_total, runs_with_cost),
+        "llm_cost_source": cost_source,
+        "roi_cost_basis": roi_cost_basis,
         "estimated_host_cost_usd": round(estimated_host_cost_usd, schema.COST_ROUND_DIGITS),
         "total_agent_cost_usd": round(total_agent_cost, schema.COST_ROUND_DIGITS),
         "verified_roi_ratio": verified_roi_ratio,
@@ -203,18 +257,9 @@ def _aggregate_groups(
 
 def validate_window_params(days: int, host_monthly_usd: float) -> tuple[int, float]:
     """Validate rolling-window parameters."""
-    if isinstance(days, bool) or not isinstance(days, int):
-        raise schema.ValidationError("days must be an integer")
-    if days < schema.MIN_WINDOW_DAYS or days > schema.MAX_WINDOW_DAYS:
-        raise schema.ValidationError(
-            f"days must be between {schema.MIN_WINDOW_DAYS} and {schema.MAX_WINDOW_DAYS}"
-        )
-    if isinstance(host_monthly_usd, bool) or not isinstance(host_monthly_usd, (int, float)):
-        raise schema.ValidationError("host_monthly_usd must be a number")
-    host_cost = float(host_monthly_usd)
-    if not math.isfinite(host_cost) or host_cost < 0.0:
-        raise schema.ValidationError("host_monthly_usd must be a finite non-negative number")
-    return days, host_cost
+    valid_days = schema.validate_window_days(days, "days")
+    host_cost = schema.validate_usd(host_monthly_usd, "host_monthly_usd")
+    return valid_days, host_cost
 
 
 def summarize_outcomes(
@@ -222,16 +267,18 @@ def summarize_outcomes(
     *,
     days: int = DEFAULT_SUMMARY_DAYS,
     host_monthly_usd: float = DEFAULT_HOST_MONTHLY_USD,
+    pack: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute a rolling-window summary across all runs and per capability."""
     days, host_monthly_usd = validate_window_params(days, host_monthly_usd)
+    pack_filter = schema.validate_pack_filter(pack)
     end_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     start_dt = end_dt - timedelta(days=days)
-    start_iso = start_dt.strftime(schema.UTC_ISO_FORMAT)
-    end_iso = end_dt.strftime(schema.UTC_ISO_FORMAT)
+    start_iso = schema.normalize_timestamp(start_dt.isoformat(), "start")
+    end_iso = schema.normalize_timestamp(end_dt.isoformat(), "end")
 
-    agg = store.aggregate_window(start_iso, end_iso)
+    agg = store.aggregate_window(start_iso, end_iso, capability=pack_filter)
     groups = agg["groups"]
     prorated_host_total = host_monthly_usd * (days / schema.DAYS_PER_MONTH)
     totals = _aggregate_groups(
@@ -253,30 +300,75 @@ def summarize_outcomes(
 
     total_runs = totals["runs_total"]
     triage_by_cap = agg.get("triage_percentiles_by_capability") or {}
+    sorted_caps = sorted(grouped)
+    evidence_info = store.summarize_evidence_digests(
+        start_iso, end_iso, capabilities=sorted_caps
+    )
+    cap_evidence = evidence_info["by_capability"]
+
     by_capability: dict[str, dict[str, Any]] = {}
-    for capability in sorted(grouped):
+    for capability in sorted_caps:
         share = (cap_run_counts[capability] / total_runs) if total_runs > 0 else 0.0
-        by_capability[capability] = _aggregate_groups(
+        bucket = _aggregate_groups(
             grouped[capability],
             days=days,
             estimated_host_cost_usd=prorated_host_total * share,
             triage_percentiles=triage_by_cap.get(capability),
         )
+        ev_cap = cap_evidence.get(capability) or {"run_digests": [], "receipt_sha256s": []}
+        bucket["evidence_sha256"] = evidence.compute_evidence_digest(
+            [capability, bucket, ev_cap["run_digests"], ev_cap["receipt_sha256s"]]
+        )
+        bucket["receipt_sha256s"] = list(ev_cap["receipt_sha256s"])
+        by_capability[capability] = bucket
 
-    return {
+    totals["evidence_sha256"] = evidence.compute_evidence_digest(
+        [
+            totals,
+            [
+                (cap, by_capability[cap]["evidence_sha256"])
+                for cap in sorted_caps
+            ],
+            evidence_info["runs"],
+        ]
+    )
+    all_receipts = sorted(
+        {
+            digest
+            for cap in sorted_caps
+            for digest in by_capability[cap].get("receipt_sha256s", ())
+        }
+    )
+    totals["receipt_sha256s"] = all_receipts[:MAX_CSV_RECEIPT_DIGESTS]
+
+    window_out: dict[str, Any] = {
+        "days": days,
+        "start": start_iso,
+        "end": end_iso,
+        "host_monthly_usd": round(host_monthly_usd, schema.COST_ROUND_DIGITS),
+    }
+    if pack_filter is not None:
+        window_out["pack"] = pack_filter
+
+    summary: dict[str, Any] = {
         "schema": schema.VALUE_SUMMARY_SCHEMA,
         "configured": True,
         "generated_at": end_iso,
-        "window": {
-            "days": days,
-            "start": start_iso,
-            "end": end_iso,
-            "host_monthly_usd": round(host_monthly_usd, schema.COST_ROUND_DIGITS),
-        },
+        "window": window_out,
         "methodology": VALUE_METHODOLOGY,
         "totals": totals,
         "by_capability": by_capability,
+        "evidence": {
+            "evidence_sha256": totals["evidence_sha256"],
+            "runs_included": len(evidence_info["runs"]),
+            "runs_total": total_runs,
+            "truncated": bool(evidence_info["truncated"] or len(evidence_info["runs"]) < total_runs),
+            "runs": evidence_info["runs"],
+        },
     }
+    summary["evidence_sha256"] = totals["evidence_sha256"]
+    summary["report_sha256"] = evidence.compute_report_sha256(summary)
+    return summary
 
 
 def _fmt_usd(value: float, digits: int = schema.USD_ROUND_DIGITS) -> str:
@@ -326,7 +418,7 @@ def _clip_text(text: str, limit: int) -> str:
 
 def format_json(summary: dict[str, Any]) -> str:
     """Render a summary as formatted JSON."""
-    return json.dumps(summary, indent=2, sort_keys=False)
+    return json.dumps(summary, indent=2, sort_keys=False, allow_nan=False)
 
 
 def _is_unattributed_cost(totals: dict[str, Any]) -> bool:
@@ -334,6 +426,34 @@ def _is_unattributed_cost(totals: dict[str, Any]) -> bool:
     if source is not None:
         return source == LLM_COST_SOURCE_UNATTRIBUTED
     return int(totals.get("runs_total", 0)) > 0 and float(totals.get("llm_cost_usd", 0.0)) == 0.0
+
+
+def _is_partial_cost(totals: dict[str, Any]) -> bool:
+    return totals.get("llm_cost_source") == LLM_COST_SOURCE_PARTIAL
+
+
+def _summary_report_digests(summary: dict[str, Any]) -> tuple[str, str]:
+    ev_digest = str(summary.get("evidence_sha256") or "")
+    if not ev_digest:
+        ev_block = summary.get("evidence")
+        if isinstance(ev_block, dict):
+            ev_digest = str(ev_block.get("evidence_sha256") or "")
+    if not ev_digest:
+        totals = summary.get("totals")
+        if isinstance(totals, dict):
+            ev_digest = str(totals.get("evidence_sha256") or "")
+    if not ev_digest:
+        ev_digest = evidence.compute_evidence_digest([summary.get("totals"), summary.get("by_capability")])
+    report_digest = str(summary.get("report_sha256") or "")
+    if not report_digest:
+        report_digest = evidence.compute_report_sha256(summary)
+    return ev_digest, report_digest
+
+
+def _partial_label(metrics: dict[str, Any]) -> str:
+    runs_with = int(metrics.get("runs_with_cost", 0))
+    runs_total = int(metrics.get("runs_total", 0))
+    return f"partial: {runs_with}/{runs_total} runs have token cost"
 
 
 def _plain_english_takeaway(days: int, totals: dict[str, Any]) -> str:
@@ -352,15 +472,29 @@ def _plain_english_takeaway(days: int, totals: dict[str, Any]) -> str:
         else "opened 0 pull requests"
     )
     run_word = "run" if runs_total == 1 else "runs"
-    cost_note = (
-        " (token costs not recorded on runs)" if _is_unattributed_cost(totals) else ""
-    )
+    if _is_unattributed_cost(totals):
+        if float(totals.get("estimated_host_cost_usd", 0.0)) <= 0.0:
+            spend_phrase = (
+                "with untracked LLM spend and no host baseline configured "
+                "(token costs not recorded on runs)"
+            )
+        else:
+            spend_phrase = (
+                f"against {_fmt_usd(totals['total_agent_cost_usd'])} in host-only spend "
+                "(token costs not recorded on runs)"
+            )
+    elif _is_partial_cost(totals):
+        spend_phrase = (
+            f"against {_fmt_usd(totals['total_agent_cost_usd'])} in partially tracked spend "
+            f"({_partial_label(totals)})"
+        )
+    else:
+        spend_phrase = f"against {_fmt_usd(totals['total_agent_cost_usd'])} in tracked spend"
     return (
         f"Over the last {days} days, the agent completed {runs_total} {run_word}, fixed "
         f"{totals['findings_fixed']} of {totals['findings_total']} findings, and {pr_phrase}. "
         f"Verified savings reached {_fmt_usd(totals['verified_monthly_usd'])}/mo (separate from "
-        f"{_fmt_usd(totals['modeled_monthly_usd'])}/mo in modeled estimates), against "
-        f"{_fmt_usd(totals['total_agent_cost_usd'])} in tracked spend{cost_note} "
+        f"{_fmt_usd(totals['modeled_monthly_usd'])}/mo in modeled estimates), {spend_phrase} "
         f"(verified ROI: {_fmt_roi(totals['verified_roi_ratio'])})."
     )
 
@@ -370,15 +504,46 @@ def format_markdown(summary: dict[str, Any]) -> str:
     window = summary["window"]
     totals = summary["totals"]
     days = window["days"]
-    llm_cost_cell = _fmt_usd(totals["llm_cost_usd"], schema.COST_ROUND_DIGITS)
-    if _is_unattributed_cost(totals):
-        llm_cost_cell += " (token costs not recorded on runs)"
+    ev_digest, report_digest = _summary_report_digests(summary)
+    unattributed = _is_unattributed_cost(totals)
+    partial = _is_partial_cost(totals)
+    host_zero = float(totals.get("estimated_host_cost_usd", 0.0)) <= 0.0
+
+    if unattributed:
+        llm_cost_cell = "Untracked (token costs not recorded on runs)"
+        total_cost_cell = (
+            "Untracked (LLM untracked; host baseline unset)"
+            if host_zero
+            else f"{_fmt_usd(totals['total_agent_cost_usd'])} (host only; LLM untracked)"
+        )
+    elif partial:
+        llm_cost_cell = (
+            f"{_fmt_usd(totals['llm_cost_usd'], schema.COST_ROUND_DIGITS)} "
+            f"({_partial_label(totals)})"
+        )
+        total_cost_cell = f"{_fmt_usd(totals['total_agent_cost_usd'])} (partial LLM attribution)"
+    else:
+        llm_cost_cell = _fmt_usd(totals["llm_cost_usd"], schema.COST_ROUND_DIGITS)
+        total_cost_cell = _fmt_usd(totals["total_agent_cost_usd"])
+
+    roi_cell = _fmt_roi(totals["verified_roi_ratio"])
+    if totals.get("verified_roi_ratio") is not None:
+        if unattributed:
+            roi_cell += " (host only; LLM untracked)"
+        elif partial:
+            roi_cell += f" ({_partial_label(totals)})"
+
+    pack_note = f" | pack: `{_escape_md_cell(str(window['pack']))}`" if window.get("pack") else ""
     lines = [
         f"# Outcome and Value Summary (Last {days} Days)",
         "",
         _plain_english_takeaway(days, totals),
         "",
-        f"Window: `{window['start']}` to `{window['end']}` (host baseline: {_fmt_usd(window['host_monthly_usd'])}/mo).",
+        (
+            f"Window: `{window['start']}` to `{window['end']}`"
+            f"{pack_note} (host baseline: {_fmt_usd(window['host_monthly_usd'])}/mo)."
+        ),
+        f"Report SHA-256: `{report_digest}` | Evidence SHA-256: `{ev_digest}`.",
         "Modeled monthly savings and verified monthly savings are reported separately and never summed.",
         "",
         "## Executive Totals",
@@ -398,50 +563,133 @@ def format_markdown(summary: dict[str, Any]) -> str:
         f"| Verified monthly savings (realized) | {_fmt_usd(totals['verified_monthly_usd'])}/mo |",
         f"| LLM cost (window) | {llm_cost_cell} |",
         f"| Estimated host cost (window) | {_fmt_usd(totals['estimated_host_cost_usd'])} |",
-        f"| Total agent cost (window) | {_fmt_usd(totals['total_agent_cost_usd'])} |",
-        f"| Verified ROI ratio (window-aligned) | {_fmt_roi(totals['verified_roi_ratio'])} |",
+        f"| Total agent cost (window) | {total_cost_cell} |",
+        f"| Verified ROI ratio (window-aligned) | {roi_cell} |",
         "",
         "## By Capability",
         "",
         (
             "| Capability | Runs | Findings (Fix/Tot) | PRs (Uned/Edit/Closed) | Merge Rate | "
-            "Modeled $/mo | Verified $/mo | LLM $ | Host $ | Total Cost $ | Verified ROI |"
+            "Modeled $/mo | Verified $/mo | LLM $ | Host $ | Total Cost $ | Verified ROI | "
+            "Evidence SHA-256 |"
         ),
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
+    any_partial = partial
     for cap, metrics in summary["by_capability"].items():
+        if _is_partial_cost(metrics):
+            any_partial = True
         lines.append(_md_capability_row(_escape_md_cell(cap), metrics))
     lines.append(_md_capability_row("**TOTAL**", totals))
+    if any_partial:
+        lines.append("")
+        lines.append("*Partial LLM cost attribution: not every run recorded `token_usage.cost_usd`.")
+
+    ev_block = summary.get("evidence") if isinstance(summary.get("evidence"), dict) else {}
+    ev_runs = ev_block.get("runs") if isinstance(ev_block.get("runs"), list) else []
+    lines.extend(
+        [
+            "",
+            "## Evidence and Integrity",
+            "",
+            f"- `report_sha256`: `{report_digest}`",
+            f"- `evidence_sha256`: `{ev_digest}`",
+        ]
+    )
+    if ev_runs:
+        lines.extend(
+            [
+                "",
+                "| Run ID | Capability | Status | Content SHA-256 | Receipt SHA-256s |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for item in ev_runs:
+            receipts = item.get("receipt_sha256s") or []
+            receipt_text = ", ".join(f"`{r}`" for r in receipts[:MAX_CSV_RECEIPT_DIGESTS]) or "none"
+            lines.append(
+                f"| `{_escape_md_cell(str(item.get('run_id', '')))}` | "
+                f"`{_escape_md_cell(str(item.get('capability', '')))}` | "
+                f"`{_escape_md_cell(str(item.get('status', '')))}` | "
+                f"`{_escape_md_cell(str(item.get('run_content_sha256', '')))}` | "
+                f"{receipt_text} |"
+            )
+        if ev_block.get("truncated"):
+            lines.append("")
+            lines.append(
+                f"Showing {len(ev_runs)} of {totals['runs_total']} runs; "
+                "older or additional runs remain reflected in totals and daily rollups."
+            )
+
     lines.extend(["", f"Methodology: {summary['methodology']}"])
     return "\n".join(lines)
 
 
 def _md_capability_row(label: str, m: dict[str, Any]) -> str:
+    if _is_unattributed_cost(m):
+        llm_cell = "Untracked"
+        total_cell = (
+            "Untracked"
+            if float(m.get("estimated_host_cost_usd", 0.0)) <= 0.0
+            else _fmt_usd(m["total_agent_cost_usd"])
+        )
+    elif _is_partial_cost(m):
+        llm_cell = f"{_fmt_usd(m['llm_cost_usd'], schema.COST_ROUND_DIGITS)}*"
+        total_cell = _fmt_usd(m["total_agent_cost_usd"])
+    else:
+        llm_cell = _fmt_usd(m["llm_cost_usd"], schema.COST_ROUND_DIGITS)
+        total_cell = _fmt_usd(m["total_agent_cost_usd"])
+    cap_ev = str(m.get("evidence_sha256") or "")
+    ev_cell = f"`{cap_ev}`" if cap_ev else "N/A"
     return (
         f"| {label} | {m['runs_total']} | {m['findings_fixed']}/{m['findings_total']} | "
         f"{m['prs_merged_unedited']}/{m['prs_merged_edited']}/{m['prs_closed']} | "
         f"{_fmt_rate(m['pr_merge_rate'])} | {_fmt_usd(m['modeled_monthly_usd'])} | "
-        f"{_fmt_usd(m['verified_monthly_usd'])} | {_fmt_usd(m['llm_cost_usd'], schema.COST_ROUND_DIGITS)} | "
+        f"{_fmt_usd(m['verified_monthly_usd'])} | {llm_cell} | "
         f"{_fmt_usd(m['estimated_host_cost_usd'])} | "
-        f"{_fmt_usd(m['total_agent_cost_usd'])} | "
-        f"{_fmt_roi(m['verified_roi_ratio'])} |"
+        f"{total_cell} | "
+        f"{_fmt_roi(m['verified_roi_ratio'])} | {ev_cell} |"
     )
 
 
 def format_csv(summary: dict[str, Any]) -> str:
-    """Render per-capability and totals rows as RFC 4180 CSV."""
+    """Render per-capability and totals rows as RFC 4180 CSV with SHA-256 digests."""
+    ev_digest, report_digest = _summary_report_digests(summary)
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=CSV_COLUMNS, lineterminator="\n")
     writer.writeheader()
     for cap, metrics in summary["by_capability"].items():
-        writer.writerow(_csv_row(_safe_csv_text(cap), metrics))
-    writer.writerow(_csv_row(CSV_TOTAL_LABEL, summary["totals"]))
+        cap_ev = str(metrics.get("evidence_sha256") or "")
+        writer.writerow(
+            _csv_row(_safe_csv_text(cap), metrics, evidence_sha256=cap_ev, report_sha256=report_digest)
+        )
+    writer.writerow(
+        _csv_row(
+            CSV_TOTAL_LABEL,
+            summary["totals"],
+            evidence_sha256=ev_digest,
+            report_sha256=report_digest,
+        )
+    )
     return buf.getvalue()
 
 
-def _csv_row(label: str, m: dict[str, Any]) -> dict[str, Any]:
+def _csv_row(
+    label: str,
+    m: dict[str, Any],
+    *,
+    evidence_sha256: str = "",
+    report_sha256: str = "",
+) -> dict[str, Any]:
+    unattributed = _is_unattributed_cost(m)
+    cost_source = str(
+        m.get("llm_cost_source")
+        or _llm_cost_source(int(m.get("runs_total", 0)), int(m.get("runs_with_cost", 0)))
+    )
+    receipts = m.get("receipt_sha256s") or []
+    receipt_joined = ";".join(str(d) for d in receipts[:MAX_CSV_RECEIPT_DIGESTS])
     row: dict[str, Any] = {
-        "capability": label,
+        "capability": _safe_csv_text(label),
         "runs_total": m["runs_total"],
         "findings_total": m["findings_total"],
         "findings_fixed": m["findings_fixed"],
@@ -457,10 +705,22 @@ def _csv_row(label: str, m: dict[str, Any]) -> dict[str, Any]:
         "pr_unedited_rate": "" if m["pr_unedited_rate"] is None else m["pr_unedited_rate"],
         "modeled_monthly_usd": m["modeled_monthly_usd"],
         "verified_monthly_usd": m["verified_monthly_usd"],
-        "llm_cost_usd": m["llm_cost_usd"],
+        "llm_cost_usd": "" if unattributed else m["llm_cost_usd"],
+        "runs_with_cost": int(m.get("runs_with_cost", 0)),
+        "cost_attribution_coverage": (
+            "" if m.get("cost_attribution_coverage") is None else m["cost_attribution_coverage"]
+        ),
+        "llm_cost_source": _safe_csv_text(cost_source),
         "estimated_host_cost_usd": m["estimated_host_cost_usd"],
-        "total_agent_cost_usd": m["total_agent_cost_usd"],
+        "total_agent_cost_usd": (
+            ""
+            if (unattributed and float(m.get("estimated_host_cost_usd", 0.0)) <= 0.0)
+            else m["total_agent_cost_usd"]
+        ),
         "verified_roi_ratio": "" if m["verified_roi_ratio"] is None else m["verified_roi_ratio"],
+        "evidence_sha256": _safe_csv_text(evidence_sha256),
+        "receipt_sha256s": _safe_csv_text(receipt_joined),
+        "report_sha256": _safe_csv_text(report_sha256),
     }
     for status in schema.SORTED_STATUSES:
         row[f"runs_{status}"] = m["runs_by_status"].get(status, 0)
@@ -474,6 +734,22 @@ def format_card(summary: dict[str, Any]) -> dict[str, Any]:
     days = window["days"]
     by_cap = summary["by_capability"]
 
+    unattributed = _is_unattributed_cost(totals)
+    partial = _is_partial_cost(totals)
+    if unattributed:
+        spend_note = (
+            "untracked"
+            if float(totals.get("estimated_host_cost_usd", 0.0)) <= 0.0
+            else f"{_fmt_usd(totals['total_agent_cost_usd'])} (host only)"
+        )
+        llm_detail = "untracked"
+    elif partial:
+        spend_note = f"{_fmt_usd(totals['total_agent_cost_usd'])} (partial)"
+        llm_detail = f"{_fmt_usd(totals['llm_cost_usd'], schema.COST_ROUND_DIGITS)} ({_partial_label(totals)})"
+    else:
+        spend_note = _fmt_usd(totals["total_agent_cost_usd"])
+        llm_detail = _fmt_usd(totals["llm_cost_usd"], schema.COST_ROUND_DIGITS)
+
     headline = _clip_line(
         f"Outcome and value summary ({days}d): "
         f"{_fmt_usd(totals['verified_monthly_usd'])}/mo verified",
@@ -482,7 +758,7 @@ def format_card(summary: dict[str, Any]) -> dict[str, Any]:
     note = _clip_line(
         f"{totals['runs_total']} runs across {len(by_cap)} capabilities | "
         f"ROI {_fmt_roi(totals['verified_roi_ratio'])} | "
-        f"spend {_fmt_usd(totals['total_agent_cost_usd'])}",
+        f"spend {spend_note}",
         CHAT_NOTE_MAX,
     )
     detail = _clip_text(
@@ -491,8 +767,8 @@ def format_card(summary: dict[str, Any]) -> dict[str, Any]:
                 f"Modeled savings (estimate): {_fmt_usd(totals['modeled_monthly_usd'])}/mo",
                 f"Verified savings (realized): {_fmt_usd(totals['verified_monthly_usd'])}/mo",
                 (
-                    f"Agent spend: {_fmt_usd(totals['total_agent_cost_usd'])} "
-                    f"(LLM {_fmt_usd(totals['llm_cost_usd'], schema.COST_ROUND_DIGITS)}, "
+                    f"Agent spend: {spend_note} "
+                    f"(LLM {llm_detail}, "
                     f"host {_fmt_usd(totals['estimated_host_cost_usd'], schema.COST_ROUND_DIGITS)})"
                 ),
                 (

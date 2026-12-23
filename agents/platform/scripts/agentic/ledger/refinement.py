@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from . import aggregator, schema
+from . import aggregator, evidence, schema
 from .store import OutcomeStore
 
 DEFAULT_REFINEMENT_DAYS = 30
@@ -216,7 +216,7 @@ def _build_pr_body(
     for item in triggers:
         metrics_lines.append(f"- `{item['code']}`: {item['detail']}")
 
-    yaml_block = f"```yaml\n{yaml_text.rstrip()}\n```"
+    yaml_block = evidence.markdown_code_fence(yaml_text.rstrip(), "yaml")
     sections = [
         "\n".join(lines),
         _render_details(f"Observed metrics (last {window_days} days)", "\n".join(metrics_lines)),
