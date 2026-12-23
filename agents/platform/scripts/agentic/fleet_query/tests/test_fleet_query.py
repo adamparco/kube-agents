@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
 import gzip
 import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -17,8 +19,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import api_policy
-from agentic.fleet_query import (
+SCRIPTS_DIR = Path(__file__).resolve().parents[3]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import api_policy  # noqa: E402
+from agentic.fleet_query import (  # noqa: E402
     ANALYSIS_SCHEMA,
     EXIT_ERROR,
     EXIT_INVALID_ARGS,
@@ -818,7 +824,6 @@ class CliExitCodeTest(unittest.TestCase):
         self.assertIsNone(spec_miss)
 
     def test_knowledge_sandbox_fetch_bounded_timeout(self):
-        import threading
         from agentic.fleet_query import FleetQueryError
 
         gate = threading.Event()
@@ -1549,6 +1554,453 @@ class ScalePhase1Test(unittest.TestCase):
         self.assertEqual(report["summary"]["drifted"], sum(summary["grouped"].values()))
         self.assertIn("us-central1", summary["grouped"])
         self.assertIn("europe-west1", summary["grouped"])
+
+
+class AdversarialReviewRegressionTest(unittest.TestCase):
+    """Regression tests covering P0/P1 security and correctness findings."""
+
+    def test_k8s_raw_path_hardening_and_list_secret_blocking(self):
+        called = False
+
+        def runner(argv, timeout):
+            nonlocal called
+            called = True
+            return _ok_json({"kind": "PodList", "items": []})
+
+        for bad_raw in (
+            "/api/v1/%2573ecrets",
+            "/api/v1/nodes/n1/proxy/metrics",
+            "/api/v1/namespaces/kube-system/pods/p1/log",
+            "/api/v1/namespaces/default/pods/p1/exec",
+            "/api/v1/pods?watch=true",
+            "/api/v1/pods?limit=10;watch=true",
+            "/api/v1/pods?labelSelector=a&labelSelector=b",
+            "/api/v1/secrets;foo=1",
+            "/api/v1/pods;foo=1",
+            "/api/v1/pods#frag",
+            "/api/v1/%2e%2e/secrets",
+            "/api/v1/pods%2f..%2fsecrets",
+        ):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(PolicyRefusedError):
+                    query_k8s(resource=bad_raw, contexts=["ctx-a"], runner=runner)
+        self.assertFalse(called)
+
+        # Secret wrapped inside a generic kind: List must be blocked without leaking data.
+        def list_secret_runner(argv, timeout):
+            return _ok_json(
+                {
+                    "kind": "List",
+                    "items": [
+                        {"kind": "ConfigMap", "metadata": {"name": "cm1"}},
+                        {"kind": "Secret", "metadata": {"name": "s1"}, "data": {"k": "dmFs"}},
+                    ],
+                }
+            )
+
+        res = query_k8s(resource="configmaps", contexts=["ctx-a"], runner=list_secret_runner, environ={})
+        self.assertEqual(0, res["clusters_succeeded"])
+        self.assertEqual(1, res["clusters_failed"])
+        self.assertEqual([], res["rows"])
+        self.assertEqual(0, res["items_matched"])
+        self.assertIn("refused by policy", res["errors"][0]["error"].lower())
+
+        # Discovered resource with non-secret plural but kind Secret is blocked before fetch.
+        seen_cmds: list[list[str]] = []
+
+        def alias_secret_runner(argv, timeout):
+            seen_cmds.append(list(argv))
+            if "api-resources" in argv:
+                return 0, b"vaultitems   vi   v1   true   Secret\n", b"", 1
+            raise AssertionError("must not fetch resource with kind Secret")
+
+        alias_res = query_k8s(resource="vaultitems", contexts=["ctx-a"], runner=alias_secret_runner, environ={})
+        self.assertEqual(0, alias_res["clusters_succeeded"])
+        self.assertEqual(1, len(seen_cmds))
+        self.assertIn("refused by policy", alias_res["errors"][0]["error"].lower())
+
+    def test_k8s_chunked_get_fallback_for_raw_blocked_resources(self):
+        # With broker env active, KNOWN_RESOURCES outside KUBECTL_RAW_COLLECTIONS use chunked get.
+        seen_broker: list[list[str]] = []
+
+        def broker_runner(argv, timeout):
+            seen_broker.append(list(argv))
+            return _ok_json({"kind": "ConfigMapList", "items": [{"metadata": {"name": "cm1", "namespace": "default"}}]})
+
+        res = query_k8s(
+            resource="configmaps",
+            namespace="default",
+            contexts=["ctx-a"],
+            page_size=100,
+            runner=broker_runner,
+            environ={"CREDENTIAL_PROXY_URL": "http://127.0.0.1:8080"},
+        )
+        self.assertEqual(1, res["clusters_succeeded"])
+        self.assertEqual(["cm1"], [r["name"] for r in res["rows"]])
+        self.assertNotIn("--raw", seen_broker[0])
+        self.assertIn("--chunk-size=100", seen_broker[0])
+        self.assertIn("-o", seen_broker[0])
+
+        # Without broker env, if a runner returns kubernetes.raw-path refusal, fall back once.
+        seen_fallback: list[list[str]] = []
+
+        def fallback_runner(argv, timeout):
+            seen_fallback.append(list(argv))
+            if "--raw" in argv:
+                return 1, b"", b"kubernetes.raw-path: not a collection a raw read may page", 1
+            return _ok_json({"kind": "CustomResourceDefinitionList", "items": [{"metadata": {"name": "foos.example.io"}}]})
+
+        fb_res = query_k8s(resource="crds", contexts=["ctx-a"], runner=fallback_runner, environ={})
+        self.assertEqual(1, fb_res["clusters_succeeded"])
+        self.assertEqual(2, len(seen_fallback))
+        self.assertIn("--raw", seen_fallback[0])
+        self.assertNotIn("--raw", seen_fallback[1])
+        self.assertEqual(["foos.example.io"], [r["name"] for r in fb_res["rows"]])
+
+        # Explicit raw paths never fall back.
+        raw_res = query_k8s(
+            resource="/api/v1/configmaps",
+            contexts=["ctx-a"],
+            runner=lambda argv, timeout: (1, b"", b"kubernetes.raw-path: refused", 1),
+            environ={},
+        )
+        self.assertEqual(0, raw_res["clusters_succeeded"])
+        self.assertEqual(1, raw_res["clusters_failed"])
+
+    def test_k8s_first_target_deferred_cursor_and_failed_cluster_totals(self):
+        # First target deferred with empty cursor yields non-empty inclusive cursor.
+        fake_now = [100.0]
+
+        def expired_clock():
+            val = fake_now[0]
+            fake_now[0] += 10.0
+            return val
+
+        res_empty = query_k8s(
+            resource="pods",
+            contexts=["b", "c"],
+            max_workers=1,
+            total_timeout_seconds=1.0,
+            clock=expired_clock,
+            runner=lambda argv, timeout: _ok_json({"kind": "PodList", "items": []}),
+            environ={},
+        )
+        self.assertEqual(2, res_empty["clusters_deferred"])
+        self.assertEqual("include:b", res_empty["next_cursor"])
+        self.assertTrue(res_empty["resume_required"])
+        self.assertTrue(res_empty["next_cursor_inclusive"])
+        self.assertEqual("b", res_empty["resume_from_context"])
+
+        # First target deferred after cursor="a" returns include:b (distinct from "a").
+        fake_now[0] = 100.0
+        res_after = query_k8s(
+            resource="pods",
+            contexts=["a", "b", "c"],
+            cursor="a",
+            max_workers=1,
+            total_timeout_seconds=1.0,
+            clock=expired_clock,
+            runner=lambda argv, timeout: _ok_json({"kind": "PodList", "items": []}),
+            environ={},
+        )
+        self.assertEqual("include:b", res_after["next_cursor"])
+        self.assertNotEqual("a", res_after["next_cursor"])
+        self.assertTrue(res_after["cursor_advanced"])
+
+        # Passing include:b back resumes inclusively at "b", skipping "a".
+        targets = [discovery.parse_context_name(c) for c in ("a", "b", "c")]
+        page, next_cur = discovery.paginate_targets(targets, cursor="include:b", page_clusters=2)
+        self.assertEqual(["b", "c"], [t.context for t in page])
+        self.assertEqual("", next_cur)
+
+        # Page-2 failure excludes partial matches from items_matched and aggregates.total.
+        calls = [0]
+
+        def p2_fail_runner(argv, timeout):
+            calls[0] += 1
+            if calls[0] == 1:
+                return _ok_json({"kind": "PodList", "metadata": {"continue": "t2"}, "items": [{"metadata": {"name": "p1"}}]})
+            return 1, b"", b"HTTP 500 internal error", 1
+
+        fail_res = query_k8s(resource="pods", contexts=["ctx-a"], max_retries=0, runner=p2_fail_runner, environ={})
+        self.assertEqual(0, fail_res["clusters_succeeded"])
+        self.assertEqual(1, fail_res["clusters_failed"])
+        self.assertEqual(0, fail_res["items_scanned"])
+        self.assertEqual(0, fail_res["items_matched"])
+        self.assertEqual(0, fail_res["aggregates"]["total"])
+        self.assertEqual({}, fail_res["aggregates"]["by_cluster"])
+        self.assertEqual(1, fail_res["partial_items_matched"])
+
+    def test_gcp_aggregated_pagination_restore_plans_page2_403_and_adc_sanitization(self):
+        # 1. aggregated/commitments dict items merge across pages.
+        class AggSession:
+            def get(self, url, timeout):
+                if "pageToken=p2" in url:
+                    body = {
+                        "items": {
+                            "regions/us-central1": {"commitments": [{"name": "c2"}]},
+                            "regions/europe-west1": {"commitments": [{"name": "c3"}]},
+                        }
+                    }
+                else:
+                    body = {
+                        "items": {"regions/us-central1": {"commitments": [{"name": "c1"}]}},
+                        "nextPageToken": "p2",
+                    }
+                return SimpleNamespace(status_code=200, content=json.dumps(body).encode("utf-8"))
+
+        agg = query_gcp(
+            path="compute.googleapis.com/compute/v1/projects/proj-a/aggregated/commitments",
+            paginate=True,
+            auth_mode="broker",
+            environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+            broker_session_factory=AggSession,
+        )
+        self.assertEqual(2, agg["pages_fetched"])
+        self.assertEqual(["c1", "c2"], [c["name"] for c in agg["data"]["items"]["regions/us-central1"]["commitments"]])
+        self.assertEqual(["c3"], [c["name"] for c in agg["data"]["items"]["regions/europe-west1"]["commitments"]])
+
+        # 2. restorePlans preferred even when unreachable appears first.
+        class RestorePlanSession:
+            def get(self, url, timeout):
+                if "pageToken=p2" in url:
+                    body = {"unreachable": ["locations/b"], "restorePlans": [{"name": "rp2"}]}
+                else:
+                    body = {"unreachable": ["locations/a"], "restorePlans": [{"name": "rp1"}], "nextPageToken": "p2"}
+                return SimpleNamespace(status_code=200, content=json.dumps(body).encode("utf-8"))
+
+        rp = query_gcp(
+            path="gkebackup.googleapis.com/v1/projects/proj-a/locations/-/restorePlans",
+            paginate=True,
+            auth_mode="broker",
+            environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+            broker_session_factory=RestorePlanSession,
+        )
+        self.assertEqual(["rp1", "rp2"], [r["name"] for r in rp["data"]["restorePlans"]])
+
+        # 3. Page-2 403 SECURITY_POLICY_BLOCKED raises PolicyRefusedError.
+        class Page2BlockSession:
+            def get(self, url, timeout):
+                if "pageToken=p2" in url:
+                    return SimpleNamespace(
+                        status_code=403,
+                        content=json.dumps({"code": "SECURITY_POLICY_BLOCKED", "message": "blocked"}).encode("utf-8"),
+                    )
+                return SimpleNamespace(status_code=200, content=b'{"services":[{"id":"1"}],"nextPageToken":"p2"}')
+
+        with self.assertRaises(PolicyRefusedError):
+            query_gcp(
+                path="cloudbilling.googleapis.com/v1/services",
+                paginate=True,
+                auth_mode="broker",
+                environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+                broker_session_factory=Page2BlockSession,
+            )
+
+        # 4. Multi-project mode does not swallow PolicyRefusedError (route or broker 403).
+        with self.assertRaises(PolicyRefusedError):
+            query_gcp(
+                path="storage.googleapis.com/storage/v1/b?project={project}",
+                projects=["proj-a"],
+                auth_mode="broker",
+                environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+            )
+
+        with self.assertRaises(PolicyRefusedError):
+            query_gcp(
+                path="logging.googleapis.com/v2/projects/{project}/sinks",
+                projects=["proj-a"],
+                auth_mode="broker",
+                environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+                broker_session_factory=lambda: SimpleNamespace(
+                    get=lambda url, timeout: SimpleNamespace(
+                        status_code=403,
+                        content=b'{"code":"SECURITY_POLICY_BLOCKED","message":"nope"}',
+                    )
+                ),
+            )
+
+        # 5. ADC mode strips credential query keys and enforces upstream_fields strictly.
+        gcp.clear_adc_token_cache()
+        seen_urls: list[str] = []
+
+        class InspectSession:
+            def get(self, url, *, headers, timeout, allow_redirects, stream=True):
+                seen_urls.append(url)
+                return SimpleNamespace(status_code=200, content=b'{"clusters":[]}')
+
+        query_gcp(
+            path="container.googleapis.com/v1/projects/proj-a/locations/-/clusters?filter=my_fields=1&fields=masterAuth&$fields=*&key=secret1&%61ccess_token=tok2;oauth_token=tok3",
+            auth_mode="adc",
+            runner=lambda argv, timeout: (0, b"adc-tok", b"", 1),
+            adc_session_factory=InspectSession,
+        )
+        sent = seen_urls[0]
+        self.assertNotIn("secret1", sent)
+        self.assertNotIn("tok2", sent)
+        self.assertNotIn("tok3", sent)
+        self.assertNotIn("masterAuth", sent)
+        self.assertNotIn("$fields", sent)
+        self.assertIn("filter=my_fields=1", sent)
+        self.assertIn("fields=clusters(", sent)
+
+    def test_pricing_cache_fallback_no_poisoning_and_autopilot_zero_note(self):
+        import cloud_billing_pricing as cbp
+        import credential_proxy_client
+
+        # Broker unreachable with cache_dir and require_live=False falls back and does not poison offline=False cache.
+        class FailingSession:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cbp, "_broker_relay_configured", return_value=True), \
+                 mock.patch.object(credential_proxy_client, "ApiSession", return_value=FailingSession()), \
+                 mock.patch.object(cbp, "resolve_catalog_service_ids", side_effect=ConnectionError("broker down")):
+                res = estimate_price(
+                    cpu_cores=1.0,
+                    memory_gib=4.0,
+                    region="us-central1",
+                    offline=False,
+                    require_live=False,
+                    cache_dir=tmp,
+                )
+            self.assertEqual(cbp.PRICING_SOURCE_CATALOG_REFERENCE, res["source"])
+            # Ensure reference catalog was NOT cached under offline=False.
+            cache = FileTTLCache(tmp)
+            hit, _ = cache.get(pricing._region_rates_cache_key(cache, "us-central1", False))
+            self.assertFalse(hit)
+
+            # With require_live=True, failure raises InvalidQueryError.
+            with mock.patch.object(cbp, "_broker_relay_configured", return_value=True), \
+                 mock.patch.object(credential_proxy_client, "ApiSession", return_value=FailingSession()), \
+                 mock.patch.object(cbp, "resolve_catalog_service_ids", side_effect=ConnectionError("broker down")):
+                with self.assertRaises(InvalidQueryError):
+                    estimate_price(
+                        cpu_cores=1.0,
+                        memory_gib=4.0,
+                        region="us-central1",
+                        offline=False,
+                        require_live=True,
+                        cache_dir=tmp,
+                    )
+
+        # Autopilot with memory_gib=0 attaches explicit delta warning note without altering ratio math.
+        ap_zero = estimate_price(cpu_cores=0.55, memory_gib=0.0, mode="autopilot", offline=True)
+        pad_info = ap_zero["breakdown"]["autopilot_ratio_padding"]
+        self.assertTrue(pad_info["padded"])
+        self.assertEqual(0.55, pad_info["billed_memory_gib"])
+        self.assertIn("delta", pad_info.get("note", "").lower())
+
+    def test_analyzer_recursion_error_and_non_finite_timeout(self):
+        deep_code = "1+" * 30000 + "1"
+        res = run_analysis(code=deep_code, data={})
+        self.assertEqual("error", res["status"])
+        self.assertIn("RecursionError", res["error"])
+
+        for bad_to in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=bad_to):
+                with self.assertRaises(InvalidQueryError):
+                    run_analysis(code="1+1", data={}, timeout_seconds=bad_to)
+
+        exc_res = run_analysis(code="try:\n    pass\nexcept Exception as __builtins__:\n    pass\n", data={})
+        self.assertEqual("refused", exc_res["status"])
+
+    def test_discovery_resolved_scope_v1_clusters_ref_and_scope_required(self):
+        import fleet_scope_targets
+
+        # Standalone fallback (fleet_scope_targets absent) handles v1 resolved-scope.json with clustersRef + digest.
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            listing_bytes = gzip.compress(
+                json.dumps({
+                    "member-a": {"at": "2026-12-22T00:00:00Z", "clusters": [["us-central1", "c1"]]},
+                    "excl-proj": {"at": "2026-12-22T00:00:00Z", "clusters": [["us-central1", "bad"]]},
+                }).encode("utf-8")
+            )
+            listing_path = tp / "scope-clusters.json.gz"
+            listing_path.write_bytes(listing_bytes)
+            digest = hashlib.sha256(listing_bytes).hexdigest()
+
+            scope_doc = {
+                "v": 1,
+                "resolvedAt": "2026-12-22T00:00:00Z",
+                "state": "ok",
+                "memberHash": "abc123",
+                "excludedProjects": ["excl-proj"],
+                "projects": [
+                    {"id": "member-a", "via": ["folders/1"], "outcome": "ok", "confirmedAt": "2026-12-22T00:00:00Z"},
+                    {"id": "excl-proj", "via": ["folders/1"], "outcome": "ok", "confirmedAt": "2026-12-22T00:00:00Z"},
+                ],
+                "clustersRef": {"resolvedAt": "2026-12-22T00:00:00Z", "sha256": digest},
+            }
+            scope_path = tp / "resolved-scope.json"
+            scope_path.write_text(json.dumps(scope_doc), encoding="utf-8")
+
+            with mock.patch("importlib.import_module", side_effect=ImportError("no fleet_scope_targets")):
+                targets = discovery.discover_scope_targets(scope_file=str(scope_path), clusters_file=str(listing_path))
+            self.assertEqual(["gke_member-a_us-central1_c1"], [t.context for t in targets])
+
+            # Digest mismatch yields empty list (never loads unverified clusters_file).
+            bad_doc = {**scope_doc, "clustersRef": {"resolvedAt": "2026-12-22T00:00:00Z", "sha256": "0" * 64}}
+            scope_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+            err_buf = io.StringIO()
+            with mock.patch("importlib.import_module", side_effect=ImportError("no fleet_scope_targets")), \
+                 redirect_stderr(err_buf):
+                bad_targets = discovery.discover_scope_targets(scope_file=str(scope_path), clusters_file=str(listing_path))
+            self.assertEqual([], bad_targets)
+            self.assertIn("digest mismatch", err_buf.getvalue())
+
+            # projects: [] with excludedProjects must NOT treat excludedProjects as targets.
+            empty_doc = {
+                "v": 1,
+                "resolvedAt": "2026-12-22T00:00:00Z",
+                "state": "ok",
+                "excludedProjects": ["excl-proj"],
+                "projects": [],
+            }
+            scope_path.write_text(json.dumps(empty_doc), encoding="utf-8")
+            with mock.patch("importlib.import_module", side_effect=ImportError("no fleet_scope_targets")):
+                self.assertEqual([], discovery.discover_scope_targets(scope_file=str(scope_path)))
+                self.assertEqual([], discovery.load_clusters_file(str(scope_path)))
+
+        # ScopeRequired fails closed with PolicyRefusedError (exit code 3 in CLI).
+        with mock.patch.object(fleet_scope_targets, "list_scope_clusters", side_effect=fleet_scope_targets.ScopeRequired("scope required")):
+            with self.assertRaises(PolicyRefusedError):
+                discovery.discover_scope_targets(scope_file="/tmp/fake-scope.json")
+            code, out, _ = _run_cli(["k8s", "--resource", "nodes", "--scope-file", "/tmp/fake-scope.json"])
+            self.assertEqual(EXIT_POLICY_REFUSED, code)
+            self.assertEqual("refused", json.loads(out)["status"])
+
+    def test_knowledge_no_xml_import_and_safe_feed_parsing(self):
+        source = Path(knowledge.__file__).resolve().read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual("xml", alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotEqual("xml", node.module.split(".", 1)[0])
+
+        # Namespaced Atom with CDATA parses cleanly.
+        atom_cdata = (
+            '<?xml version="1.0"?>'
+            '<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">'
+            "<atom:entry><atom:id>gcp-99</atom:id><atom:title>GCP-2026-099 Critical</atom:title>"
+            '<atom:link href="https://docs.cloud.google.com/b/99"/>'
+            "<atom:published>2026-12-20T00:00:00Z</atom:published>"
+            "<atom:content><![CDATA[<p>Fixes CVE-2026-77777 in 1.32.1-gke.100</p>]]></atom:content>"
+            "</atom:entry></atom:feed>"
+        ).encode("utf-8")
+        parsed = knowledge.parse_bulletins(atom_cdata)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("gcp-99", parsed[0]["id"])
+        self.assertEqual("https://docs.cloud.google.com/b/99", parsed[0]["link"])
+        self.assertEqual(["CVE-2026-77777"], parsed[0]["cves"])
+        self.assertEqual(["1.32.1-gke.100"], parsed[0]["versions"])
+
+        # DOCTYPE / ENTITY payloads do not expand entities.
+        xxe = b'<!DOCTYPE feed [<!ENTITY xxe "LEAKED">]><feed><entry><title>&xxe;</title></entry></feed>'
+        self.assertNotIn("LEAKED", json.dumps(knowledge.parse_bulletins(xxe)))
 
 
 if __name__ == "__main__":

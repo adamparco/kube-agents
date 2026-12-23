@@ -672,6 +672,11 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("iam", "service-accounts", "get-iam-policy"),
         ("info",),
         ("logging", "read"),
+        # Project-scoped Cloud Logging sink metadata read (destination, filter,
+        # disabled). Matches api_policy.LOGGING_SINKS_LIST_RULE; --billing-account,
+        # --folder, and --organization stay refused by the global flag policy, and
+        # all sink mutations (create, update, delete) stay refused.
+        ("logging", "sinks", "list"),
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),

@@ -306,6 +306,9 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
             elif isinstance(node, ast.arg):
                 if node.arg.startswith("__") or node.arg in FORBIDDEN_NAMES:
                     violations.append(f"disallowed parameter name: {node.arg}")
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name and (node.name.startswith("__") or node.name in FORBIDDEN_NAMES):
+                    violations.append(f"disallowed exception name: {node.name}")
             for child in ast.iter_child_nodes(node):
                 stack.append((child, depth + 1))
         return violations
@@ -382,8 +385,8 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
 
         try:
             tree = ast.parse(source, mode="exec")
-        except SyntaxError as exc:
-            _emit({"status": "error", "result": None, "stdout": "", "error": f"SyntaxError: {exc}"})
+        except (SyntaxError, RecursionError, MemoryError, ValueError) as exc:
+            _emit({"status": "error", "result": None, "stdout": "", "error": f"{type(exc).__name__}: {exc}"})
             return
 
         violations = _validate(tree)
@@ -401,7 +404,11 @@ _CHILD_RUNNER_SCRIPT = textwrap.dedent(
                 )
                 ast.fix_missing_locations(tree)
 
-        compiled = compile(tree, "<analysis>", "exec")
+        try:
+            compiled = compile(tree, "<analysis>", "exec")
+        except (RecursionError, MemoryError, ValueError) as exc:
+            _emit({"status": "error", "result": None, "stdout": "", "error": f"{type(exc).__name__}: {exc}"})
+            return
         # CPython's datetime.strftime/strptime look up __builtins__["__import__"]
         # at call time for already-loaded time/_strptime. AST still forbids all
         # user import statements and __import__ references, and this stub returns
@@ -555,6 +562,9 @@ def validate_code_ast(source: str) -> list[str]:
         elif isinstance(node, ast.arg):
             if node.arg.startswith(DUNDER_PREFIX) or node.arg in FORBIDDEN_NAMES:
                 violations.append(f"disallowed parameter name: {node.arg}")
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name and (node.name.startswith(DUNDER_PREFIX) or node.name in FORBIDDEN_NAMES):
+                violations.append(f"disallowed exception name: {node.name}")
         for child in ast.iter_child_nodes(node):
             stack.append((child, depth + 1))
     return violations
@@ -636,8 +646,8 @@ def run_analysis(
     max_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> dict[str, Any]:
     """Run AST-validated Python analysis *code* over *data* in an isolated subprocess."""
-    if timeout_seconds <= 0 or timeout_seconds > MAX_TIMEOUT_SECONDS:
-        raise InvalidQueryError(f"--timeout must be between 0 and {MAX_TIMEOUT_SECONDS}s")
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0 or timeout_seconds > MAX_TIMEOUT_SECONDS:
+        raise InvalidQueryError(f"--timeout must be a finite number between 0 and {MAX_TIMEOUT_SECONDS}s")
     if max_bytes < MIN_MAX_OUTPUT_BYTES or max_bytes > MAX_INPUT_BYTES:
         raise InvalidQueryError(f"--max-bytes must be between {MIN_MAX_OUTPUT_BYTES} and {MAX_INPUT_BYTES}")
     if len(code.encode(UTF8_ENCODING)) > MAX_CODE_BYTES:
@@ -646,9 +656,9 @@ def run_analysis(
     started = time.monotonic()
     try:
         violations = validate_code_ast(code)
-    except SyntaxError as exc:
+    except (SyntaxError, RecursionError, MemoryError, ValueError) as exc:
         elapsed = int(round((time.monotonic() - started) * MILLISECONDS_PER_SECOND))
-        return _envelope(STATUS_ERROR, None, "", f"SyntaxError: {exc}", elapsed)
+        return _envelope(STATUS_ERROR, None, "", f"{type(exc).__name__}: {exc}", elapsed)
 
     if violations:
         elapsed = int(round((time.monotonic() - started) * MILLISECONDS_PER_SECOND))

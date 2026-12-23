@@ -4312,3 +4312,56 @@ class IamServiceAccountPolicyReadTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 decision = evaluate(argv)
                 self.assertFalse(decision.allowed, f"unexpectedly allowed: {argv}")
+
+    def test_logging_sinks_list_allowed_and_mutations_or_broader_scopes_refused(self):
+        for argv in (
+            ["gcloud", "logging", "sinks", "list"],
+            ["gcloud", "logging", "sinks", "list", "--project=my-project", "--format=json"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, decision.message)
+        for argv in (
+            ["gcloud", "logging", "sinks", "list", "--billing-account=012345-6789AB-CDEF01"],
+            ["gcloud", "logging", "sinks", "list", "--folder=123"],
+            ["gcloud", "logging", "sinks", "list", "--organization=123"],
+            ["gcloud", "logging", "sinks", "create", "s1", "storage.googleapis.com/b"],
+            ["gcloud", "logging", "sinks", "update", "s1", "storage.googleapis.com/b"],
+            ["gcloud", "logging", "sinks", "delete", "s1"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, f"unexpectedly allowed: {argv}")
+
+    def test_task_confinement_iam_get_iam_policy(self):
+        import task_confinement
+
+        target = task_confinement.ClusterTarget(project="my-project", location="us-central1", cluster="c1")
+        for ok_sa in (
+            "app@my-project.iam.gserviceaccount.com",
+            "projects/my-project/serviceAccounts/app@my-project.iam.gserviceaccount.com",
+            "projects/my-project/serviceAccounts/123456789012345678901",
+        ):
+            with self.subTest(ok_sa=ok_sa):
+                confined = task_confinement.confine(
+                    ["gcloud", "iam", "service-accounts", "get-iam-policy", ok_sa],
+                    None,
+                    target,
+                )
+                self.assertIn("--project=my-project", confined.argv)
+        for bad_sa in (
+            "app@other-project.iam.gserviceaccount.com",
+            "-",
+            "123456789012345678901",
+            "123456789012-compute@developer.gserviceaccount.com",
+            "projects/-/serviceAccounts/app@my-project.iam.gserviceaccount.com",
+            "projects/other-project/serviceAccounts/app@my-project.iam.gserviceaccount.com",
+            "projects/my-project/serviceAccounts/app@other-project.iam.gserviceaccount.com",
+        ):
+            with self.subTest(bad_sa=bad_sa):
+                with self.assertRaises(task_confinement.ConfinementRefusal):
+                    task_confinement.confine(
+                        ["gcloud", "iam", "service-accounts", "get-iam-policy", bad_sa, "--project=my-project"],
+                        None,
+                        target,
+                    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -46,9 +47,9 @@ DEFAULT_ENCODING = "utf-8"
 CRITERIA_REVISION_HEX_LEN = 16
 MIN_PACK_VERSION = 1
 CRON_FIELD_COUNT = 5
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-RED_LINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
-SUBJECT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+RED_LINE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}\Z")
+SUBJECT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 # Enumerated domain values.
 KIND_AUDIT = "audit"
@@ -67,15 +68,30 @@ VALID_KINDS = frozenset({
 })
 SILENT_ON_CLEAN_KINDS = frozenset({KIND_AUDIT, KIND_OPTIMIZER})
 
-VALID_RISK_TIERS = frozenset({"low", "medium", "high", "critical"})
+RISK_TIER_RANK: dict[str, int] = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "critical": 3,
+}
+VALID_RISK_TIERS = frozenset(RISK_TIER_RANK.keys())
 SCOPE_DEFAULT_FLEET = "fleet"
-VALID_SCOPE_DEFAULTS = frozenset({SCOPE_DEFAULT_FLEET, "cluster", "namespace", "pr"})
+# Higher rank means narrower default execution scope.
+SCOPE_DEFAULT_RANK: dict[str, int] = {
+    SCOPE_DEFAULT_FLEET: 0,
+    "cluster": 1,
+    "namespace": 2,
+    "pr": 3,
+}
+VALID_SCOPE_DEFAULTS = frozenset(SCOPE_DEFAULT_RANK.keys())
 VERIFICATION_MODE_ADVISORY = "advisory"
-VALID_VERIFICATION_MODES = frozenset({
-    VERIFICATION_MODE_ADVISORY,
-    "pre-pr",
-    "automerge-eligible",
-})
+# Higher rank means stricter verification / less automated write authority.
+VERIFICATION_MODE_RANK: dict[str, int] = {
+    "automerge-eligible": 0,
+    "pre-pr": 1,
+    VERIFICATION_MODE_ADVISORY: 2,
+}
+VALID_VERIFICATION_MODES = frozenset(VERIFICATION_MODE_RANK.keys())
 
 TRIGGER_CHAT = "chat"
 TRIGGER_SCHEDULE = "schedule"
@@ -161,6 +177,7 @@ KEY_STATE = "state"
 KEY_ADAPTER = "adapter"
 KEY_LABELS = "labels"
 KEY_LABEL_ANY = "label_any"
+KEY_NAMESPACES = "namespaces"
 
 KEY_GROUP_BY = "group_by"
 KEY_TARGET_REPO = "target_repo"
@@ -177,11 +194,13 @@ KEY_SHARD_BY = "shard_by"
 DELIVERY_MODE_ROLLUP_ISSUE = "rollup-issue"
 DELIVERY_MODE_WAVE_PR = "wave-pr"
 DELIVERY_MODE_SINGLE_PR = "single-pr"
-VALID_DELIVERY_MODES = frozenset({
-    DELIVERY_MODE_ROLLUP_ISSUE,
-    DELIVERY_MODE_WAVE_PR,
-    DELIVERY_MODE_SINGLE_PR,
-})
+# Higher rank means narrower / less automated delivery fan-out.
+DELIVERY_MODE_RANK: dict[str, int] = {
+    DELIVERY_MODE_WAVE_PR: 0,
+    DELIVERY_MODE_SINGLE_PR: 1,
+    DELIVERY_MODE_ROLLUP_ISSUE: 2,
+}
+VALID_DELIVERY_MODES = frozenset(DELIVERY_MODE_RANK.keys())
 VALID_DELIVERY_GROUP_BY = frozenset({"fleet", "repo", "cohort", "region", "rule"})
 VALID_DELIVERY_TARGET_REPO = frozenset({"primary-gitops", "owning-repo"})
 VALID_DELIVERY_SHARD_BY = frozenset({"none", "cluster", "project", "region"})
@@ -259,6 +278,7 @@ ALLOWED_EVENT_RULE_KEYS = frozenset({
     KEY_ADAPTER,
     KEY_LABELS,
     KEY_LABEL_ANY,
+    KEY_NAMESPACES,
 })
 ALLOWED_SCOPE_KEYS = frozenset({KEY_DEFAULT, KEY_ALLOW_OVERRIDE})
 ALLOWED_VERIFICATION_KEYS = frozenset({KEY_MODE, KEY_REQUIRE_RECEIPTS, KEY_INVARIANTS})
@@ -458,8 +478,12 @@ def is_strict_int(value: Any) -> bool:
 
 
 def is_strict_number(value: Any) -> bool:
-    """True when `value` is an `int` or `float` and not a `bool`."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """True when `value` is a finite `int` or `float` and not a `bool`."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def values_equal(left: Any, right: Any) -> bool:
@@ -631,7 +655,7 @@ def validate_red_lines_list(raw: Any, prefix: str) -> tuple[list[dict[str, str]]
             errors.append(f"{loc}: unknown keys {unknown}")
         rl_id = item.get(KEY_ID)
         desc = item.get(KEY_DESCRIPTION)
-        if not isinstance(rl_id, str) or not RED_LINE_ID_RE.match(rl_id):
+        if not isinstance(rl_id, str) or not RED_LINE_ID_RE.fullmatch(rl_id):
             errors.append(f"{loc}.{KEY_ID}: must match {RED_LINE_ID_RE.pattern}")
         elif rl_id in seen_ids:
             errors.append(f"{loc}.{KEY_ID}: duplicate red_line id '{rl_id}'")
@@ -822,7 +846,22 @@ def _validate_triggers(triggers: Any, errors: list[str]) -> dict[str, Any]:
                             f"{loc}.{KEY_LABEL_ANY}: must be a non-empty mapping of string keys "
                             "to scalar values or non-empty lists of scalars"
                         )
-                norm_events.append(copy.deepcopy(rule))
+                if KEY_NAMESPACES in rule and rule[KEY_NAMESPACES] is not None:
+                    raw_namespaces = rule[KEY_NAMESPACES]
+                    if not isinstance(raw_namespaces, list) or not all(
+                        _is_non_empty_str(item) for item in raw_namespaces
+                    ):
+                        errors.append(
+                            f"{loc}.{KEY_NAMESPACES}: must be a list of non-empty strings"
+                        )
+                elif KEY_NAMESPACES in rule and rule[KEY_NAMESPACES] is None:
+                    errors.append(f"{loc}.{KEY_NAMESPACES}: must be a list of non-empty strings")
+                norm_rule = copy.deepcopy(rule)
+                if isinstance(norm_rule.get(KEY_NAMESPACES), list) and all(
+                    isinstance(item, str) for item in norm_rule[KEY_NAMESPACES]
+                ):
+                    norm_rule[KEY_NAMESPACES] = [item.strip() for item in norm_rule[KEY_NAMESPACES]]
+                norm_events.append(norm_rule)
             out[KEY_EVENTS] = norm_events
     return out
 
@@ -849,9 +888,9 @@ def validate_criteria_bounds(bounds: Any, errors: list[str]) -> dict[str, dict[s
                 f"{loc}.{KEY_BOUND_TYPE}: must be one of {sorted(VALID_BOUND_TYPES)}"
             )
         if KEY_BOUND_MIN in spec and not is_strict_number(spec[KEY_BOUND_MIN]):
-            errors.append(f"{loc}.{KEY_BOUND_MIN}: must be a number")
+            errors.append(f"{loc}.{KEY_BOUND_MIN}: must be a finite number")
         if KEY_BOUND_MAX in spec and not is_strict_number(spec[KEY_BOUND_MAX]):
-            errors.append(f"{loc}.{KEY_BOUND_MAX}: must be a number")
+            errors.append(f"{loc}.{KEY_BOUND_MAX}: must be a finite number")
         if (
             KEY_BOUND_MIN in spec
             and KEY_BOUND_MAX in spec
@@ -874,6 +913,14 @@ def validate_criteria_bounds(bounds: Any, errors: list[str]) -> dict[str, dict[s
             not is_strict_int(spec[KEY_BOUND_MAX_ITEMS]) or spec[KEY_BOUND_MAX_ITEMS] < 0
         ):
             errors.append(f"{loc}.{KEY_BOUND_MAX_ITEMS}: must be a non-negative integer")
+        if (
+            KEY_BOUND_MIN_ITEMS in spec
+            and KEY_BOUND_MAX_ITEMS in spec
+            and is_strict_int(spec[KEY_BOUND_MIN_ITEMS])
+            and is_strict_int(spec[KEY_BOUND_MAX_ITEMS])
+            and spec[KEY_BOUND_MIN_ITEMS] > spec[KEY_BOUND_MAX_ITEMS]
+        ):
+            errors.append(f"{loc}: '{KEY_BOUND_MIN_ITEMS}' must be <= '{KEY_BOUND_MAX_ITEMS}'")
         if KEY_BOUND_PATTERN in spec:
             pat = spec[KEY_BOUND_PATTERN]
             if not isinstance(pat, str):
@@ -973,8 +1020,12 @@ def validate_delivery(delivery: Any, errors: list[str]) -> dict[str, Any]:
     for cap_key in (*DELIVERY_CAP_KEYS, KEY_COOLDOWN_HOURS):
         if cap_key in delivery:
             val = delivery[cap_key]
-            if not is_strict_int(val) or val < 0:
-                errors.append(f"{KEY_DELIVERY}.{cap_key}: must be a non-negative integer")
+            min_allowed = 1 if cap_key == KEY_MAX_CLUSTERS_PER_PR else 0
+            if not is_strict_int(val) or val < min_allowed:
+                if min_allowed == 1:
+                    errors.append(f"{KEY_DELIVERY}.{cap_key}: must be an integer >= 1")
+                else:
+                    errors.append(f"{KEY_DELIVERY}.{cap_key}: must be a non-negative integer")
             else:
                 out[cap_key] = val
     if KEY_WAVES in delivery:
@@ -992,7 +1043,7 @@ def validate_delivery(delivery: Any, errors: list[str]) -> dict[str, Any]:
 
 def validate_skill_exists(skill_name: str, skills_dir: Path) -> str | None:
     """Return an error string if `<skills_dir>/<skill_name>/SKILL.md` is missing or unsafe."""
-    if not NAME_RE.match(skill_name):
+    if not NAME_RE.fullmatch(skill_name):
         return f"{KEY_SKILL}: '{skill_name}' is not a valid skill name"
     try:
         skill_file = resolve_confined_path(
@@ -1034,7 +1085,7 @@ def validate_capability_manifest(
             f"{KEY_SCHEMA}: expected '{CAPABILITY_SCHEMA}', got {raw.get(KEY_SCHEMA)!r}"
         )
     name = raw.get(KEY_NAME)
-    if not isinstance(name, str) or not NAME_RE.match(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         errors.append(f"{KEY_NAME}: must match {NAME_RE.pattern}")
     elif expected_name is not None and name != expected_name:
         errors.append(
@@ -1051,7 +1102,7 @@ def validate_capability_manifest(
     if not _is_non_empty_str(raw.get(KEY_DESCRIPTION)):
         errors.append(f"{KEY_DESCRIPTION}: must be a non-empty string")
     skill = raw.get(KEY_SKILL)
-    if not isinstance(skill, str) or not NAME_RE.match(skill):
+    if not isinstance(skill, str) or not NAME_RE.fullmatch(skill):
         errors.append(f"{KEY_SKILL}: must match {NAME_RE.pattern}")
     elif skills_dir is not None:
         skill_err = validate_skill_exists(skill, skills_dir)

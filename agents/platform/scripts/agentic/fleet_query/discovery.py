@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import fnmatch
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -28,6 +29,7 @@ from . import (
     CommandReceipt,
     FleetQueryError,
     InvalidQueryError,
+    PolicyRefusedError,
     sha256_hex,
     truncate_text,
 )
@@ -58,6 +60,11 @@ MAX_DISCOVERY_WORKERS = 32
 CACHE_NAMESPACE_GCLOUD_CLUSTERS = "gcloud-clusters"
 RESOLVED_SCOPE_FILE_ENV = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
 SCOPE_CLUSTERS_FILE_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
+RESOLVED_SCOPE_VERSION = 1
+RESOLVED_SCOPE_STATE_OK = "ok"
+RESOLVED_SCOPE_OUTCOME_API_DISABLED = "api-disabled"
+RULE_SCOPE_REQUIRED = "fleet-query.scope-required"
+CURSOR_INCLUSIVE_PREFIX = "include:"
 _SCOPE_ENV_LOCK = threading.Lock()
 
 CommandRunner = Callable[[Sequence[str], float], tuple[int, bytes, bytes, int]]
@@ -394,6 +401,134 @@ def _read_clusters_bytes(path: str) -> bytes:
     return raw
 
 
+def _is_resolved_scope_document(parsed: Mapping[str, Any]) -> bool:
+    """Return True when *parsed* matches the `resolved-scope.json` manifest schema."""
+    if "clustersRef" in parsed or "excludedProjects" in parsed or "memberHash" in parsed:
+        return True
+    if "resolvedAt" in parsed and "state" in parsed and "projects" in parsed:
+        return True
+    return parsed.get("v") == RESOLVED_SCOPE_VERSION and "state" in parsed and isinstance(parsed.get("projects"), list)
+
+
+def _read_bounded_file_bytes(path: str, *, label: str = "file") -> bytes:
+    cleaned = path.strip()
+    file_path = Path(cleaned)
+    if not file_path.is_file():
+        raise InvalidQueryError(f"{label} not found: {path}")
+    try:
+        if file_path.stat().st_size > MAX_CLUSTERS_FILE_BYTES:
+            raise InvalidQueryError(f"{label} exceeds {MAX_CLUSTERS_FILE_BYTES} bytes")
+        with file_path.open("rb") as handle:
+            raw = handle.read(MAX_CLUSTERS_FILE_BYTES + 1)
+    except OSError as exc:
+        raise InvalidQueryError(f"Unable to read {label} {path!r}: {exc}") from exc
+    if len(raw) > MAX_CLUSTERS_FILE_BYTES:
+        raise InvalidQueryError(f"{label} exceeds {MAX_CLUSTERS_FILE_BYTES} bytes")
+    return raw
+
+
+def _read_verified_listing_map(document: Mapping[str, Any], listing_path: str) -> dict[str, Any] | None:
+    """Read and verify the gzip JSON cluster listing referenced by `document['clustersRef']`.
+
+    Matches `fleet_scope_targets._listing_map`: verifies `resolvedAt` and the SHA-256
+    digest of the raw compressed bytes before inflating up to `MAX_CLUSTERS_FILE_BYTES`.
+    Returns None when there is no usable matching listing (never falls back to an
+    unverified file or stale inline `clusters` map).
+    """
+    ref = document.get("clustersRef")
+    resolved_at = document.get("resolvedAt")
+    digest = ref.get("sha256") if isinstance(ref, Mapping) else None
+    if (
+        not listing_path
+        or not isinstance(ref, Mapping)
+        or not isinstance(resolved_at, str)
+        or not resolved_at
+        or ref.get("resolvedAt") != resolved_at
+        or not isinstance(digest, str)
+        or not digest
+    ):
+        return None
+    try:
+        raw = _read_bounded_file_bytes(listing_path, label="scope cluster listing")
+    except InvalidQueryError as exc:
+        print(f"scope cluster listings at {listing_path}: {exc}; members read unread", file=sys.stderr)
+        return None
+    if hashlib.sha256(raw).hexdigest() != digest:
+        print(
+            f"scope cluster listings at {listing_path} is not the resolved scope's "
+            "(digest mismatch); the members' clusters read unread",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            inflated = stream.read(MAX_CLUSTERS_FILE_BYTES + 1)
+        if len(inflated) > MAX_CLUSTERS_FILE_BYTES:
+            print(
+                f"scope cluster listings at {listing_path} inflates past its bound; "
+                "the members' clusters read unread",
+                file=sys.stderr,
+            )
+            return None
+        parsed = json.loads(inflated.decode(UTF8_ENCODING))
+    except (OSError, ValueError, EOFError) as exc:
+        print(
+            f"scope cluster listings at {listing_path} is not valid gzip JSON ({exc}); "
+            "the members' clusters read unread",
+            file=sys.stderr,
+        )
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _targets_from_resolved_scope_doc(
+    document: Mapping[str, Any],
+    *,
+    clusters_file: str | None = None,
+) -> list[ClusterTarget]:
+    """Extract `ClusterTarget`s from an upstream `resolved-scope.json` v1 document."""
+    if (
+        document.get("v") != RESOLVED_SCOPE_VERSION
+        or document.get("state") != RESOLVED_SCOPE_STATE_OK
+        or not isinstance(document.get("projects"), list)
+    ):
+        return []
+    excluded_projects = {
+        p for p in (document.get("excludedProjects") or []) if isinstance(p, str)
+    }
+    listing_path = (clusters_file or "").strip() or os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
+    listing_map = _read_verified_listing_map(document, listing_path)
+    if not listing_map:
+        return []
+
+    rows = [
+        row
+        for row in document["projects"]
+        if isinstance(row, Mapping) and isinstance(row.get("id"), str) and row["id"]
+    ]
+    targets: list[ClusterTarget] = []
+    seen_projects: set[str] = set()
+    for row in sorted(rows, key=lambda r: str(r["id"])):
+        project = str(row["id"])
+        if project in seen_projects or project in excluded_projects:
+            continue
+        seen_projects.add(project)
+        if row.get("outcome") == RESOLVED_SCOPE_OUTCOME_API_DISABLED:
+            continue
+        entry = listing_map.get(project)
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("at"), str):
+            continue
+        pairs = entry.get("clusters")
+        if not isinstance(pairs, list) or not all(
+            isinstance(p, list) and len(p) == 2 and all(isinstance(v, str) and v for v in p)
+            for p in pairs
+        ):
+            continue
+        for location, name in sorted(pairs):
+            targets.append(parse_cluster_spec(CLUSTER_SPEC_SEPARATOR.join((project, location, name))))
+    return _dedupe_targets(targets)
+
+
 def load_clusters_file(path: str) -> list[ClusterTarget]:
     """Load cluster targets from a newline-delimited file, JSON list, `scope-clusters.json.gz`, or `-` stdin."""
     raw = _read_clusters_bytes(path)
@@ -415,6 +550,8 @@ def load_clusters_file(path: str) -> list[ClusterTarget]:
                 targets.append(_parse_target_entry(entry))
             return _dedupe_targets(targets)
         if isinstance(parsed, Mapping):
+            if _is_resolved_scope_document(parsed):
+                return _targets_from_resolved_scope_doc(parsed)
             clusters_val = parsed.get("clusters")
             if isinstance(clusters_val, list):
                 for entry in clusters_val:
@@ -458,6 +595,7 @@ def discover_scope_targets(
         fleet_scope_targets = None
 
     if fleet_scope_targets is not None and (effective_scope or not effective_clusters):
+        scope_err_cls = getattr(fleet_scope_targets, "ScopeRenderUnreadable", ())
         with _SCOPE_ENV_LOCK:
             prev_scope = os.environ.get(RESOLVED_SCOPE_FILE_ENV)
             prev_clusters = os.environ.get(SCOPE_CLUSTERS_FILE_ENV)
@@ -470,6 +608,9 @@ def discover_scope_targets(
                     agent_home=agent_home,
                     management_project=management_project,
                 )
+            except scope_err_cls as exc:
+                # Fail closed on ScopeRequired / ScopeRenderUnreadable (profile workers).
+                raise PolicyRefusedError(str(exc), rule_id=RULE_SCOPE_REQUIRED) from exc
             except (ImportError, OSError):
                 scope = None
             finally:
@@ -490,12 +631,25 @@ def discover_scope_targets(
                     for project, location, cluster in proj_entry.clusters:
                         found.append(parse_cluster_spec(CLUSTER_SPEC_SEPARATOR.join((project, location, cluster))))
             if found or effective_scope or not effective_clusters:
-                if not found and effective_clusters and Path(effective_clusters).is_file():
+                # Do not bypass resolved-scope digest/exclusion checks with raw load_clusters_file.
+                if (
+                    not found
+                    and effective_clusters
+                    and scope.source != getattr(fleet_scope_targets, "SOURCE_RESOLVED_SCOPE", "resolved-scope")
+                    and Path(effective_clusters).is_file()
+                ):
                     return load_clusters_file(effective_clusters)
                 return _dedupe_targets(found)
 
     fallback_targets: list[ClusterTarget] = []
     if effective_scope and Path(effective_scope).is_file():
+        raw_scope = _read_clusters_bytes(effective_scope)
+        try:
+            parsed_scope = json.loads(raw_scope.decode(UTF8_ENCODING))
+        except (ValueError, UnicodeDecodeError):
+            parsed_scope = None
+        if isinstance(parsed_scope, Mapping) and _is_resolved_scope_document(parsed_scope):
+            return _targets_from_resolved_scope_doc(parsed_scope, clusters_file=effective_clusters or None)
         fallback_targets.extend(load_clusters_file(effective_scope))
     if effective_clusters:
         fallback_targets.extend(load_clusters_file(effective_clusters))
@@ -603,15 +757,20 @@ def paginate_targets(
     *,
     cursor: str = "",
     page_clusters: int = 0,
+    cursor_inclusive: bool = False,
 ) -> tuple[list[ClusterTarget], str]:
     """Return a contiguous `(slice, next_cursor)` page over *targets* sorted by context."""
     if page_clusters < 0:
         raise InvalidQueryError("--page-clusters must be >= 0")
     sorted_targets = sorted(targets, key=lambda t: t.context)
     cleaned_cursor = (cursor or "").strip()
+    inclusive = bool(cursor_inclusive)
+    if cleaned_cursor.startswith(CURSOR_INCLUSIVE_PREFIX):
+        cleaned_cursor = cleaned_cursor[len(CURSOR_INCLUSIVE_PREFIX) :]
+        inclusive = True
     if cleaned_cursor:
         contexts = [t.context for t in sorted_targets]
-        start = bisect_right(contexts, cleaned_cursor)
+        start = bisect_left(contexts, cleaned_cursor) if inclusive else bisect_right(contexts, cleaned_cursor)
         remaining = sorted_targets[start:]
     else:
         remaining = sorted_targets

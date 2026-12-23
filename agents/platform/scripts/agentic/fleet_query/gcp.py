@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlencode, urlsplit
 
 import api_policy
 import credential_proxy_client
@@ -62,6 +63,23 @@ BEARER_PREFIX = "Bearer "
 USER_PROJECT_HEADER = "x-goog-user-project"
 PROJECT_PATTERN = re.compile(rf"^{api_policy.PROJECT}\Z")
 FIELDS_QUERY_KEY = "fields="
+FIELDS_QUERY_NAME = "fields"
+# Mirror credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS / FIELDS_QUERY_KEYS without
+# importing credential_proxy (forbidden for sandbox-shipped modules).
+CREDENTIAL_QUERY_KEYS = frozenset({
+    "key",
+    "access_token",
+    "oauth_token",
+    "bearer_token",
+    "$key",
+    "$access_token",
+    "$oauth_token",
+    "$bearer_token",
+})
+FIELDS_QUERY_KEYS = frozenset({FIELDS_QUERY_NAME, f"${FIELDS_QUERY_NAME}"})
+QUERY_PAIR_SEP = "&"
+QUERY_PIECE_SEP = ";"
+QUERY_KEY_BOM = "\ufeff"
 DOT_SEGMENT = ".."
 STDIN_SENTINEL = "-"
 CACHE_NAMESPACE_GCP = "gcp"
@@ -92,6 +110,7 @@ PREFERRED_LIST_KEYS = (
     "skus",
     "backupPlans",
     "backups",
+    "restorePlans",
     "restores",
     "sinks",
     "commitments",
@@ -99,13 +118,14 @@ PREFERRED_LIST_KEYS = (
     "nodePools",
     "results",
 )
+NON_ITEM_LIST_KEYS = frozenset({"unreachable", "missingZones", "warnings"})
 RULE_AUTH_REQUIRED = "gcp.auth.required"
 RULE_POST_DISALLOWED = "gcp.api.post-disallowed"
 BROKER_POLICY_BLOCKED_CODE = "SECURITY_POLICY_BLOCKED"
 HTTP_OK_MIN = int(HTTPStatus.OK)
 HTTP_OK_MAX = int(HTTPStatus.MULTIPLE_CHOICES)
 ASCII_CONTROL_LIMIT = 32
-FIELDS_SAFE_CHARS = ",()"
+FIELDS_SAFE_CHARS = ",/()"
 
 _ADC_TOKEN_LOCK = threading.Lock()
 _ADC_TOKEN_CACHE: list[tuple[Any, str, float]] = []
@@ -239,14 +259,35 @@ def _default_adc_session_factory() -> Any:
     return session
 
 
+def _strip_query_keys(query: str, keys: frozenset[str]) -> str:
+    """Drop query pieces (split on `&` and `;`) whose decoded, BOM-stripped key is in *keys*."""
+    if not query:
+        return ""
+    kept: list[str] = []
+    for pair in query.split(QUERY_PAIR_SEP):
+        staying: list[str] = []
+        for piece in pair.split(QUERY_PIECE_SEP):
+            decoded_key = unquote_plus(piece.partition("=")[0]).lstrip(QUERY_KEY_BOM).lower()
+            if decoded_key not in keys:
+                staying.append(piece)
+        rest = QUERY_PIECE_SEP.join(staying)
+        if rest:
+            kept.append(rest)
+    return QUERY_PAIR_SEP.join(kept)
+
+
+def strip_credential_query_keys(query: str) -> str:
+    """Remove credential-substituting query keys (bare and `$`-prefixed, `&` or `;`)."""
+    return _strip_query_keys(query, CREDENTIAL_QUERY_KEYS)
+
+
 def _append_upstream_fields(query: str, rule_id: str) -> str:
     fields = api_policy.upstream_fields(rule_id)
     if not fields:
         return query
-    if FIELDS_QUERY_KEY in query:
-        return query
+    stripped = _strip_query_keys(query, FIELDS_QUERY_KEYS)
     encoded = f"{FIELDS_QUERY_KEY}{quote(fields, safe=FIELDS_SAFE_CHARS)}"
-    return f"{query}&{encoded}" if query else encoded
+    return f"{stripped}{QUERY_PAIR_SEP}{encoded}" if stripped else encoded
 
 
 def _decode_response_body(raw_bytes: bytes) -> Any:
@@ -335,9 +376,51 @@ def _find_list_field(data: Mapping[str, Any]) -> str | None:
         if isinstance(data.get(key), list):
             return key
     for key, val in data.items():
-        if isinstance(val, list):
+        if key not in NON_ITEM_LIST_KEYS and isinstance(val, list):
             return key
     return None
+
+
+def _merge_aggregated_items(
+    target: dict[str, Any],
+    incoming: Mapping[str, Any],
+) -> None:
+    """Merge Compute Engine `aggregated/*` `items` dict keyed by region/zone scope."""
+    for scope_key, scope_val in incoming.items():
+        if scope_key not in target:
+            target[scope_key] = copy.deepcopy(scope_val)
+            continue
+        existing = target[scope_key]
+        if isinstance(existing, dict) and isinstance(scope_val, Mapping):
+            for field_key, field_val in scope_val.items():
+                if isinstance(field_val, list) and isinstance(existing.get(field_key), list):
+                    existing[field_key].extend(copy.deepcopy(field_val))
+                elif field_key not in existing or (
+                    field_key != "warning" and field_val is not None
+                ):
+                    existing[field_key] = copy.deepcopy(field_val)
+        else:
+            target[scope_key] = copy.deepcopy(scope_val)
+
+
+def _cap_aggregated_items(items: dict[str, Any], max_items: int) -> tuple[int, bool]:
+    """Count and optionally truncate nested list entries inside an aggregated `items` dict."""
+    total = 0
+    was_trimmed = False
+    for scope_val in items.values():
+        if not isinstance(scope_val, dict):
+            continue
+        for field_key, field_val in scope_val.items():
+            if field_key in NON_ITEM_LIST_KEYS or field_key == "warning" or not isinstance(field_val, list):
+                continue
+            remaining = max(0, max_items - total)
+            if len(field_val) > remaining:
+                scope_val[field_key] = field_val[:remaining]
+                total += remaining
+                was_trimmed = True
+            else:
+                total += len(field_val)
+    return total, was_trimmed
 
 
 def load_projects_file(path: str) -> list[str]:
@@ -423,7 +506,10 @@ def _execute_http_with_retries(
     sleep_fn: Callable[[float], None],
     clock: Callable[[], float],
 ) -> tuple[int, bytes, int, str]:
-    evidence_url = f"{HTTPS_SCHEME}{SCHEME_MARKER}{host}/{rel_path}" + (f"?{query}" if query else "")
+    sanitized_query = strip_credential_query_keys(query)
+    evidence_url = f"{HTTPS_SCHEME}{SCHEME_MARKER}{host}/{rel_path}" + (
+        f"?{sanitized_query}" if sanitized_query else ""
+    )
     started = time.monotonic()
     last_status = 0
     last_bytes = b""
@@ -431,15 +517,20 @@ def _execute_http_with_retries(
     for attempt in range(max_retries + 1):
         try:
             if resolved_mode == AUTH_MODE_BROKER:
+                broker_url = f"{HTTPS_SCHEME}{SCHEME_MARKER}{host}/{rel_path}" + (f"?{query}" if query else "")
                 session = broker_session_factory() if broker_session_factory else credential_proxy_client.ApiSession()
                 if upper_method == METHOD_GET:
-                    response = _call_with_optional_stream(session.get, evidence_url, timeout=timeout_seconds)
+                    response = _call_with_optional_stream(session.get, broker_url, timeout=timeout_seconds)
                 else:
                     response = _call_with_optional_stream(
-                        session.post, evidence_url, json=request_body, timeout=timeout_seconds
+                        session.post, broker_url, json=request_body, timeout=timeout_seconds
                     )
             else:
-                adc_query = _append_upstream_fields(query, rule_id) if upper_method == METHOD_GET else query
+                adc_query = (
+                    _append_upstream_fields(sanitized_query, rule_id)
+                    if upper_method == METHOD_GET
+                    else sanitized_query
+                )
                 adc_url = f"{HTTPS_SCHEME}{SCHEME_MARKER}{host}/{rel_path}" + (f"?{adc_query}" if adc_query else "")
                 access_token = _fetch_adc_access_token(
                     min(timeout_seconds, DEFAULT_SUBPROCESS_TIMEOUT_SECONDS),
@@ -521,7 +612,7 @@ def query_gcp(
     """Execute one strictly allowlisted read-only Google Cloud REST call (optionally paginated or across projects)."""
     env = os.environ if environ is None else environ
     upper_method = method.strip().upper()
-    if timeout_seconds <= 0:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise InvalidQueryError("--timeout must be > 0")
     if max_pages < 1:
         raise InvalidQueryError("--max-pages must be >= 1")
@@ -545,10 +636,23 @@ def query_gcp(
             raise InvalidQueryError("GET requests must not include a request body")
         _resolve_auth_mode(auth_mode, env)
 
+        # Fail fast before fan-out if the route itself is refused by api_policy.
+        sample_projects = target_projects if target_projects else (["sample-project"] if PROJECT_PLACEHOLDER in path else [""])
+        for proj in sample_projects:
+            expanded = path.replace(PROJECT_PLACEHOLDER, proj) if PROJECT_PLACEHOLDER in path else path
+            p_host, p_rel, p_query = _parse_gcp_path(expanded)
+            p_decision = api_policy.evaluate(upper_method, p_host, p_rel, p_query)
+            if not p_decision.allowed:
+                raise PolicyRefusedError(
+                    f"{p_decision.rule_id}: {p_decision.message}",
+                    rule_id=p_decision.rule_id,
+                )
+
         per_project_results: dict[str, dict[str, Any]] = {}
         per_project_errors: dict[str, str] = {}
+        per_project_refusals: dict[str, PolicyRefusedError] = {}
 
-        def _run_one(proj: str) -> tuple[str, dict[str, Any] | None, str]:
+        def _run_one(proj: str) -> tuple[str, dict[str, Any] | None, str, PolicyRefusedError | None]:
             expanded_path = path.replace(PROJECT_PLACEHOLDER, proj) if PROJECT_PLACEHOLDER in path else path
             try:
                 res = query_gcp(
@@ -571,20 +675,29 @@ def query_gcp(
                     sleep_fn=sleep_fn,
                     clock=clock,
                 )
-                return proj, res, ""
+                return proj, res, "", None
+            except PolicyRefusedError as exc:
+                return proj, None, str(exc), exc
             except FleetQueryError as exc:
-                return proj, None, str(exc)
+                return proj, None, str(exc), None
 
         if target_projects:
             workers = max(1, min(max_workers, MAX_GCP_MAX_WORKERS, len(target_projects)))
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = [executor.submit(_run_one, proj) for proj in target_projects]
                 for future in as_completed(futures):
-                    proj, res, err = future.result()
-                    if res is not None:
+                    proj, res, err, refusal = future.result()
+                    if refusal is not None:
+                        per_project_refusals[proj] = refusal
+                    elif res is not None:
                         per_project_results[proj] = res
                     else:
                         per_project_errors[proj] = err
+
+        if per_project_refusals:
+            for proj in target_projects:
+                if proj in per_project_refusals:
+                    raise per_project_refusals[proj]
 
         ordered_results: dict[str, dict[str, Any]] = {}
         errors: list[dict[str, str]] = []
@@ -677,7 +790,9 @@ def query_gcp(
     page_limit = max_pages if paginate else 1
     page_token = ""
     merged_data: Any = None
+    last_page_data: Any = None
     list_key: str | None = None
+    is_aggregated_dict = False
     page_receipts: list[dict[str, Any]] = []
     truncated = False
     status_code = 0
@@ -739,6 +854,7 @@ def query_gcp(
                 raw_bytes = projected
 
         data = _decode_response_body(raw_bytes)
+        last_page_data = data
         receipt = CommandReceipt(
             command=f"{upper_method} {evidence_url}",
             exit_code=EXIT_OK if is_ok else status_code,
@@ -756,30 +872,60 @@ def query_gcp(
             break
 
         if isinstance(data, dict):
-            if merged_data is None:
-                merged_data = dict(data)
-                list_key = _find_list_field(merged_data)
-                if list_key is not None:
-                    merged_data[list_key] = list(merged_data[list_key])
-            elif isinstance(merged_data, dict):
-                if list_key is None:
-                    list_key = _find_list_field(data)
-                    if list_key is not None:
-                        merged_data[list_key] = list(data[list_key])
-                elif isinstance(data.get(list_key), list):
-                    merged_data[list_key].extend(data[list_key])
-
             next_tok = data.get(NEXT_PAGE_TOKEN_KEY)
             page_token = next_tok.strip() if isinstance(next_tok, str) and next_tok.strip() else ""
 
-            if max_items is not None and list_key is not None and isinstance(merged_data, dict):
-                if len(merged_data[list_key]) >= max_items:
-                    if len(merged_data[list_key]) > max_items or page_token:
-                        truncated = True
-                    merged_data[list_key] = merged_data[list_key][:max_items]
-                    if page_token:
-                        merged_data[NEXT_PAGE_TOKEN_KEY] = page_token
+            if merged_data is None:
+                merged_data = copy.deepcopy(data)
+                list_key = _find_list_field(merged_data)
+                if list_key is not None:
+                    merged_data[list_key] = list(merged_data[list_key])
+                elif isinstance(merged_data.get("items"), dict):
+                    is_aggregated_dict = True
+                elif page_token:
+                    # No mergeable container: do not drop page 2+ or strip nextPageToken.
+                    truncated = True
+                    merged_data[NEXT_PAGE_TOKEN_KEY] = page_token
                     break
+            elif isinstance(merged_data, dict):
+                if is_aggregated_dict:
+                    if isinstance(data.get("items"), dict):
+                        _merge_aggregated_items(merged_data["items"], data["items"])
+                elif list_key is None:
+                    list_key = _find_list_field(data)
+                    if list_key is not None:
+                        merged_data[list_key] = list(data[list_key])
+                    elif isinstance(data.get("items"), dict):
+                        merged_data["items"] = copy.deepcopy(data["items"])
+                        is_aggregated_dict = True
+                    elif page_token:
+                        truncated = True
+                        merged_data[NEXT_PAGE_TOKEN_KEY] = page_token
+                        break
+                elif isinstance(data.get(list_key), list):
+                    merged_data[list_key].extend(data[list_key])
+
+            if max_items is not None and isinstance(merged_data, dict):
+                if list_key is not None:
+                    if len(merged_data[list_key]) >= max_items:
+                        if len(merged_data[list_key]) > max_items or page_token:
+                            truncated = True
+                        merged_data[list_key] = merged_data[list_key][:max_items]
+                        if page_token:
+                            merged_data[NEXT_PAGE_TOKEN_KEY] = page_token
+                        else:
+                            merged_data.pop(NEXT_PAGE_TOKEN_KEY, None)
+                        break
+                elif is_aggregated_dict and isinstance(merged_data.get("items"), dict):
+                    agg_count, was_trimmed = _cap_aggregated_items(merged_data["items"], max_items)
+                    if agg_count >= max_items:
+                        if was_trimmed or page_token:
+                            truncated = True
+                        if page_token:
+                            merged_data[NEXT_PAGE_TOKEN_KEY] = page_token
+                        else:
+                            merged_data.pop(NEXT_PAGE_TOKEN_KEY, None)
+                        break
 
             if not page_token:
                 if isinstance(merged_data, dict):
@@ -816,12 +962,12 @@ def query_gcp(
 
     if (
         status_code == int(HTTPStatus.FORBIDDEN)
-        and isinstance(merged_data, dict)
-        and merged_data.get("code") == BROKER_POLICY_BLOCKED_CODE
+        and isinstance(last_page_data, dict)
+        and last_page_data.get("code") == BROKER_POLICY_BLOCKED_CODE
     ):
         raise PolicyRefusedError(
-            str(merged_data.get("message") or "Credential broker refused request."),
-            rule_id=str(merged_data.get("rule") or ""),
+            str(last_page_data.get("message") or "Credential broker refused request."),
+            rule_id=str(last_page_data.get("rule") or ""),
             payload=payload,
         )
 

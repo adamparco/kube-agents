@@ -677,12 +677,63 @@ def strip_html_comments(text: str) -> str:
     return _HTML_COMMENT_RE.sub("", text)
 
 
+def _sanitize_details_body(body: str) -> str:
+    """Prevent ``body`` from breaking out of an enclosing ``<details>`` or fence."""
+    lines = _normalize_newlines(body).strip().split("\n")
+    if lines == [""]:
+        return ""
+    fence_char = ""
+    fence_len = 0
+    depth = 0
+    out: list[str] = []
+
+    def _replace_tag(match: re.Match[str]) -> str:
+        nonlocal depth
+        token = match.group(0)
+        if token.startswith("</"):
+            if depth > 0:
+                depth -= 1
+                return token
+            return "&lt;" + token[1:]
+        depth += 1
+        return token
+
+    for line in lines:
+        if not fence_char:
+            match = _FENCE_OPEN_RE.match(line)
+            if match:
+                marker, info = match.group(1), match.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    out.append(line)
+                    continue
+            out.append(_DETAILS_TAG_RE.sub(_replace_tag, line))
+        else:
+            out.append(line)
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and not stripped.lstrip(fence_char).strip()
+            ):
+                fence_char = ""
+                fence_len = 0
+
+    if fence_char:
+        out.append(fence_char * fence_len)
+    if depth > 0:
+        out.extend("</details>" for _ in range(depth))
+    return "\n".join(out)
+
+
 def render_details(summary: str, body: str) -> str:
     """Render a GFM ``<details>`` block with blank lines around inner Markdown."""
     safe_summary = (
         " ".join(str(summary).split()).replace("<", "&lt;").replace(">", "&gt;")
     )
-    cleaned_body = _normalize_newlines(str(body)).strip()
+    cleaned_body = _sanitize_details_body(str(body))
     if not cleaned_body:
         return f"<details>\n<summary>{safe_summary}</summary>\n\n</details>"
     return (
@@ -709,15 +760,32 @@ def format_pr_gate_markers(head_sha: str, verdict: str) -> str:
     )
 
 
+_FINDING_MARKER_PACK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_FINDING_MARKER_FP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}\Z")
+
+
 def format_finding_marker(pack: str, fingerprint: str) -> str:
     """Return the exact ``<!-- kube-agents-finding:<pack>:<fingerprint> -->`` marker."""
     cleaned_pack = str(pack).strip()
     cleaned_fp = str(fingerprint).strip()
     if not cleaned_pack or not cleaned_fp:
         raise ValueError("pack and fingerprint must both be non-empty")
-    for label, value in (("pack", cleaned_pack), ("fingerprint", cleaned_fp)):
-        if "-->" in value or any(ch.isspace() for ch in value):
-            raise ValueError(f"{label} must not contain whitespace or '-->': {value!r}")
+    for label, value, pattern in (
+        ("pack", cleaned_pack, _FINDING_MARKER_PACK_RE),
+        ("fingerprint", cleaned_fp, _FINDING_MARKER_FP_RE),
+    ):
+        if (
+            ":" in value
+            or "--" in value
+            or "<!--" in value
+            or "-->" in value
+            or "--!>" in value
+            or any(ch.isspace() for ch in value)
+            or not pattern.fullmatch(value)
+        ):
+            raise ValueError(
+                f"{label} must match {pattern.pattern} without ':', '--', or whitespace: {value!r}"
+            )
     return f"<!-- kube-agents-finding:{cleaned_pack}:{cleaned_fp} -->"
 
 
@@ -822,7 +890,8 @@ def lint_markdown(
     outside_lines, fence_langs = _scan_fences(normalized)
     no_fences = "\n".join(outside_lines)
     no_fences_no_comments = strip_html_comments(no_fences)
-    visible = strip_html_comments(strip_details_blocks(no_fences))
+    # Strip HTML comments before <details> blocks so commented tags cannot hide prose.
+    visible = strip_details_blocks(no_fences_no_comments)
     visible_lines = visible.split("\n")
     nonempty_visible = [line for line in visible_lines if line.strip()]
 
