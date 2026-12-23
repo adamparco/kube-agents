@@ -90,6 +90,7 @@ func TestAlertSilentHandoffKeepsActivityNotAReply(t *testing.T) {
 	// successful delegation and a silent planning turn.
 	const id = "k8s-evt-685ea526"
 	const subject = "Triage out-of-band change to qa/services/checkout on demo"
+	const notice = "Sent to a specialist. No result is shown here. Reply in this thread for an update."
 	fake, h := setup(t)
 	fake.seed(id, "api_server", "Triage "+id)
 	fake.mu.Lock()
@@ -100,15 +101,51 @@ func TestAlertSilentHandoffKeepsActivityNotAReply(t *testing.T) {
 	fake.mu.Unlock()
 
 	posts := postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
-	if sum := posts[id].Summary; sum == nil || sum.Subject != subject || sum.Latest != "" || sum.Replies != 0 {
-		t.Errorf("alerts[%s] summary = %+v, want the subject and no reply", id, sum)
+	if sum := posts[id].Summary; sum == nil || sum.Subject != subject || sum.Latest != notice || sum.Replies != 0 {
+		t.Errorf("alerts[%s] summary = %+v, want the subject, %q and no reply", id, sum, notice)
 	}
 	tr := decode[transcriptResponse](t, serve(h, transcriptReq(id)))
 	if len(tr.Messages) != 2 || tr.LatestID != last {
 		t.Fatalf("transcript(%s) = %+v, want prompt and handoff through %d", id, tr, last)
 	}
-	if m := tr.Messages[1]; m.Content != "" || len(m.Steps) != 1 || m.Steps[0].TaskID != "t_68ca84fd" {
-		t.Errorf("transcript(%s) handoff = %+v, want the delegation step without a reply", id, m)
+	if m := tr.Messages[1]; m.Content != notice || len(m.Steps) != 1 || m.Steps[0].TaskID != "t_68ca84fd" {
+		t.Errorf("transcript(%s) handoff = %+v, want the delegation step with %q", id, m, notice)
+	}
+}
+
+func TestAlertWithoutReportDirectsReadersToChat(t *testing.T) {
+	const id = "k8s-evt-748e46f1"
+	const ack = "checking checkout-c648fc85-zwp8v."
+	const receipt = `{"ok":true,"task_id":"t_1ebd0a38"}`
+	const notice = "Sent to a specialist. No result is shown here. Check the original Slack thread."
+	for _, tc := range []struct{ name, toolResult, text, want string }{
+		{"ack", receipt, ack, notice},
+		{"drift", receipt, "checking qa/deployments/checkout on demo.", notice},
+		{"silent", receipt, "[SILENT]", notice},
+		{"failed", `{"ok":false}`, ack, ack},
+		{"answer", receipt, "The checkout pod can't mount its ConfigMap.", "The checkout pod can't mount its ConfigMap."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, s := setupServer(t)
+			s.cfg.ChatPlatform = "Slack"
+			h := s.routes()
+			fake.seed(id, "api_server", "Triage "+id)
+			fake.mu.Lock()
+			fake.post(id, "user", "Triage the checkout pod")
+			fake.post(id, "assistant", nil)
+			fake.postTool(id, "tool", "kanban_create", tc.toolResult)
+			fake.post(id, "assistant", tc.text)
+			fake.mu.Unlock()
+
+			posts := postsByID(decode[channelList](t, serve(h, channelReq("alerts"))))
+			if sum := posts[id].Summary; sum == nil || sum.Latest != tc.want {
+				t.Errorf("alerts[%s] for %q = %+v, want latest %q", id, tc.text, sum, tc.want)
+			}
+			tr := decode[transcriptResponse](t, serve(h, transcriptReq(id)))
+			if len(tr.Messages) != 2 || tr.Messages[1].Content != tc.want {
+				t.Errorf("transcript(%s) for %q = %+v, want %q after the prompt", id, tc.text, tr.Messages, tc.want)
+			}
+		})
 	}
 }
 
