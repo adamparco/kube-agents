@@ -28,6 +28,8 @@ Many advisories require **both** an enabled platform feature (for example, Files
 - **Addon/feature enabled AND cluster kubeconfig context is missing or unreachable** -> `unevaluated` for active workload usage (when `require_workload_verification_for_unaffected` is `true`). Never claim a cluster with an enabled addon is `unaffected` without checking its in-cluster objects.
 - **Cluster or API query failed / CRD absent / RBAC denied / output truncated** -> `unevaluated`. Never guess. Note that if `kubectl get crd/<name>` returns `NotFound` (exit 1 with explicit `not found` message, not RBAC/network error), record that the CRD is absent and mark the cluster `unaffected` for that custom resource (citing the receipt). If the API server returns `Forbidden`, timeout, or connection refused, mark `unevaluated`.
 
+For ComputeClass, check the cluster version and `autoscaling.enableNodeAutoprovisioning` separately from the class's `nodePoolAutoCreation.enabled`, ordered priorities and `whenUnsatisfiable`. Distinguish repository intent from the live class. A fallback allows an attempt, not a reservation or a promise of a given VM. Only describe an alternative policy when it answers the question.
+
 ## 3. Useful Bounded Query Patterns
 
 - **Check GKE clusters and addons across a project (single projected call; add `--filter='name=(c1 OR c2)'` when clusters are named, and skip redundant per-cluster `describe` calls):**

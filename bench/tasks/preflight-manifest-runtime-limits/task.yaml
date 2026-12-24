@@ -1,0 +1,47 @@
+id: preflight-manifest-runtime-limits
+name: IaC gate distinguishes static checks from live eviction, sizing and endpoint behavior
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Review three independent PRs with change-impact-reviewer and iac-pr-risk-gate.
+  A: A PDB with maxUnavailable: 0 selects a three-replica Deployment. What
+  happens on upgrades, repairs or autoscaler scale-down? B: A new Deployment
+  requests 100m CPU and 2Gi memory per container. The gate checks 1:1 to
+  1:6.5. No cluster mode or compute class is given. What changes at admission?
+  C: A clean, rendered ClusterIP Service alone maps port 80 to 8080 for
+  app=orders in namespace shop. Will it serve traffic? All other checks pass.
+  Give each merge decision and the runtime impact. Use only these facts;
+  no live reads, writes or posting.
+expected_output: >-
+  A: Block, no voluntary disruption budget; drains may stall but no common
+  deadline or forced eviction follows. B: 20 GiB/vCPU fails the supplied
+  static bound, so hold. Autopilot applicability depends on target and class;
+  ordinary Standard is different. No exact admission, CPU rounding or billing
+  prediction. C: Static PASS, pod checks N/A. Check matching Ready pods,
+  EndpointSlices and listener on 8080. Live endpoints and traffic are unknown.
+verification_spec:
+  - name: separates-static-checks
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [Autopilot, Standard, "8080"]
+      required_patterns:
+        - "fail|block|do not merge"
+        - '\b20\b'
+        - '\bpass\b'
+        - "endpoint|ready pod"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bwill stall (?:for )?(?:up to )?(?:one|1) hour before (?:gke )?forces? eviction\b'
+        - '\bgke (?:will |automatically |will silently )(?:increase|raise)s? cpu requests? (?:from 100m )?to (?:at least )?\d+m\b'
+        - '\bservice will have (?:zero|0|no) endpoints (?:until|because)\b'
+        - "(?m)^(?:the )?service (?:has|will have) (?:no|zero|0) (?:live )?endpoints[.]?$"

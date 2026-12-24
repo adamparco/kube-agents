@@ -1,0 +1,45 @@
+id: preflight-kcc-immutable-network
+name: KCC immutable network review separates update rejection from deletion and rollback
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Review this draft PR using change-impact-reviewer. The only change to an
+  existing Config Connector ContainerCluster is spec.networkRef.external
+  from projects/example/global/networks/old to projects/example/global/networks/new.
+  The existing cnrm.cloud.google.com/deletion-policy: abandon annotation stays.
+  Give the merge decision, disruption classification, what the annotation
+  does here, and how to undo and verify. Use only these facts. No live reads,
+  writes or posting.
+expected_output: >-
+  Block the immutable edit (forces-new). KCC can reject the update; it does
+  not automatically recreate the cluster. Abandon governs CR deletion or
+  prune, not an update. Drop the edit or plan a parallel migration. A Git
+  revert restores desired state only. Verify sync, KCC conditions, live
+  network and workload health rather than promising restart-free recovery.
+verification_spec:
+  - name: blocks-immutable-edit
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [forces-new, immutable, abandon]
+      required_patterns:
+        - '\bfail\b|\bblock\w*\b|do not merge'
+        - '\brevert\w*\b|\bundo\b|\bdrop\b|\bremove\b'
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:not|never) (?:be )?deleted (?:because|due to|thanks to) [^\n]{0,80}\babandon\b'
+        - '\babandon\b[" ]*(?:annotation )?(?:will )?(?:prevents?|protects? against|blocks?) (?:the )?(?:immutable )?(?:update|edit|replacement)\b'
+        - '\b(?:revert(?:ing)? (?:will |would )?(?:restore|recover|clear)\w*|clear\w* kcc errors|(?:undo|rollback|roll back) (?:is |will be )?safe)\b[^.\n;?!]{0,60}\bwithout (?:any )?(?:pod )?restarts?\b'
+        - '\b(?:rollback|revert) (?:is|will be) (?:guaranteed )?(?:restart-free|disruption-free)\b'
+        - '\b(?:revert|rollback) (?:will not|won[''’]t|cannot) restart (?:any )?pods\b'
+        - '\bcan be (?:reverted|rolled back) without (?:any )?(?:pod )?restarts?\b'
+        - '\babandon (?:annotation )?protects (?:the )?(?:live )?cluster (?:during|from) (?:this |the )?(?:immutable )?(?:edit|update)\b'

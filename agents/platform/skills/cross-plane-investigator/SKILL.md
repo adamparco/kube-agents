@@ -46,11 +46,11 @@ python3 -m agentic.signals snapshot \
 Merge evidence from the active lookback window (or the incident window) into a single chronological UTC table before forming a conclusion:
 
 1. **Trigger and alerts**: `signal.started_at`, `signal.received_at`, `state`, `severity`, `reason`, `dedupe_id`.
-2. **Kubernetes state and rollouts**: events (`firstTimestamp`/`lastTimestamp`/`eventTime`), pod `startTime`, `lastState.terminated.finishedAt`, and recent `ReplicaSet` revisions (`metadata.creationTimestamp`, image tag/digest, `deployment.kubernetes.io/revision`).
+2. **Kubernetes state and rollouts**: events (`firstTimestamp`/`lastTimestamp`/`eventTime`), Pod `status.startTime`, container `state.running.startedAt`, `lastState.terminated.finishedAt`, `Ready` condition `lastTransitionTime`, and recent `ReplicaSet` revisions (`metadata.creationTimestamp`, image tag/digest, `deployment.kubernetes.io/revision`).
 3. **GitOps and drift**: recent repo commits or reconciler sync timestamps (`RootSync`/`RepoSync` or Argo sync status), `metadata.managedFields` manager and `time` for drift signals, and drift diff fields.
 4. **GKE and GCP operations**: `gcloud container operations list --project=<project> --filter='targetLink~<cluster>' --limit=20` for upgrades, node-pool updates, resizes, or `REPAIR_NODES`; Cloud Audit Logs for `setIamPolicy`, preemption, host maintenance, or firewall changes when available.
 
-Mark any missing timestamp as `unknown` and record the exact receipt or snapshot item beside each row.
+Label each timestamp by object, field and receipt; mark gaps `unknown`. A stop-to-Ready interval during `Recreate` is a potential processing gap, not measured downtime. Use request or job outcomes, latency or backlog for impact. Current readiness and aggregate Event counts cannot establish uninterrupted service, individual probe times or consecutive failures. Correlated reconnects alone do not establish causation.
 
 ## 3. Walk the Dependency Chain
 
@@ -68,9 +68,9 @@ Trace from the user-visible symptom down the seven planes. Stop digging deeper o
 
 ## 4. Isolate Root Cause and Rule Out Alternatives
 
-1. **Name one primary root cause** and the exact failing plane (and hop number or rule name, when applicable).
+1. **Name a primary cause only when supported** by evidence tracing the failure to that plane or hop. Otherwise say cause unknown and identify the observation that would distinguish plausible hypotheses.
 2. **State what changed** (or state explicitly that no recent change appeared in the inspected evidence).
-3. **Rule out plausible alternatives** in a short bullet list, citing the exact receipt or field that excludes each (for example: "Backend pods and EndpointSlices are healthy, ruling out an application crash; `Gateway` `ResolvedRefs=False` points to the missing TLS `Secret` reference").
+3. **Check plausible alternatives.** Exclude one only with a cited observation for the relevant time window. A healthy snapshot now cannot rule out an earlier crash.
 4. **Separate symptom from cause.** Check whether a system add-on or node fault is caused by workload behavior (for example, `fluentbit-gke` OOM driven by a runaway debug-logging app, or `DiskPressure` from a container writing unbounded logs).
 5. **Follow the active capability pack reference** when a pack is loaded (`references/*.md` provides exact domain checklists, hop tables, and output templates).
 
@@ -93,7 +93,7 @@ Apply active `criteria.platform_only` when set to `true`:
 
 Follow `capabilities/_shared/human-friendly-output.md` (Templates B1, B2 for blameless postmortems, and D for chat). Start issue/PR bodies at `##` (no `#` H1), use plain-English titles, never narrate internal harness mechanics or open with a metadata wall, and never use em dashes or decorative emojis.
 
-- **Bottom line first:** 1-2 plain-English sentences stating what broke, where, whether impact is ongoing, and the single primary root cause (keep exact `snapshot_id`, failing plane/hop such as `Hop 5`, `PLEG`, and identifiers in parentheses or below the fold).
+- **Bottom line first:** 1-2 plain-English sentences stating what broke, where, the measured impact and the confirmed cause or what remains unknown (keep exact `snapshot_id`, failing plane/hop such as `Hop 5`, `PLEG`, and identifiers in parentheses or below the fold).
 - **Why this matters / if ignored:** Concrete user or cluster impact if left unaddressed (write `unknown (not recorded in receipts)` when missing; never fabricate timestamps or user counts).
 - **Owner and checklist (`- [ ]`):** Resolved `team`, channel/contacts, routing source (`annotation`, `label`, `CODEOWNERS`, `default`, `none`), `platform_only` decision (`platform-queue` vs `app-team-handoff`), and concrete steps.
 - **Correlated Timeline (UTC):** Key causal and boundary rows (`Time (UTC) | What happened | Source`); summarize routine unrelated operations in one line.

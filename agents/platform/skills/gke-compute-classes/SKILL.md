@@ -70,7 +70,10 @@ not block the user's initial request.** If asked for YAML/recommendations:
         `1.33.3-gke.1136000`, `nodePoolAutoCreation.enabled: true` in the
         ComputeClass achieves automatic node pools scoped directly to the
         ComputeClass. **It does NOT require turning on Node Auto Provisioning at
-        the cluster level.**
+        the cluster level.** That does not establish whether cluster-wide
+        auto-provisioning is enabled; check `autoscaling.enableNodeAutoprovisioning`.
+        Follow the observed priorities and `whenUnsatisfiable`. `ScaleUpAnyway`
+        allows a fallback attempt, not guaranteed E2 or On-Demand capacity.
     *   **CRITICAL TAINT RULE:** The ONLY redundant taint is re-adding
         `cloud.google.com/compute-class` on **auto-created** pools — node pool
         auto-creation already applies AND auto-tolerates that key, so

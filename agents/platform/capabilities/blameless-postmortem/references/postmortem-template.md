@@ -22,6 +22,7 @@ Record `packet_sha256`, `metadata.run_id`, `metadata.timestamp`, `capability.nam
 
 - **Cite every factual claim and timestamp**: attach an inline citation tag such as `[receipt #0, sha256:<first-12>]`, `[snapshot:<snapshot_id>/<item>]`, `[signal:<signal_id>]`, or `[packet:<first-12>]`.
 - **Never fabricate missing details**: if a timestamp (for example, TTD, TTM, TTR, or customer impact end time), error rate, or affected-user count is absent from the inputs, write `unknown (not recorded in receipts)`. Never substitute `received_at` for an unknown resolution timestamp when computing TTR (if you note when the alert was received, put that only as a timeline row labeled `alert signal received`).
+- **Separate readiness from availability**: label Pod start, container start and observed Ready transition separately. A rollout interval or aggregated HTTP probe failures can show risk, not failed requests or lost work. Use service or queue outcomes to quantify impact. A snapshot does not reconstruct readiness history.
 - **Zero personal blame**:
   - Assume engineers acted in good faith with the information and guardrails available at the time.
   - Describe **system, tooling, automation, alerting, and process gaps** (for example, "No pre-merge check validated the firewall priority against health-check CIDRs" or "The deployment pipeline permitted an unreferenced TLS Secret to merge without a dry-run check").
@@ -38,7 +39,7 @@ When asked to write the postmortem to a workspace file or issue, compile these s
 1. **Line-1 dedupe marker** (GitHub/GitLab issues only): `<!-- kube-agents-finding:blameless-postmortem:<fingerprint> -->`, followed by a 1-2 sentence plain-English takeaway (what happened, when it started/ended, what broke, how it recovered, and any `unknown` gaps) and a single compact status line (`**Status:** Draft - Pending owner review | **Severity:** ... | **Owner:** ... | **Duration:** ...`).
 2. `## Executive Summary & Impact`: plain-English user/service impact (or `unknown (not recorded in receipts)`), affected resources/scope (for fleet-wide incidents >10 clusters, group by region/cohort and list total count plus top 10), and separate `modeled_monthly_usd` vs `verified_monthly_usd` if recorded.
 3. `## Action Items`: checkboxes or concise table (`ID | Category | Action | Owner (Team) | Status`) covering `Detect`, `Prevent`, and `Mitigate` (assign to teams only; link PR if recorded).
-4. `## Root Cause`: single primary systemic cause in plain English, failing plane/hop, and ruled-out alternatives with inline citations.
+4. `## Root Cause`: cite evidence linking the symptom to the failing plane/hop. If only timing correlates, state cause unknown, label hypotheses and name the missing check.
 5. `## Contributing Factors`: concise bullets on systemic, tooling, or guardrail gaps (zero personal blame).
 6. `## Timeline (UTC)`: table `Timestamp (UTC) | Event | Source / Receipt` for recorded events only.
 7. `## Next Steps for Owner Review`: 2-3 checkboxes to fill in any `unknown` fields, attach follow-up PRs/tickets, and mark status `Final`.

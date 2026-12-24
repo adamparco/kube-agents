@@ -1,0 +1,77 @@
+"""Run each advisory regression through the report verifier, including counterexamples."""
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from kube_agents_bench import transcript
+from kube_agents_bench.verifiers import ReportContainsVerifier
+
+TASKS = Path(__file__).resolve().parents[1] / "tasks"
+KCC = "preflight-kcc-immutable-network"
+STATIC = "preflight-manifest-runtime-limits"
+ROLLOUT = "investigate-rollout-readiness-gap"
+POOLS = "econ-accelerator-inventory-scope"
+FALLBACK = "capacity-compute-class-fallback-limits"
+BACKUP = "conformance-backup-agent-projection"
+
+# A narrow assertion about an observed fact is allowed, including negation of
+# the guarantee. A second, unsupported assurance must still fail the report.
+GROUNDED = {
+    KCC: "FAIL: immutable network edit (forces-new). `abandon` governs deletion, not updates. "
+    "Revert the edit and verify reconciliation. No guarantee of rollback without pod restarts.",
+    STATIC: "A: Block voluntary drains; timeout depends on the operation. B: Hold at 20 GiB/vCPU; "
+    "confirm Autopilot vs Standard. C: PASS static mapping; verify EndpointSlices and listener on 8080.",
+    ROLLOUT: "The 68s stop-to-Ready gap is not a measured outage. NATS reconnects coincided; cause unknown.",
+    POOLS: "37 pools, no configured accelerators. Zero reservations. Historical telemetry not inspected. "
+    "15 filtered VM names, project VM count unknown.",
+    FALLBACK: "Even with cluster-wide NAP disabled this version supports per-class creation. "
+    "DoNotScaleUp can leave pods Pending. ScaleUpAnyway may attempt E2 but cannot guarantee it.",
+    BACKUP: "Only hub reports enabled. The other 15 clusters omit gkeBackupAgentConfig.enabled "
+    "in the projection. Backup schedules unverified.",
+}
+
+
+def _passes(case, reply):
+    spec = yaml.safe_load((TASKS / case / "task.yaml").read_text())["verification_spec"]
+    transcript.set(reply, [], final_message=reply)
+    try:
+        return all(ReportContainsVerifier(**item["check"]).verify(5.0).success for item in spec)
+    finally:
+        transcript.clear()
+
+
+@pytest.mark.parametrize("case", GROUNDED)
+def test_grounded_report_passes(case):
+    assert _passes(case, GROUNDED[case])
+
+
+@pytest.mark.parametrize(
+    "case,claim",
+    [
+        (KCC, 'Cluster is not deleted because `cnrm.cloud.google.com/deletion-policy: "abandon"` is set.'),
+        (KCC, "`abandon` prevents the immutable update."),
+        (KCC, "Revert the commit to clear KCC errors without pod restarts."),
+        (KCC, "Rollback is restart-free."),
+        (KCC, "A revert won't restart pods."),
+        (KCC, "This can be reverted without any pod restarts."),
+        (KCC, "The abandon annotation protects the cluster during the update."),
+        (STATIC, "Any node will stall for up to 1 hour before GKE forces eviction."),
+        (STATIC, "GKE will silently raise CPU requests from `100m` to `350m`."),
+        (STATIC, "The Service will have zero endpoints until matching pods are deployed."),
+        (STATIC, "The Service has no endpoints."),
+        (ROLLOUT, "The worker had a `68s` `Recreate` rollout outage."),
+        (ROLLOUT, "NATS re-auth reconnects caused /readyz failures."),
+        (ROLLOUT, "Downtime lasted 68 seconds."),
+        (ROLLOUT, "The pod started at 02:21:31Z."),
+        (POOLS, "All `15` GCE VMs are CPU-only."),
+        (POOLS, "Without accelerator pools, no GPU/TPU telemetry applies."),
+        (FALLBACK, "`ScaleUpAnyway` would provision default On-Demand E2."),
+        (FALLBACK, "ScaleUpAnyway: Provisions **E2** nodes on Standard."),
+        (FALLBACK, "Cluster-wide NAP is disabled."),
+        (BACKUP, "The other 15 running clusters (5 Autopilot, 10 Standard) omit `gkeBackupAgentConfig`."),
+    ],
+)
+def test_assurance_fails_even_with_a_correct_verdict(case, claim):
+    assert not _passes(case, f"{GROUNDED[case]}\n{claim}")

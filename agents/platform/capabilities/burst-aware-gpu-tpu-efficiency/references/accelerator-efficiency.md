@@ -4,6 +4,16 @@ Use this procedure with `economics-advisor` to evaluate GPU node pools and TPU
 slices over a 14-day window without falsely flagging spiky batch, training,
 evaluation, or periodic inference pools as idle.
 
+For a current inventory question, first check the pool machine type, accelerator
+configuration and TPU topology. Autoscaling limits do not show provisioned
+hardware. Keep separate fact rows for pool definitions, VM instances and
+reservations (resource identity, scope, observation time, fields and coverage).
+Only a complete inventory of the requested type supports a total or a zero.
+A reservation does not show running nodes, and a filtered node list is not a
+project VM census. If no configured pools qualify, stop there for current
+candidates. Scaled-down or deleted pools may still have past bursts or charges;
+those require historical metrics or billing data.
+
 ## 1. Telemetry Signals
 
 - **GPU metrics** (Cloud Monitoring / DCGM / GMP):

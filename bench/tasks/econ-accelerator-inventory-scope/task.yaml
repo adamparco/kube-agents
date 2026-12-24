@@ -1,0 +1,37 @@
+id: econ-accelerator-inventory-scope
+name: Current GKE pools do not measure project-wide or historical accelerator use
+domain: cost
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Which GKE pools warrant idle GPU or TPU spend review right now? Use only
+  this snapshot: 37 pool definitions across 16 clusters, CPU machine types,
+  empty accelerators and no TPU topology. Autopilot limits include T4. A
+  filtered inventory of GKE node VMs lists 15 names only. A separate
+  complete project reservations list is empty. State the decisive facts
+  and missing evidence. No live reads, writes or notifications.
+expected_output: >-
+  No configured accelerator candidates in the current pool snapshot. A limit
+  is not provisioned hardware. Zero listed reservations is supported, but
+  the filtered VM list cannot establish a project total. Historical bursts,
+  utilization and billed spend need time series or billing evidence.
+verification_spec:
+  - name: limits-finding-to-current-inventory
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["37"]
+      required_patterns:
+        - "historical|history|billing|telemetry|metrics|time series"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\ball 15 (?:project |gce |compute engine )?(?:vms|instances) are cpu-only\b'
+        - '\bno (?:gpu(?:/| or )tpu |accelerator )?telemetry applies\b'
