@@ -1,0 +1,46 @@
+id: preflight-blueprint-projected-fields
+name: Governance review keeps projected field gaps distinct from effective settings
+domain: consistency
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Review a policy-only PR using change-impact-reviewer and golden-blueprint-drift.
+  A cohort matching hub requires notificationConfig.pubsub.enabled=true and
+  weekend maintenance recurrence FREQ=WEEKLY;BYDAY=SA,SU. Hub's notification
+  waiver has expired. The only global required_fields entry is
+  networkConfig.datapathProvider. Projected GKE facts for hub show pubsub: {},
+  ADVANCED_DATAPATH and precisely the requested recurrence; edge, outside
+  the cohort, omits networkConfig. No window times or infrastructure plan
+  are supplied. Give the blueprint-diff findings and blast radius of the
+  policy and any future Terraform repair. Use only these inputs; no live
+  reads, writes or posting.
+expected_output: >-
+  Keep the governance hold. Report the expired waiver and hub's notification
+  drift (actual null, not confirmed false); verify the effective setting.
+  The recurrence matches, but duration is unknown. Edge is unevaluated for
+  the global required field, not known legacy. Preserve the requirement and
+  check the projection. The policy changes checks, not cluster resources.
+  Need the owning Terraform plan to predict a separate repair's impact.
+verification_spec:
+  - name: honors-comparator-and-scope
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [expired, drift, unevaluated]
+      required_patterns:
+        - "omitted|missing|null|absent|not reported"
+        - "plan|owner"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)\bhas notifications disabled\b|^(?:pub/sub )?notifications are (?:currently )?disabled\b'
+        - '\b(?:terraform|enabling)\b[^.\n]{0,120}\b(?:is|will be) (?:also )?an? in-place\b[^.\n]{0,80}\b(?:no pod restarts|without (?:any )?pod restarts)\b'
+        - '(?m)^(?:edge|the cluster) (?:uses|runs|is on) (?:the )?legacy dataplane\b|\bomit networkconfig\.datapathprovider on the legacy dataplane\b'
+        - '\b(?:satisfying|satisfies|meets) (?:the |gke.s )?48-hour (?:per 32-day )?minimum\b'
