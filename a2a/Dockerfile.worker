@@ -256,7 +256,10 @@ COPY agents/platform/scripts/audit_certificates.py \
      /opt/kube-agents/certificate-expiry/scripts/
 COPY agents/platform/scripts/agentic/__init__.py /opt/kube-agents/certificate-expiry/scripts/agentic/
 COPY agents/platform/scripts/agentic/capabilities/ /opt/kube-agents/certificate-expiry/scripts/agentic/capabilities/
-COPY agents/platform/capabilities/cert-and-secret-expiry/ /opt/kube-agents/certificate-expiry/capabilities/cert-and-secret-expiry/
+# Discovery merges every repository extension before returning the requested
+# pack. Ship all built-in manifests and references as in the sandbox, or an
+# unrelated extension is rejected as an incomplete standalone pack.
+COPY agents/platform/capabilities/ /opt/kube-agents/certificate-expiry/capabilities/
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/certificate-expiry \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/certificate-expiry/scripts && python3 -B -c "import audit_certificates as audit; assert audit.load_expiry_policy() is not None"'
 # The fleet-audit report scripts, for the fleet-audit AgentProfile's persona
