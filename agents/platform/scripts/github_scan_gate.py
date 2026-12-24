@@ -556,14 +556,16 @@ PR_RISK_GATE_NO_SLOT = (
 PR_RISK_GATE_READ_ERROR = "github_scan_gate: deferring PR reviews; board unreadable: {error}\n"
 PR_RISK_GATE_OCCUPIED = "SELECT priority, idempotency_key FROM tasks WHERE status IN ('ready', 'running')"
 PR_RISK_GATE_ORIGINS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_task_origins'"
+PR_RISK_GATE_ORIGIN_BATCH = 128
+PR_RISK_GATE_ORIGIN_LOOKUP = "SELECT task_id FROM kanban_task_origins WHERE origin = ?"
 PR_RISK_GATE_REFUSALS = """
-    SELECT t.idempotency_key, substr(t.body, 1, instr(t.body, char(10))), e.payload
-      FROM tasks t JOIN kanban_task_origins o ON o.task_id = t.id
+    SELECT t.id, t.idempotency_key, substr(t.body, 1, instr(t.body, char(10))), e.payload
+      FROM tasks t
       JOIN task_events e ON e.id = (
           SELECT MAX(id) FROM task_events WHERE task_id = t.id AND kind IN ('blocked', 'unblocked', 'gave_up')
       )
      WHERE t.status = 'blocked' AND t.block_kind = ? AND e.kind = 'blocked'
-       AND t.assignee = ? AND o.origin = ? AND t.idempotency_key GLOB ?
+       AND t.assignee = ? AND t.idempotency_key GLOB ?
        AND t.claim_lock IS NULL AND t.worker_pid IS NULL AND t.current_run_id IS NULL
        AND NOT EXISTS (SELECT 1 FROM task_events WHERE task_id = t.id AND kind = 'claimed')
        -- A refusal from ready can record a zero-duration blocked run, even
@@ -5584,6 +5586,27 @@ class _PrReviewWindow:
     refused: dict[str, str] = field(default_factory=dict)
 
 
+def _scheduled_pr_refusals(conn: sqlite3.Connection) -> Iterator[tuple[str, str, str]]:
+    """Read Hermes candidates, then look up their stamps by primary key.
+
+    Keep our side table separate from Hermes tables so its plan is checkable
+    against our schema. An absent stamp never qualifies a card for recovery.
+    """
+    params = (PR_RISK_GATE_CAPACITY, ASSIGNEE, PR_RISK_GATE_KEY_GLOB, PR_RISK_GATE_RETRY_SUFFIX)
+    candidates = conn.execute(PR_RISK_GATE_REFUSALS, params)
+    while batch := candidates.fetchmany(PR_RISK_GATE_ORIGIN_BATCH):
+        ids = [row[0] for row in batch]
+        marks = ",".join("?" * len(ids))
+        scheduled = {
+            row[0] for row in conn.execute(
+                f"{PR_RISK_GATE_ORIGIN_LOOKUP} AND task_id IN ({marks})", (CARD_ORIGIN_SCHEDULED, *ids)
+            )
+        }
+        for task_id, key, intro, payload in batch:
+            if task_id in scheduled:
+                yield key, intro, payload
+
+
 def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
     """Bound this tick by background slots and find never-started reviews.
 
@@ -5620,11 +5643,7 @@ def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
                     window.slots = max(0, min(window.slots, limit, background))
             if not conn.execute(PR_RISK_GATE_ORIGINS).fetchone():
                 return window
-            params = (
-                PR_RISK_GATE_CAPACITY, ASSIGNEE, CARD_ORIGIN_SCHEDULED,
-                PR_RISK_GATE_KEY_GLOB, PR_RISK_GATE_RETRY_SUFFIX,
-            )
-            for key, body, raw in conn.execute(PR_RISK_GATE_REFUSALS, params):
+            for key, body, raw in _scheduled_pr_refusals(conn):
                 try:
                     event = json.loads(raw)
                 except (TypeError, ValueError):
