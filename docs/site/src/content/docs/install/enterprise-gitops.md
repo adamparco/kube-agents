@@ -283,6 +283,8 @@ spec:
 
 With the [preview](/reference/preview-features/) `platformAgent.security.tierIdentity: Enabled`, the built-in `Tier` resources carry read rules, and the `kube-agents-tier-permissions` admission policy checks every write or delete of them. The identity that applies the chart (the Argo CD application controller, or Config Sync's reconciler) then needs `escalate` on clusterroles. An offline render can't look up the installed `Tier` CRD, so apply `crds/` before turning the switch on.
 
+If server-side apply rejects the GitHub token minter's `config-volume` during an upgrade, see [Minter volume migration](/install/upgrade/#minter-volume-migration).
+
 For standing up Argo CD itself on GKE with Workload Identity and Config Connector, see [GitOps with ArgoCD](/deploy/gitops-argocd/).
 
 ## Verify the deployment

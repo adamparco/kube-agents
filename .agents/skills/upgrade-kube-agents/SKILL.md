@@ -147,10 +147,11 @@ Otherwise set `ENABLE_GVISOR="true"` in `install.env`.
 A GitLab install needs nothing extra. The upgrade reads the forge, host, project and Secret names
 from `install.env`, needs no token and no CA file, and keeps both Secrets.
 
-Every mode requires the `kube-agents` Helm release to exist in the target namespace. An install
-without one predates the Terraform + Helm engine: upgrade it with the release that installed it
-(curl the matching versioned `upgrade.sh`), or re-install with `install.sh` to adopt the new
-engine.
+Every mode requires the `kube-agents` Helm release to exist in the target namespace. If Argo CD
+manages the chart, upgrade through GitOps instead. For a GitHub minter volume conflict, follow
+[Minter volume migration](https://kubeagents.dev/install/upgrade/#minter-volume-migration) and
+get approval before applying the patch. If the install predates the Terraform + Helm engine,
+upgrade it with the release that installed it or re-install with `install.sh` to adopt the new engine.
 
 ## Dry-Run Mode
 

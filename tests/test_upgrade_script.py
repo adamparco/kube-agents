@@ -200,6 +200,8 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
             )
         self.assertEqual(proc.returncode, 0, f"Piped execution failed: {proc.stderr}")
         self.assertIn(UPGRADER_HELP_BANNER, proc.stdout)
+        self.assertIn("Argo CD", proc.stdout)
+        self.assertIn("https://kubeagents.dev/install/upgrade/#minter-volume-migration", proc.stdout)
 
     def test_verify_local_source_ref_accepts_baked_release_in_non_git_dir(self):
         """Verifies verify_local_source_ref succeeds for unpacked release archive without Git repository."""
