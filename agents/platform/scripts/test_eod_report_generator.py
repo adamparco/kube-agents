@@ -2139,7 +2139,7 @@ class TestTheLoaderReadsTheExcludedMarker(unittest.TestCase):
 # ledger's index allows: TestScriptMode's stand-in broker serves the same rows
 # from the same database, and test_the_stand_in_reads_as_the_server_reads pins
 # the copy to the server's statement.
-SERVER_EVENTS_WHERE = "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+SERVER_EVENTS_WHERE = "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) AND reason NOT LIKE ? ORDER BY id ASC LIMIT ?"
 SERVER_TOLERATED = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
 
@@ -2183,7 +2183,7 @@ class LedgerBroker:
                     cursor = conn.execute(
                         "SELECT * FROM intercepted_events " + SERVER_EVENTS_WHERE,
                         (params["since"], since_id, eod_report_generator.DRIFT_LEDGER_REASON,
-                         eod_report_generator.STALL_LEDGER_REASON, limit + 1),
+                         eod_report_generator.STALL_LEDGER_REASON, f"{eod_report_generator.SIGNAL_LEDGER_REASON_PREFIX}%", limit + 1),
                     )
                     present = {c[0] for c in cursor.description}
                     rows = cursor.fetchall()
@@ -2278,6 +2278,7 @@ class TestScriptMode(unittest.TestCase):
                 ("", "prod", "gone", "u12", "BackOff", "out of window", "Info", 1, 0, "-30 hours", "", None, 0),
                 ("", "prod", "drifted", "u13", eod_report_generator.DRIFT_LEDGER_REASON, "drift", "Warning", 1, 1, "-2 hours", "", None, 0),
                 ("", "prod", "stalled", "u14", eod_report_generator.STALL_LEDGER_REASON, "stall", "Warning", 1, 1, "-2 hours", "", None, 0),
+                ("", "prod", "webhook", "u15", "signal:alertmanager", "alert", "Warning", 1, 1, "-2 hours", "", None, 0),
             ] + [
                 ("", "batch", f"job-{i}", f"j{i}", "Completed", f"done {i}", "Info", 1, 0, f"-{9 + i % 3} hours", "", None, 0)
                 for i in range(14)
@@ -2333,6 +2334,7 @@ class TestScriptMode(unittest.TestCase):
                 self.assertEqual(-(-25 // page), len(broker.seen))
         self.assertNotIn("gone", [e["workload"] for e in broker_events])
         self.assertNotIn("drifted", [e["workload"] for e in broker_events])
+        self.assertNotIn("webhook", [e["workload"] for e in broker_events])
         # Three rows of one second in one group: the newest id's message, as the database read gives it.
         self.assertIn("*Issue:* third message", recap(broker_events)[1])
 
