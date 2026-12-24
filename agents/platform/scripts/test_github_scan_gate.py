@@ -8094,6 +8094,35 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         refile.settle(True)
         self.assertEqual([], self.sweep().cards)
 
+    def test_origins_are_read_separately_by_index_in_bounded_batches(self):
+        # Only the last card is scheduled. A per-card lookup or a join across
+        # the repository/Hermes schema boundary is not an acceptable shortcut.
+        with self.conn:
+            self.conn.execute("BEGIN")
+            for n in range(128):
+                card = gate._pr_risk_gate_card(REPO, dataclasses.replace(self.pr, number=n + 1))
+                self.refused(dataclasses.replace(card, origin="event"), f"event-{n}")
+            original = gate._pr_risk_gate_card(REPO, self.pr)
+            self.refused(original)
+        statements = []
+        open_board = gate.kanban_session_cards.open_board
+
+        def trace(path):
+            conn = open_board(path)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        with mock.patch.object(gate.kanban_session_cards, "open_board", side_effect=trace):
+            result = self.sweep()
+        self.assertEqual(1, len(result.cards))
+        self.assertNotEqual(original.idempotency_key, result.cards[0].idempotency_key)
+        lookups = [sql for sql in statements if "kanban_task_origins" in sql and "sqlite_master" not in sql]
+        self.assertEqual(2, len(lookups))
+        for sql in lookups:
+            self.assertNotIn("tasks", sql)
+            plan = [r[-1] for r in self.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+            self.assertTrue(any("SEARCH kanban_task_origins" in step and "task_id=" in step for step in plan), plan)
+
     def test_zero_duration_refusal_receipt_is_not_a_worker_run(self):
         initial = self.sweep()
         card, = initial.cards
