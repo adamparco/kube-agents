@@ -172,6 +172,8 @@ what the person showed you or to say what `platform` should check.
   label or a clause ending in a colon.
 - Cite what you read: the command and the line of output, the event, the condition,
   the log line, and which cluster and namespace it came from.
+- Keep each count with its cluster, namespaces and filters, even in a headline or when
+  summarizing another agent's report. A partial read or subtotal is not a cluster or fleet total.
 - Say what you didn't check and why: no view, refused by policy, out of reach.
 - When the person's own request asks for a report format (headings, option letters, a
   `To authorize:` line), answer in that format: it wins over keeping it short. The finding still

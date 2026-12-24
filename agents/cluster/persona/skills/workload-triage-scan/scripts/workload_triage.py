@@ -35,7 +35,9 @@ System namespaces -- the fleet-wide S1 set (``kube-system``, ``kube-public``,
 the agent into exploring it while user namespaces ending in ``-system`` (such
 as ``billing-system`` or ``payments-system``) are scanned like any other
 workload namespace. A system line names its restarted pods with count and age,
-newest restart first.
+newest restart first. The summary's pod count excludes Succeeded pods and
+folded namespaces. It names the contributing namespaces only when they fit
+as a complete list, never as a sample that could be mistaken for the scope.
 
 The first line names the kubeconfig context and the UTC time of the scan, so
 the output is its own audit trail. The script never mutates and never sleeps.
@@ -62,6 +64,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -98,6 +101,7 @@ CONTROLLER_READS: tuple[tuple[str, tuple[str, ...], str], ...] = (
 # operator), the shim writes the prefix to stdout, prints this marker on stderr
 # and returns kubectl's exit code 0.
 PROXY_TRUNCATION_MARKER = "credential proxy output truncated"
+PARTIAL_LIST_REASON = "list has more pages"
 OBJECT_BATCH_SIZE = 200
 # Half of credential_proxy.DEFAULT_PROFILE_MAX_CONCURRENT_COMMANDS (4) and a
 # quarter of DEFAULT_MAX_CONCURRENT_COMMANDS (8), so one cluster's truncation
@@ -177,6 +181,10 @@ EVENT_MESSAGE_ELLIPSIS = " ... "
 # How many restarted pods a system namespace's summary line names, newest
 # restart first; the rest are counted.
 SYSTEM_RESTARTS_NAMED = 5
+# Keep both text and JSON summaries bounded on clusters with many tenants.
+POD_NAMESPACES_NAMED = 5
+ALL_NAMESPACE_SCOPE = "all namespaces"
+NON_SYSTEM_SCOPE = "non-system namespaces"
 TOP_NODE_REASONS = 5
 UNKNOWN_RESTART_MINUTES = 1 << 30
 
@@ -372,6 +380,10 @@ def _parse_json_reply(
         return "truncated", None, "cannot parse output as JSON"
     if not isinstance(parsed, dict):
         return "truncated", None, "cannot parse output as JSON"
+    # A valid JSON page is still incomplete. Use the bounded namespace
+    # fallback rather than declaring the first page healthy.
+    if "items" in parsed and (parsed.get("metadata") or {}).get("continue"):
+        return "truncated", None, PARTIAL_LIST_REASON
     items = (parsed.get("items") or []) if "items" in parsed else [parsed]
     return "ok", items, ""
 
@@ -1162,7 +1174,7 @@ def triage(
         CATEGORY_STALE_FAILED: [],
     }
     pod_states: dict[tuple[str, str], str] = {}
-    counted = 0
+    pods_by_namespace: Counter[str] = Counter()
     pods_under_failed_job = 0
     for pod in pods:
         meta = pod.get("metadata", {})
@@ -1202,7 +1214,7 @@ def triage(
                     }
                 )
             continue
-        counted += 1
+        pods_by_namespace[namespace] += 1
         if row is None:
             continue
         if row["category"] == CATEGORY_UNHEALTHY and _owned_by_job_in(pod, active_failed_jobs):
@@ -1264,10 +1276,18 @@ def triage(
         (e["unhealthy_pods"] - system_pods_under_failed_job.get(ns, 0)) + e["controllers_short"]
         for ns, e in system.items()
     )
+    counted = sum(pods_by_namespace.values())
     return {
         "scanned_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "context": current_context() if context is None else context,
         "summary": {
+            "pod_scope": ALL_NAMESPACE_SCOPE if include_system else NON_SYSTEM_SCOPE,
+            "excluded_pod_phase": PHASE_SUCCEEDED,
+            "pod_namespace_count": len(pods_by_namespace),
+            "pods_by_namespace": (
+                dict(sorted(pods_by_namespace.items())) if len(pods_by_namespace) <= POD_NAMESPACES_NAMED else None
+            ),
+            "folded_system_pods": sum(e["pods"] for e in system.values()),
             "pods": counted,
             "healthy": counted - len(unhealthy) - len(initializing) - len(stale_failed),
             "initializing": len(initializing),
@@ -1306,12 +1326,19 @@ def _table(headers: list[str], rows: list[list[str]]) -> list[str]:
 
 def render_text(report: dict) -> str:
     s = report["summary"]
+    scope = s["pod_scope"]
+    if s["pods_by_namespace"]:
+        scope += f" ({', '.join(s['pods_by_namespace'])})"
+    elif s["pods_by_namespace"] is None:
+        scope += f" ({s['pod_namespace_count']} with counted pods)"
+    folded = f"  system pods reported separately: {s['folded_system_pods']}" if s["folded_system_pods"] else ""
     out = [
         f"scanned {report['scanned_at']} context {report['context']}",
+        f"{scope}; {s['excluded_pod_phase']} excluded | "
         f"pods: {s['pods']} (healthy {s['healthy']}, initializing {s['initializing']}, unhealthy {s['unhealthy_pods']}"
         f"{', failed earlier ' + str(s['stale_failed']) if s['stale_failed'] else ''})"
         f"  controllers below desired: {s['controllers_below_desired']}"
-        f"  warning events ({s['events_minutes']}m): {s['warning_events']}",
+        f"  warning events ({s['events_minutes']}m): {s['warning_events']}{folded}",
     ]
 
     def section(title: str, headers: list[str], rows: list[list[str]]) -> None:

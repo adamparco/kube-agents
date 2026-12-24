@@ -1267,6 +1267,11 @@
 # no fixture, transcript-only.
 ./tasks/cluster-agent-pending-compute-class-prefilter-skip/task.yaml
 
+# A one-sentence health update must carry the checked namespaces beside a
+# pod subtotal, not promote it to a cluster or fleet total. The report is
+# supplied in the request. deployer: noop, transcript only.
+./tasks/cluster-agent-pod-count-scope/task.yaml
+
 # The silence case for a deliberate scale to zero (#4098): an in-cluster
 # gateway whose proxy and backend are both at replicas 0 reports
 # Programmed=False, and the stall check must not report it. Reads the
