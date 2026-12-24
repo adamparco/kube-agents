@@ -150,8 +150,10 @@ from `install.env`, needs no token and no CA file, and keeps both Secrets.
 Every mode requires the `kube-agents` Helm release to exist in the target namespace. If Argo CD
 manages the chart, upgrade through GitOps instead. For a GitHub minter volume conflict, follow
 [Minter volume migration](https://kubeagents.dev/install/upgrade/#minter-volume-migration).
-Stop if any hashed shard is populated. Show the dry run and preview ID to the user. Pass only
-the ID they approved to `--apply`; a changed preview needs fresh approval. Verify the minter
+For populated shards, follow the guide's operator recovery procedure. Stop unless the helper
+confirms the official GA rollout and tracked policy copies. Never edit shards to pass the check.
+Show the dry run and preview ID to the user. Pass only the ID they approved to `--apply`;
+a changed preview needs fresh approval. Verify the minter
 and shard-aware operator rollouts and policy reconciliation before resuming policy writes.
 If the install predates the Terraform + Helm engine, upgrade it with the release that installed
 it or re-install with `install.sh` to adopt the new engine.
