@@ -53,6 +53,50 @@ If the file is lost, rebuild it first: see [Recovering `install.env`](#recoverin
 
 `--upgrade-mode=full`, the default, additionally needs the `terraform` CLI on `PATH`.
 
+## Minter volume migration
+
+When upgrading from before 0.64.0, server-side apply can reject `github-token-minter` with
+`may not specify more than 1 volume type`. Another field manager still owns the legacy
+`configMap` source on `config-volume`, so the new `projected` source would leave both in place.
+Skip this procedure if the chart reconciles normally. `upgrade.sh` never runs this patch.
+
+Pause automatic sync, including any parent application, and wait for active syncs to finish.
+Keep Terraform and policy edits on hold. Confirm the target revision and save the previous Git
+revision for rollback. Let GitOps sync the target chart's eight empty shard ConfigMaps first
+if they aren't present. Don't change field ownership or force a sync.
+
+From a release bundle containing the helper, use Python 3 with PyYAML, `kubectl` and Helm.
+Set `CONTEXT` and `NAMESPACE` explicitly. Use the pinned target chart archive (`CHART`),
+release name (`RELEASE`) and values file (`VALUES`) from GitOps.
+The preview needs read access to the Deployment and nine ConfigMaps, plus Deployment patch
+access for the server dry run.
+
+```bash
+preview_minter() {
+  local render
+  render=$(helm template "$RELEASE" "$CHART" --namespace "$NAMESPACE" -f "$VALUES" \
+    --api-versions kubeagents.x-k8s.io/v1alpha1/Tier --show-only templates/github-minter.yaml) || return
+  python3 scripts/installer/upgrade_minter_volume.py \
+    --context "$CONTEXT" --namespace "$NAMESPACE" "$@" <<<"$render"
+}
+preview_minter
+```
+
+The helper requires a settled rolling Deployment with at least two replicas. The release,
+ServiceAccount, image repository and policy mount must match the target. Each file on a
+[policy shard](/deploy/token-minter/#single-organization-scoping-boundary) must already exist
+byte-for-byte on the base ConfigMap. ConfigMaps and Deployments can't be locked together.
+Keep writers paused through the rollout. If a check fails, inspect the difference before retrying.
+
+After approval, run `preview_minter --apply`. It repeats the dry run, checks the ConfigMap
+versions again and replaces only the tested volume on the same Deployment UID and resource
+version. Wait for `kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/github-token-minter`
+to succeed, then sync the pinned revision and resume reconciliation.
+
+To roll back, keep sync paused and verify shard 0 still holds every required policy.
+Restore the previous Git revision and reconcile it. If the reverse change hits the same conflict,
+stop for review of the reverse volume patch with fresh preconditions. Don't delete the Deployment.
+
 ## Recovering `install.env`
 
 If the machine that ran `install.sh` is gone, rebuild `install.env` from what the install recorded.
@@ -673,8 +717,9 @@ list, add the entry to that list, because Helm replaces a list as a whole. See
   re-rendered.
 
 The operator moves before the harness because the operator owns the resources the harness runs as.
-Every mode needs the `kube-agents` Helm release to exist in the target namespace; an install
-without one predates the Terraform and Helm engine, and has to be re-installed to adopt it.
+Every mode needs the `kube-agents` Helm release to exist in the target namespace. An install
+predating the Terraform and Helm engine has to be re-installed to adopt it. For an Argo CD
+install, upgrade through [GitOps](/install/enterprise-gitops/) instead.
 
 A `helm upgrade` run by hand, for example with the
 [fleet example values file](/deploy/fleet-sizing/#applying-it), applies no CRDs
