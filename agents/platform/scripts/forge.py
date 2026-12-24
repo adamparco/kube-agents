@@ -131,6 +131,15 @@ AGENT_BRANCH_PREFIX = "platform-agent/"
 #: A label that opts a pull request out of every sweep, matching the convention
 #: `github-issue-resolver` already honours on issues.
 IGNORE_LABEL = "agent:ignore"
+REASON_OPEN_HEAD_UNCONFIRMED = "OPEN_HEAD_UNCONFIRMED"
+PROPOSAL_FIELD = "proposal"
+PROPOSAL_NUMBER_FIELD = "number"
+PROPOSAL_STATE_FIELD = "state"
+PROPOSAL_OPEN = "open"
+PROPOSAL_HEAD_FIELD = "sourceRevision"
+PROPOSAL_LABELS_FIELD = "labels"
+PROPOSAL_BODY_FIELD = "body"
+PROPOSAL_COMMENTS_FIELD = "comments"
 
 #: The same opt-out on a forge with no labels (`capabilities` says
 #: `labels: false`): `agent:ignore` on a line of its own in the description,
@@ -384,7 +393,7 @@ class ForgeProvider(Protocol):
 
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
 
-    def list_comments(self, repo: str, pr: PullRequest) -> list[Comment]: ...
+    def list_comments(self, repo: str, pr: PullRequest, *, require_open_head: bool = False) -> list[Comment]: ...
 
     def post_comment(self, repo: str, pr: PullRequest, body: str) -> None: ...
 
@@ -1290,8 +1299,12 @@ class BrokerProvider:
             for node in nodes
         ]
 
-    def list_comments(self, repo: str, pr: PullRequest) -> list[Comment]:
+    def list_comments(self, repo: str, pr: PullRequest, *, require_open_head: bool = False) -> list[Comment]:
         """Every utterance on one pull request, oldest first.
+
+        With `require_open_head`, the same view must confirm this exact head
+        is still open and not parked. An inconclusive view is not permission
+        to resume a scheduled review.
 
         One read. A forge may split a single human-visible conversation across
         several endpoints — the shipped one splits it across three, and a
@@ -1322,6 +1335,21 @@ class BrokerProvider:
             repo,
             retry_transient=True,
         )
+        if require_open_head:
+            proposal = answer.get(PROPOSAL_FIELD) if isinstance(answer, dict) else None
+            if not isinstance(proposal, dict):
+                raise ForgeError(REASON_OPEN_HEAD_UNCONFIRMED)
+            labels = proposal.get(PROPOSAL_LABELS_FIELD, [])
+            if (
+                type(proposal.get(PROPOSAL_NUMBER_FIELD)) is not int
+                or proposal.get(PROPOSAL_NUMBER_FIELD) != pr.number
+                or proposal.get(PROPOSAL_STATE_FIELD) != PROPOSAL_OPEN
+                or not pr.head_sha or proposal.get(PROPOSAL_HEAD_FIELD) != pr.head_sha
+                or not isinstance(labels, list) or IGNORE_LABEL in labels
+                or IGNORE_BODY_RE.search(str(proposal.get(PROPOSAL_BODY_FIELD) or ""))
+                or not isinstance(answer.get(PROPOSAL_COMMENTS_FIELD), list)
+            ):
+                raise ForgeError(REASON_OPEN_HEAD_UNCONFIRMED)
         if answer.get("commentsTruncated"):
             raise ForgeError(
                 REASON_CONVERSATION_TRUNCATED,

@@ -57,6 +57,7 @@ import findings_queue
 import gitops_workspace
 import kanban_board_health
 import kanban_session_cards
+import pr_review_attempts
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -94,6 +95,14 @@ ORIGINS = ("chat", "console", "api", "event", "drift", "audit", "scheduled", "is
 ORIGIN_OTHER = "other"
 ORIGIN_EVENT = "event"
 ORIGIN_DRIFT = "drift"
+ORIGIN_SCHEDULED = "scheduled"
+BOARD_REVIEW_ASSIGNEE = "platform"
+BOARD_SCHEDULED_IDS_SQL = "SELECT task_id FROM kanban_task_origins WHERE origin = ? AND task_id IN ({marks})"
+BOARD_REVIEW_ATTEMPTS_SQL = """
+    SELECT id, idempotency_key, title, substr(body, 1, instr(body, char(10))), status, block_kind
+      FROM tasks WHERE assignee = ? AND id IN ({marks})
+"""
+BOARD_REVIEW_READ_ERROR = "Could not identify the scheduled reviews in this group."
 # The sessions this server opens for the event watcher (`create_session`); only
 # those take their origin from the first inject.
 WATCHER_SESSION_PREFIX = "k8s-evt-"
@@ -15394,6 +15403,17 @@ BOARD_OUTCOME_GONE = "gone"
 BOARD_OUTCOME_FAILED = "failed"
 
 
+def _board_retry_ids(conn: sqlite3.Connection, ids: list[str]) -> list[str]:
+    """Verify origins separately from Hermes rows, bounded by the button's IDs."""
+    if not _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return ids
+    scheduled = [row[0] for row in _ids_where_in(conn, BOARD_SCHEDULED_IDS_SQL, ids, (ORIGIN_SCHEDULED,))]
+    if len(scheduled) <= 1:
+        return ids
+    reviews = _ids_where_in(conn, BOARD_REVIEW_ATTEMPTS_SQL, scheduled, (BOARD_REVIEW_ASSIGNEE,))
+    return pr_review_attempts.coalesce_retries(ids, reviews)
+
+
 def _board_action_one(kanban_db, conn: sqlite3.Connection, action: str, task_id: str, budget: _Budget) -> Dict[str, Any]:
     """One card's Retry or Drop: its outcome, title and the status it holds now."""
     row = conn.execute("SELECT title, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -15424,7 +15444,8 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     message}``.
 
     Body: ``action`` (``retry`` or ``drop``), ``tasks`` (the row's card ids)
-    and ``by`` (who pressed, logged). Answers each card's ``outcome``:
+    and ``by`` (who pressed, logged). Retry coalesces a scheduled review and
+    its slot retry into one target; Drop retains both. Answers each target's ``outcome``:
     ``done``, ``moved`` (no longer blocked: someone or something got there
     first), ``gone`` (no such card, or archived) or ``failed`` (Hermes raised;
     the message stays in this log). A board that is not there answers every
@@ -15464,6 +15485,11 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     except sqlite3.Error as exc:
         raise HTTPException(status_code=503, detail=f"the kanban board could not be read: {exc}") from None
     with closing(conn):
+        if action == BOARD_ACTION_RETRY and len(ids) > 1 and budget.allows(CARD_STOP_ARCHIVE_RESERVE_S):
+            try:
+                ids = _board_retry_ids(conn, ids)
+            except sqlite3.Error as exc:
+                raise HTTPException(status_code=503, detail=BOARD_REVIEW_READ_ERROR) from exc
         for task_id in ids:
             if not budget.allows(CARD_STOP_ARCHIVE_RESERVE_S):
                 results.append({"id": task_id, "outcome": BOARD_OUTCOME_FAILED})
