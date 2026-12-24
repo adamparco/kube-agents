@@ -14919,6 +14919,36 @@ class TestBoardAction(unittest.TestCase):
         self.act("retry", ids[::-1])
         self.assertEqual([("unblock", "retry")], self.calls)
 
+    def test_stale_original_button_cannot_unblock_beside_the_active_retry(self):
+        ids = self._refused_review_group()
+        self.act("retry", ids)
+        self.assertEqual(("blocked", "ready"), (self.status("original"), self.status("retry")))
+        self.calls.clear()
+        for status in ("ready", "running"):
+            with self.subTest(status=status):
+                with closing(sqlite3.connect(self.board)) as conn, conn:
+                    conn.execute("UPDATE tasks SET status = ? WHERE id='retry'", (status,))
+                results = self.act("retry", ["original"]).json()["results"]
+                self.assertEqual([], self.calls)
+                self.assertEqual([("original", "moved")], [(r["id"], r["outcome"]) for r in results])
+                self.assertEqual("blocked", self.status("original"))
+        self.act("drop", ["original"])
+        self.assertEqual([("archive", "original")], self.calls)
+        self.assertEqual("running", self.status("retry"))
+
+    def test_stale_retry_button_does_not_touch_an_active_original(self):
+        self._refused_review_group()
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.execute("UPDATE tasks SET status='running' WHERE id='original'")
+        self.act("retry", ["retry"])
+        self.assertEqual([], self.calls)
+        self.assertEqual("blocked", self.status("retry"))
+        # A same-named task without the scheduled stamp is not its sibling.
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.execute("UPDATE kanban_task_origins SET origin='chat' WHERE task_id='original'")
+        self.act("retry", ["retry"])
+        self.assertEqual([("unblock", "retry")], self.calls)
+
     def test_grouped_retry_keeps_an_active_original_and_unrelated_cards(self):
         ids = self._refused_review_group()
         self.card("other", "blocked")

@@ -62,6 +62,7 @@ import base64
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
+from functools import cache
 import hashlib
 import io
 from itertools import zip_longest
@@ -554,10 +555,10 @@ PR_RISK_GATE_NO_SLOT = (
     "**{pr} ({sha}) still needs review.** No worker was available on either attempt. Please review the change manually."
 )
 PR_RISK_GATE_READ_ERROR = "github_scan_gate: deferring PR reviews; board unreadable: {error}\n"
-# An unassigned or claimed ready row is not in the dispatcher's runnable
-# queue, but still owns its idempotency key.
+# A ready row outside the dispatcher's runnable queue still owns its
+# idempotency key. Profile disappearance cannot free a running worker.
 PR_RISK_GATE_OCCUPIED = """
-    SELECT priority, idempotency_key,
+    SELECT priority, idempotency_key, CASE WHEN status = 'ready' THEN assignee END,
            status = 'running' OR (claim_lock IS NULL AND trim(coalesce(assignee, '')) <> '')
       FROM tasks WHERE status IN ('ready', 'running')
 """
@@ -5628,21 +5629,37 @@ def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
         if not board.is_file():
             return _PrReviewWindow(budget)
         limit = background = 1
-        is_user = None
+        is_user = profile_exists = None
     else:
         limit = dispatch.resolve_max_in_progress(dispatch.configured_max_in_progress())
         background = kanban_priority.class_cap(limit) or limit
         is_user = kanban_priority.is_user_priority
+        try:
+            profile_exists = dispatch._profile_exists_fn()
+        except Exception:  # noqa: BLE001 - older or unavailable Hermes resolver
+            profile_exists = None
+
+    @cache
+    def missing_profile(assignee: str) -> bool:
+        # Like kanban_admission._own_reason, only a definite no counts. Cache
+        # within this snapshot only: a profile may return before the next tick.
+        try:
+            return profile_exists is not None and profile_exists(assignee) is False
+        except Exception:  # noqa: BLE001 - unknown still counts against capacity
+            return False
+
     window = _PrReviewWindow(min(budget, background) if background is not None else budget)
     if not board.is_file():
         return window
 
     try:
         with closing(kanban_session_cards.open_board(str(board))) as conn:
-            for priority, key, occupies_slot in conn.execute(PR_RISK_GATE_OCCUPIED):
+            for priority, key, ready_profile, occupies_slot in conn.execute(PR_RISK_GATE_OCCUPIED):
                 if isinstance(key, str) and key.startswith(PR_RISK_GATE_KEY_PREFIX):
                     window.active.add(key.removesuffix(PR_RISK_GATE_RETRY_SUFFIX))
                 if occupies_slot and limit is not None:
+                    if ready_profile and missing_profile(ready_profile):
+                        continue
                     limit -= 1
                     if not is_user or not is_user(priority):
                         background -= 1
