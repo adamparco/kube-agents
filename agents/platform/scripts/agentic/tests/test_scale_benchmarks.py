@@ -2006,6 +2006,28 @@ class TestScaleBenchmarks(unittest.TestCase):
                 org_b_scanned=len(org_b_calls),
             )
 
+    def test_scheduled_outcome_receipt_handoff(self) -> None:
+        # Both the profile roster and the operator's migrated jobs load these
+        # skills. Check the actual scheduled prompts, not just the guide on disk.
+        packs = runtime_bridge.get_capability_packs(PLATFORM_DIR / "capabilities")
+        jobs = json.loads((PLATFORM_DIR / "cron/jobs.json").read_text())["jobs"]
+        by_id = {job["id"]: job for job in jobs}
+        for name in NEW_CRON_JOB_IDS:
+            with self.subTest(job=name):
+                job = by_id[name]
+                self.assertIn("record_outcome", job["prompt"])
+                self.assertIn("human-friendly-output.md", job["prompt"])
+                plan = cap_runner.plan_run(packs[name], "schedule", skills_dir=PLATFORM_DIR / "skills",
+                                           require_skill=True, include_a2a_prompt=True)
+                self.assertEqual(plan["a2a_submit"]["skills"], job["skills"])
+                self.assertTrue(plan["assets"]["output_standard_loaded"])
+                skill = Path(plan["assets"]["skill_path"]).read_text()
+                self.assertIn("`receipt_bundles`", skill)
+                prompt = plan["a2a_submit"]["prompt"]
+                self.assertIn("`receipt_bundle`", prompt)
+                self.assertIn("`receipt_summary.sha256`", prompt)
+                self.assertIn("unsupported", prompt.lower())
+
     def test_cron_schedule_spread(self) -> None:
         jobs_path = PLATFORM_DIR / "cron" / "jobs.json"
         builtin_path = REPO_ROOT / "k8s-operator" / "internal" / "cronmigrate" / "builtin_jobs.json"

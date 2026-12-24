@@ -34,10 +34,10 @@ from . import (
     FleetQueryError,
     InvalidQueryError,
     PolicyRefusedError,
-    sha256_hex,
     truncate_text,
     utc_now_iso,
 )
+from ..receipts import receipt_bundle
 from .cache import DEFAULT_CACHE_TTL_SECONDS, FileTTLCache
 from .discovery import CommandRunner, GCLOUD_BIN, run_subprocess
 
@@ -785,6 +785,8 @@ def query_gcp(
         if hit and isinstance(cached_value, dict):
             result = dict(cached_value)
             result["cached"] = True
+            pages = result.get("receipts")
+            result["receipt_bundle"] = receipt_bundle([], skipped=len(pages) if isinstance(pages, list) else 1)
             return result
 
     page_limit = max_pages if paginate else 1
@@ -853,15 +855,15 @@ def query_gcp(
                     raise FleetQueryError(f"Unable to project response body for {decision.rule_id}")
                 raw_bytes = projected
 
-        data = _decode_response_body(raw_bytes)
-        last_page_data = data
-        receipt = CommandReceipt(
+        receipt = CommandReceipt.capture(
             command=f"{upper_method} {evidence_url}",
             exit_code=EXIT_OK if is_ok else status_code,
-            stdout_sha256=sha256_hex(raw_bytes),
+            output=raw_bytes if is_ok and status_code != HTTPStatus.PARTIAL_CONTENT else None,
             duration_ms=duration_ms,
         ).to_dict()
         page_receipts.append(receipt)
+        data = _decode_response_body(raw_bytes)
+        last_page_data = data
 
         if not paginate:
             merged_data = data
@@ -973,6 +975,7 @@ def query_gcp(
 
     if is_ok and cache.enabled and cache_key:
         cache.set(cache_key, payload)
+    payload["receipt_bundle"] = receipt_bundle(page_receipts)
     return payload
 
 

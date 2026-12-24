@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, unquote_plus, urlencode, urlsplit
@@ -32,6 +32,7 @@ from . import (
     truncate_text,
     utc_now_iso,
 )
+from ..receipts import MAX_SAMPLE, receipt_bundle
 from .cache import DEFAULT_CACHE_TTL_SECONDS, FileTTLCache
 from .discovery import (
     CURSOR_INCLUSIVE_PREFIX,
@@ -931,10 +932,10 @@ def _discover_resource_via_kubectl(
 ) -> tuple[ResourceSpec | None, CommandReceipt, str]:
     argv = [KUBECTL_BIN, f"--context={target.context}", KUBECTL_API_RESOURCES, KUBECTL_NO_HEADERS]
     exit_code, stdout, stderr, duration_ms = runner(argv, timeout_seconds)
-    receipt = CommandReceipt(
+    receipt = CommandReceipt.capture(
         command=shlex.join(argv),
         exit_code=exit_code,
-        stdout_sha256=sha256_hex(stdout),
+        output=stdout,
         duration_ms=duration_ms,
     )
     if exit_code != EXIT_OK:
@@ -1351,10 +1352,11 @@ def _query_one_cluster(
                     )
                 exit_code, stdout, stderr, duration_ms = runner(argv, eff_to)
                 receipts.append(
-                    CommandReceipt(
+                    CommandReceipt.capture(
                         command=shlex.join(argv),
                         exit_code=exit_code,
-                        stdout_sha256=sha256_hex(stdout),
+                        # Wait for the page to parse and pass both kind checks.
+                        output=None,
                         duration_ms=duration_ms,
                     )
                 )
@@ -1518,6 +1520,9 @@ def _query_one_cluster(
                         row_limit_reached=False,
                     )
 
+            # The final attempt succeeded. Hash its original bytes, not the
+            # projected rows, limited sample or any failed attempt's prefix.
+            receipts[-1] = replace(receipts[-1], stdout_sha256=sha256_hex(stdout))
             for raw_item in page_items:
                 if not isinstance(raw_item, dict):
                     continue
@@ -1601,6 +1606,7 @@ def _deserialize_cluster_outcome(
                     exit_code=int(rec["exit_code"]),
                     stdout_sha256=str(rec["stdout_sha256"]),
                     duration_ms=int(rec["duration_ms"]),
+                    timestamp=rec.get("timestamp", ""),
                 )
             )
         except (KeyError, TypeError, ValueError):
@@ -1931,6 +1937,7 @@ def query_k8s(
             executor.shutdown(wait=not timed_out_pool, cancel_futures=True)
 
     ordered_receipts = [r.to_dict() for r in discovery_receipts]
+    live_receipts = ordered_receipts[:MAX_SAMPLE]
     all_rows: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     deferred_contexts: list[str] = []
@@ -1947,7 +1954,10 @@ def query_k8s(
 
     for target in targets:
         outcome = outcomes[target.context]
-        ordered_receipts.extend(r.to_dict() for r in outcome.receipts)
+        cluster_receipts = [r.to_dict() for r in outcome.receipts]
+        ordered_receipts.extend(cluster_receipts)
+        if not outcome.from_cache:
+            live_receipts.extend(cluster_receipts[:MAX_SAMPLE - len(live_receipts)])
         api_truncated = api_truncated or outcome.truncated
         row_limit_reached = row_limit_reached or outcome.row_limit_reached
         if outcome.succeeded:
@@ -2065,6 +2075,7 @@ def query_k8s(
         "items_matched": matched_total,
         "aggregates": aggregates_out,
         "receipt_summary": receipt_summary,
+        "receipt_bundle": receipt_bundle(live_receipts, skipped=len(ordered_receipts) - len(live_receipts)),
         "next_cursor": next_cursor,
         "errors": errors,
     }

@@ -143,4 +143,6 @@ Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D).
 
 ### 7. Proactive Discovery Issues (Scheduled Runs)
 
+Keep each Fleet Query `receipt_bundle` and pass it unchanged in `receipt_bundles` per **Outcome receipts** in the shared output standard. Reserve `command_receipts` for other reads.
+
 On weekly scheduled discovery runs for `ingress-to-gateway-migration` or `standard-to-autopilot-migration` (when autonomy is not paused or set to `explain`), open or update **one deduplicated fleet-level rollup forge issue in the primary `gitops` repository** via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:migration`) carrying `<!-- kube-agents-finding:<pack>:<fingerprint> -->` with the grouped inventory/readiness table. Do not open unsolicited bulk migration PRs unless explicitly requested or opted in via `.kube-agents/criteria/<pack>.yaml` (and always honor `delivery` caps). When the `record_outcome` MCP tool is available in-cluster, record the run via `record_outcome` (backed by `outcome_ledger.db`, keeping `verified_monthly_usd` at `0.0`); skip ledger calls on standalone offline runs. On scheduled runs with zero migration targets and zero errors, emit `[SILENT]` unless a receipt is requested.

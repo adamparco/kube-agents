@@ -179,10 +179,10 @@ def discover_kubeconfig_contexts(
     """List available kubeconfig contexts using `kubectl config get-contexts -o name`."""
     argv = [KUBECTL_BIN, *KUBECTL_GET_CONTEXTS_ARGS]
     exit_code, stdout, stderr, duration_ms = runner(argv, timeout_seconds)
-    receipt = CommandReceipt(
+    receipt = CommandReceipt.capture(
         command=shlex.join(argv),
         exit_code=exit_code,
-        stdout_sha256=sha256_hex(stdout),
+        output=stdout,
         duration_ms=duration_ms,
     )
     if exit_code != EXIT_OK:
@@ -214,10 +214,10 @@ def discover_gcloud_clusters(
         _validate_gke_component(project.strip(), "project")
         argv.append(f"--project={project.strip()}")
     exit_code, stdout, stderr, duration_ms = runner(argv, timeout_seconds)
-    receipt = CommandReceipt(
+    receipt = CommandReceipt.capture(
         command=shlex.join(argv),
         exit_code=exit_code,
-        stdout_sha256=sha256_hex(stdout),
+        output=stdout,
         duration_ms=duration_ms,
     )
     if exit_code != EXIT_OK:

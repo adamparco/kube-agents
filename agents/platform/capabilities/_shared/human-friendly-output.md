@@ -28,6 +28,12 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 9. **Fleet-scale readability (10 to 1,000+ clusters).** Never dump a 100- or 1,000-row table into one issue, PR, or chat reply. When a finding affects more than 10 targets, lead with the total count, group by environment/region/cohort, show the top 10 highest-impact rows (plus `... and N more`), roll out fixes in bounded canary/staging/prod waves, and place the full grouped inventory inside a collapsed `<details>` block (capped at 50 rows with a pointer to the artifact or query).
 10. **Clean punctuation and zero decorative filler.** Never use em dashes (U+2014), spaced en dashes (U+2013), or decorative emojis (such as rockets, sparkles, or checkmarks). Use periods, commas, parentheses, colons, ASCII hyphens (`-`), or `->`. Never fabricate missing timestamps or user counts; write `unknown (not recorded in receipts)`. Never echo raw secret values (`<REDACTED>` only).
 
+## Outcome receipts (ledger only)
+
+1. For an already required, authorized live read, prefer `agentic.fleet_query k8s`, `gcp` or `knowledge` when it can answer the question. Retain its `receipt_bundle` unchanged, including from `--summary` or `--out` (one per project under `results` for multi-project GCP). For saved JSON, `jq -c '.receipt_bundle // .results[]?.receipt_bundle | objects'` extracts only bundles. Never rerun a read just to obtain evidence.
+2. Before reporting or returning `[SILENT]`, when recording the run with `record_outcome` or `agentic.ledger record`, set `outcome.receipt_bundles` to a list of those intact objects from this run (up to 32). Do not duplicate those reads in `command_receipts`. Keep verification inputs separate. Never send raw output, credentials, excerpts or bundles to chat.
+3. Skip bundle import for unsupported commands or cut-off bundles. Use `command_receipts` for those reads with a safe operation label and observed exit code only. Never reconstruct `stdout_sha256` or `timestamp` from the command, `receipt_summary.sha256`, a file hash, excerpt or run time. Missing evidence stays missing.
+
 ## Machine-Parsed Markers (Keep Exact, Invisible on GitHub/GitLab)
 
 - **PR review comments:** Keep `<!-- kube-agents-pr-gate:<head_sha_12> -->` on line 1 and `<!-- kube-agents-pr-verdict:<PASS|FAIL|UNKNOWN> -->` on line 2 (outside code fences). On `PASS` comments, never write stray `BLOCK MERGE` or `Status: FAIL` lines outside code fences.

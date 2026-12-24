@@ -44,7 +44,8 @@ Key behaviors:
 - Resolves common core and group resources directly and falls back to `kubectl api-resources --no-headers` when `--group`/`--version` are omitted.
 - Supports dot-path projections with `[0]`, `[*]`, and bracketed or quoted keys containing dots or slashes.
 - Supports repeatable AND-ed `--where` predicates: `==`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `not_in`, `contains`, `exists`, `!exists`.
-- Returns command receipts (`command`, `exit_code`, `stdout_sha256`, `duration_ms`) and optional atomic TTL caching via `--cache-dir` and `--cache-ttl`.
+- Returns command receipts (`command`, `exit_code`, `timestamp`, `stdout_sha256`, `duration_ms`) and optional atomic TTL caching via `--cache-dir` and `--cache-ttl`.
+- For the [outcome ledger](../ledger/README.md#fleet-query-receipts), use the bounded `receipt_bundle` in the result, including `--summary` and `--out`. The `receipt_summary.sha256` covers receipt metadata, not stdout.
 
 ### `gcp`
 

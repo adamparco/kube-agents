@@ -14,6 +14,10 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+RECEIPT_GAP_NOTE = (
+    "Fleet Query receipt gaps: {omitted} omitted (cached, unsupported or over sample limit); "
+    "{invalid} invalid bundles."
+)
 OUTCOME_SCHEMA = "kube-agents.outcome/v1"
 CHAT_SCHEMA = "kube-agents.chat/v1"
 EVIDENCE_SCHEMA = "kube-agents.evidence/v1"
@@ -511,6 +515,19 @@ def validate_and_normalize_outcome(raw: Any) -> dict[str, Any]:
             raw.get("verdict_summary", ""), "verdict_summary", max_len=MAX_TEXT_LEN
         ),
     }
+    gaps = raw.get("receipt_gaps")
+    if gaps is not None:
+        if not isinstance(gaps, dict):
+            raise ValidationError("receipt_gaps must be an object")
+        note = RECEIPT_GAP_NOTE.format(
+            omitted=_require_non_negative_int(gaps.get("omitted"), "receipt_gaps.omitted"),
+            invalid=_require_non_negative_int(gaps.get("invalid"), "receipt_gaps.invalid"),
+        )
+        refs = normalized["evidence_refs"]
+        if note not in refs:
+            if len(refs) >= MAX_LIST_ITEMS:
+                raise ValidationError("evidence_refs has no room for receipt gaps")
+            refs.append(note)
     if "finding_ids" in raw and raw["finding_ids"] is not None:
         normalized["finding_ids"] = _require_str_list(
             raw["finding_ids"], "finding_ids", max_len=MAX_ID_LEN
