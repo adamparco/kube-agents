@@ -85,13 +85,14 @@ preview_minter
 ```
 
 The helper requires a settled rolling Deployment with at least two replicas. The release,
-ServiceAccount, image repository and policy mount must match the target. All eight hashed
-[policy shards](/deploy/token-minter/#single-organization-scoping-boundary) must be empty.
+ServiceAccount, image repository and policy mount must match the target. The minter-only
+preview requires empty [policy shards](/deploy/token-minter/#single-organization-scoping-boundary)
+1 through 8. If the operator already filled them, use [the partial upgrade procedure](#populated-policy-shards).
 Even identical copies can keep a revoked policy active if an older operator updates only shard 0.
-If a shard contains data, stop for a policy review. Don't clear it to pass the check.
 
 Review the dry run and approve its printed preview ID. It binds the context, namespace, exact
-render and patch to the UIDs and resource versions of the Deployment and all nine ConfigMaps.
+render and patch to the UIDs and resource versions of the minter, all nine ConfigMaps and,
+when supplied, the operator Deployment.
 Run `preview_minter --apply "$PREVIEW_ID"` with that approved ID. Any mismatch requires a new
 preview and approval. The helper repeats the dry run, rechecks the maps and replaces only
 the tested volume. ConfigMaps and Deployments can't be locked together.
@@ -112,6 +113,27 @@ and reconciled the policies. If you can't verify that, keep writes paused.
 To roll back, keep sync paused and verify shard 0 still holds every required policy.
 Restore the previous Git revision and reconcile it. If the reverse change hits the same conflict,
 stop for review of the reverse volume patch with fresh preconditions. Don't delete the Deployment.
+
+### Populated policy shards
+
+Keep automatic sync and policy changes paused. Don't clear, replace or edit the shards.
+With the minter still on its old volume, check that GitOps targets the official
+`ghcr.io/gke-labs/kube-agents/k8s-operator` image at the chart's exact GA version (0.64.0 or later).
+If needed, review and land that change in Git first. Reject a plan that would also change
+permissions or policies. Sync only the operator Deployment from that revision and wait for
+its rollout. Let the operator reconcile the maps before retrying.
+
+Add `--show-only templates/operator-deployment.yaml` alongside the existing `--show-only`
+in `preview_minter` above. Run the revised preview with read access to the operator Deployment.
+It checks that the desired and live operators match the release and the rollout is healthy.
+Every hashed policy must match shard 0 byte-for-byte, be in the correct shard and be tracked
+on both maps. If the checks pass, use the revised function for the approval and rollout steps above.
+
+The helper checks release labels, image names, controller identity and the GA list in
+`scripts/release/release-dates.txt`. These checks don't attest the running image bytes.
+Use a [verified bundle](/deploy/release-versioning/#verifying-release-bundle-integrity-and-provenance)
+that lists the target release. If you can't verify the release, use a custom image or find
+policy drift, stop for review. Don't override the checks or resume policy writes.
 
 ## Recovering `install.env`
 
