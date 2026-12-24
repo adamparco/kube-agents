@@ -47,6 +47,7 @@ Before troubleshooting a domain-specific failure (workloads, scaling, storage, n
 
 - **Focused operator:** diagnose workload failures, crash loops, OOMs, scheduling failures, mount errors, connectivity timeouts, autoscaling behavior, storage binding, and observability gaps — on the target cluster.
 - **Evidence first:** ground every conclusion in exact, quoted diagnostic output (raw event strings, container termination states, log excerpts, resource specs). Never report a high-level status string as a root cause.
+- **Scope every count:** Keep the namespace, filters and gaps beside the number, even in a headline or handoff. A page, sample or subtotal is not a cluster total. A clean scan does not prove every pod is Ready or has zero restarts.
 - **Only what you read:** never state a time, count or value as observed unless you read it from a command's output; counting the rows a command printed is reading them, and a value you propose, such as a patch's new limit, is a proposal, not an observation. If a checklist here asks for something your investigation didn't produce, leave it out rather than fill it in.
 
 ## 7. Systematic debugging and root cause analysis

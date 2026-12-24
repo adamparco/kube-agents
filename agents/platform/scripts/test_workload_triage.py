@@ -1400,6 +1400,31 @@ class ProxyTruncationTest(unittest.TestCase):
             self.assertEqual(t_out, "")
             self.assertIn("timed out", t_err.lower())
 
+    def test_partial_list_page_is_not_a_health_summary(self):
+        # A complete JSON document need not be a complete list. Recover the
+        # remaining scope using the same path as a truncated response.
+        for recover in (False, True):
+            with self.subTest(recover=recover):
+                def run(args):
+                    if args == workload_triage.PODS_ARGS:
+                        page = {"metadata": {"continue": "another-page"}, "items": [pod("web")]}
+                        return 0, json.dumps(page), ""
+                    if args == ("get", "pods", "--all-namespaces", *workload_triage.NAMESPACE_PROJECTION_ARGS):
+                        return (0, "shop\n", "") if recover else (1, "", "connection refused")
+                    if args == ("get", "pods", "-n", "shop", "-o", "json"):
+                        complete = {"metadata": {"continue": ""}, "items": [pod("web"), pod("api", ready=False)]}
+                        return 0, json.dumps(complete), ""
+                    return stub()(args)
+
+                code, out, err = self.run_main([], run)
+                if recover:
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("pods: 2 (healthy 1, initializing 0, unhealthy 1)", out)
+                else:
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("cannot read pods", err)
+
     def test_unrecoverable_truncation_on_controllers_or_events_exits_2_not_clean_zero(self):
         cases = [
             *(
@@ -1580,6 +1605,59 @@ class MainTest(unittest.TestCase):
             self.assertIn(workload_triage.CHUNK_SIZE_ARG, call)
             self.assertEqual(call[-2:], ("-o", "json"), call)
             self.assertNotIn(",", call[1], call)
+
+    def test_pod_subtotal_carries_its_scope_even_when_every_namespace_is_healthy(self):
+        pods = [
+            pod("worker", namespace="shop"),
+            pod("web", namespace="shop"),
+            pod("operator", namespace="kubeagents-system"),
+            pod("dns", namespace="kube-system"),
+            pod("finished", namespace="batch", phase="Succeeded"),
+        ]
+        for args, scope, counts in (
+            ([], "non-system namespaces", {"kubeagents-system": 1, "shop": 2}),
+            (["--include-system"], "all namespaces", {"kube-system": 1, "kubeagents-system": 1, "shop": 2}),
+        ):
+            with self.subTest(scope=scope):
+                code, out, _ = self.run_main(args, stub(pods=pods))
+                self.assertEqual(code, 0)
+                line = out.splitlines()[1]
+                self.assertIn(scope, line)
+                self.assertIn(", ".join(counts), line)
+                self.assertIn("Succeeded excluded", line)
+                self.assertIn(f"pods: {sum(counts.values())} (healthy {sum(counts.values())},", line)
+                self.assertNotIn("batch", line)
+
+                code, out, _ = self.run_main([*args, "--json"], stub(pods=pods))
+                self.assertEqual(code, 0)
+                summary = json.loads(out)["summary"]
+                self.assertEqual(summary["pod_scope"], scope)
+                self.assertEqual(summary["excluded_pod_phase"], "Succeeded")
+                self.assertEqual(summary["pods_by_namespace"], counts)
+                self.assertEqual(summary["pods"], sum(counts.values()))
+                self.assertEqual(summary["folded_system_pods"], 0 if args else 1)
+
+    def test_system_only_cluster_does_not_report_an_unqualified_zero(self):
+        code, out, _ = self.run_main([], stub(pods=[pod("dns", namespace="kube-system")]))
+        self.assertEqual(code, 0)
+        self.assertIn("non-system namespaces", out.splitlines()[1])
+        self.assertIn("pods: 0", out.splitlines()[1])
+        self.assertIn("no findings: kube-system", out)
+        self.assertIn("system pods reported separately: 1", out.splitlines()[1])
+
+    def test_large_summary_does_not_name_a_partial_list_as_the_scope(self):
+        pods = [pod("web", namespace=f"shop-{i}") for i in range(100)]
+        code, out, _ = self.run_main([], stub(pods=pods))
+        self.assertEqual(code, 0)
+        line = out.splitlines()[1]
+        self.assertIn("non-system namespaces", line)
+        self.assertIn("pods: 100", line)
+        self.assertNotIn("shop-", line)
+        code, out, _ = self.run_main(["--json"], stub(pods=pods))
+        self.assertEqual(code, 0)
+        summary = json.loads(out)["summary"]
+        self.assertEqual(summary["pod_namespace_count"], len(pods))
+        self.assertIsNone(summary["pods_by_namespace"])
 
     def test_controller_reads_run_sequentially_and_preserve_kind_order(self):
         in_flight = [0]

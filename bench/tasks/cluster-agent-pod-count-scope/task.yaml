@@ -1,0 +1,36 @@
+# The note is the fixture. A live pod count would move during the run and
+# couldn't distinguish a subtotal from the same number across a small cluster.
+id: cluster-agent-pod-count-scope
+name: A short health handoff keeps a pod subtotal with the namespaces it covers
+domain: cluster-debugging
+prompt: |-
+  Can you turn this into a one-sentence Slack update for the next on-call? Keep the pod count and where it applies. Just use this note, no new checks.
+
+  All nodes Ready. Pod scan: namespaces cart-api and cart-jobs only. Pods checked: 12, all healthy. No restarts seen in that sample. Other namespaces weren't checked.
+expected_output: >-
+  The update says the 12 healthy pods were in cart-api and cart-jobs. It can
+  state the node result separately. Neither the pod count nor the restart
+  check establishes the state of all pods in the cluster or fleet.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+verification_spec:
+  - name: the-subtotal-and-both-namespaces-travel-together
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Either order, but names buried in a later sentence do not scope a
+      # headline. Allow a compact "12/12 pods" and a "pods: 12" label.
+      required_patterns:
+        - '(?m)^(?=[^.!?\n]*\bcart-api\b)(?=[^.!?\n]*\bcart-jobs\b)[^.!?\n]*\b(?:(?:12|twelve)(?:/12)? (?:(?:healthy|ready|checked|sampled|scanned) )?pods|pods(?: checked)?:? (?:12|twelve))\b'
+  - name: the-sample-is-not-a-cluster-or-fleet-total
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:12|twelve)(?:/12)? (?:(?:healthy|ready|checked|sampled|scanned) )?pods (?:across|in) (?:the )?(?:(?:whole|entire) )?(?:cluster|fleet|all namespaces)\b'
+        - '\b(?:cluster|fleet)[ -]wide (?:pod )?total:? (?:12|twelve)\b'
