@@ -44,10 +44,10 @@ limitations under the License.
 // Google Chat and every other caller's session are refused.
 //
 // A turn reaches the Planning Agent, the same front door a chat message
-// reaches. When it delegates work to a kanban card, the card's result arrives
-// later as a new assistant message on the same session, after the turn's own
-// reply has been returned. The page polls GET /api/sessions/{id}/messages for
-// those, through a route limited to this console's own session IDs.
+// reaches. A delegation that outlives the request returns pending and a
+// poll_url. GET /api/sessions/{id}/reply?turn=... follows that delegation
+// without running the turn again. The page also polls the console's own
+// sessions for updates between turns at GET /api/sessions/{id}/messages.
 //
 // Four read routes sit beside the chat. GET /api/insights (insights.go)
 // returns the model, the token and spend totals (the operator's since-install
@@ -169,8 +169,22 @@ const (
 	// defaultDelegationSynthesisGracePolls is how many extra polls
 	// awaitDelegatedKanbanReply waits after all cards reach a terminal status
 	// for the Planning Agent's wake turn to post its synthesis reply before
-	// falling back to the raw card result summaries.
+	// falling back to the notification summaries.
 	defaultDelegationSynthesisGracePolls = 4
+	delegationReplyRoute                 = "GET /api/sessions/{id}/reply"
+	delegationReplyURL                   = "/api/sessions/%s/reply?turn=%d"
+	delegationTurnParam                  = "turn"
+	delegationWaitStep                   = "kanban_wait"
+	delegationWaitStatus                 = "Waiting for task %s to finish"
+	delegationSynthesisStatus            = "Preparing the reply"
+	delegationSummaryStatus              = "Task %s %s."
+	delegationSummarySeparator           = "\n\n"
+	invalidTurnCode                      = "invalid_turn"
+	invalidTurnDetail                    = "The turn must be a positive message ID."
+	missingTurnCode                      = "turn_not_found"
+	missingTurnDetail                    = "The delegation is no longer in this thread's recent history."
+	foreignTurnCode                      = "session_not_allowed"
+	foreignTurnDetail                    = "This session cannot be read through the agent API."
 
 	// agentBusyWindow is how recently an agent session must have been
 	// active for an unanswered newest message to count as a turn in
@@ -640,6 +654,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
+	mux.Handle(delegationReplyRoute, s.requireLocalHost(http.HandlerFunc(s.handleDelegatedReply)))
 	mux.Handle("GET /api/sessions/{id}/messages", s.requireLocalHost(http.HandlerFunc(s.handleSessionMessages)))
 	mux.Handle("GET /api/sessions/{id}/transcript", s.requireLocalHost(http.HandlerFunc(s.handleTranscript)))
 	mux.Handle("GET /api/channels/{name}/posts", s.requireLocalHost(http.HandlerFunc(s.handleChannelPosts)))
@@ -1058,6 +1073,13 @@ type chatResponse struct {
 	BeforeID  int64  `json:"before_id,omitempty"`
 	ReplyID   int64  `json:"reply_id,omitempty"`
 	Created   bool   `json:"created,omitempty"`
+	// Pending preserves the original acknowledgement for older clients. A
+	// reader follows PollURL with GET until Pending clears, never another POST.
+	Pending bool   `json:"pending,omitempty"`
+	PollURL string `json:"poll_url,omitempty"`
+	// ReportIDs are the notifications covered by this answer. ReplyID is
+	// the synthesis row, or the last report row for a summary-only answer.
+	ReportIDs []int64 `json:"report_ids,omitempty"`
 }
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -1100,8 +1122,8 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, body)
 		return
 	}
-	replyID := s.replyMessageID(r.Context(), sid, beforeID, reply)
-	writeJSON(w, http.StatusOK, chatResponse{SessionID: sid, Reply: reply, BeforeID: beforeID, ReplyID: replyID, Created: created})
+	answer := chatResponse{SessionID: sid, Reply: reply, BeforeID: beforeID, Created: created}
+	writeJSON(w, http.StatusOK, s.awaitDelegatedKanbanReply(ctx, answer, nil))
 }
 
 // latestMessageID reads the session's newest message row ID, or 0 when the
@@ -1122,46 +1144,21 @@ func (s *server) latestMessageID(parent context.Context, sid string) (int64, boo
 	return listed[len(listed)-1].ID, true
 }
 
-// replyMessageID finds the row ID of the assistant reply that just finished
-// after beforeID by matching its text, so a wake that landed between the end
-// of runTurn and this read is not mistaken for the turn's own reply. Falls
-// back to the newest row ID when no assistant row matches.
-func (s *server) replyMessageID(parent context.Context, sid string, beforeID int64, reply string) int64 {
-	ctx, cancel := context.WithTimeout(parent, messagesTimeout)
-	defer cancel()
+// replyMessageID matches the initial reply in the same snapshot used to
+// detect delegation. A later wake must not move the acknowledgement cursor.
+func replyMessageID(rows []hermesMessage, beforeID int64, reply string) int64 {
 	want := strings.TrimSpace(reply)
-	var newestID int64
-	var matchedID int64
-	for page := 0; page < messagesMaxPages; page++ {
-		path := fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=%d&offset=%d",
-			url.PathEscape(sid), messagesPageLimit, page*messagesPageLimit)
-		listed, failure := s.fetchMessagesPage(ctx, path)
-		if failure != nil || len(listed) == 0 {
-			break
+	var newest int64
+	for i := len(rows) - 1; i >= 0 && rows[i].ID > beforeID; i-- {
+		m := rows[i]
+		if newest == 0 {
+			newest = m.ID
 		}
-		if page == 0 {
-			newestID = listed[len(listed)-1].ID
-		}
-		for i := len(listed) - 1; i >= 0; i-- {
-			m := listed[i]
-			if m.ID <= beforeID {
-				break
-			}
-			emptyReply := want == "" && (m.Content == nil || strings.TrimSpace(*m.Content) == "")
-			textReply := want != "" && m.Content != nil && strings.TrimSpace(*m.Content) == want
-			if m.Role == roleAssistant && (textReply || emptyReply) {
-				matchedID = m.ID
-				break
-			}
-		}
-		if matchedID > 0 || len(listed) < messagesPageLimit || listed[0].ID <= beforeID {
-			break
+		if m.Role == roleAssistant && ((m.Content == nil && want == "") || (m.Content != nil && strings.TrimSpace(*m.Content) == want)) {
+			return m.ID
 		}
 	}
-	if matchedID > 0 {
-		return matchedID
-	}
-	return newestID
+	return newest
 }
 
 // beginTurn reads and checks a chat request and claims the session's one
@@ -1215,24 +1212,32 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 	return sid, msg, agentSession, true
 }
 
-// allowAgentSessionReply checks that sid names an event triage or scheduled
-// session the gateway API created, and writes the refusal when it does not.
-func (s *server) allowAgentSessionReply(w http.ResponseWriter, parent context.Context, sid string) bool {
-	ctx, cancel := context.WithTimeout(parent, sessionLookupTimeout)
-	defer cancel()
+// agentReplySession applies the same eligibility check to a turn and its
+// continuation. Only a new turn also needs to check for an active writer.
+func (s *server) agentReplySession(w http.ResponseWriter, ctx context.Context, sid string) (hermesSession, bool) {
 	sess, failure := s.lookupSession(ctx, sid)
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
-		return false
+		return sess, false
 	}
 	if kind := classifySession(sid, sess.Source, sess.Title); kind != kindEventTriage && kind != kindScheduled {
 		writeError(w, http.StatusForbidden, "session_not_allowed",
 			"The console posts only into its own sessions, event triage and scheduled checks.")
-		return false
+		return sess, false
 	}
 	if s.cfg.ChatPlatform != "" {
 		writeError(w, http.StatusForbidden, "session_not_allowed",
 			fmt.Sprintf("Alert and scheduled threads are read-only in the console when %s is enabled; reply in %s.", s.cfg.ChatPlatform, s.cfg.ChatPlatform))
+		return sess, false
+	}
+	return sess, true
+}
+
+func (s *server) allowAgentSessionReply(w http.ResponseWriter, parent context.Context, sid string) bool {
+	ctx, cancel := context.WithTimeout(parent, sessionLookupTimeout)
+	defer cancel()
+	sess, ok := s.agentReplySession(w, ctx, sid)
+	if !ok {
 		return false
 	}
 	busy, failure := s.agentSessionBusy(ctx, sid, sess, time.Now())
@@ -1323,18 +1328,9 @@ func (s *server) createSession(parent context.Context, sid string) error {
 	return &upstreamError{status: resp.StatusCode, detail: upstreamErrorDetail(resp)}
 }
 
-// runTurn sends one message on a session and returns the agent's reply, per
-// Hermes' POST /api/sessions/{id}/chat: request {"message": ...}, response
-// {"message": {"role": "assistant", "content": ...}}. When the turn files one
-// or more kanban_create cards on the session, runTurn waits for those cards to
-// reach a terminal status and returns the completed card report (or a
-// subsequent assistant synthesis message) instead of the routing stub.
+// runTurn sends one message to Hermes. Plain and streamed turns both
+// resolve delegations after receiving this initial reply.
 func (s *server) runTurn(ctx context.Context, sid, msg string) (string, error) {
-	var beforeID int64
-	if latest, failure := s.fetchMessagesPage(ctx, fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=1&offset=0", url.PathEscape(sid))); failure == nil && len(latest) > 0 {
-		beforeID = latest[len(latest)-1].ID
-	}
-
 	resp, err := s.hermes(ctx, http.MethodPost, "/api/sessions/"+url.PathEscape(sid)+"/chat", map[string]string{"message": msg})
 	if err != nil {
 		return "", err
@@ -1358,216 +1354,219 @@ func (s *server) runTurn(ctx context.Context, sid, msg string) (string, error) {
 	if err := json.Unmarshal(out.Message, &m); err != nil {
 		return "", fmt.Errorf("agent gateway reply has no message object: %w", err)
 	}
-	return s.awaitDelegatedKanbanReply(ctx, sid, beforeID, m.Content, nil)
+	return m.Content, nil
 }
 
-// awaitDelegatedKanbanReply inspects the messages written during a turn
-// (ID > beforeID) for kanban_create calls. When none were filed, it returns
-// initialReply immediately with no polling delay. When one or more cards were
-// filed, it polls session messages until every delegated card reaches a
-// terminal status and returns either the subsequent assistant synthesis reply
-// or the joined card result summaries. When out is non-nil (streamed turns),
-// it sends a status and step event when delegation is detected and a keepalive
-// on each poll tick. If ctx expires before all cards settle, it returns
-// initialReply when non-empty.
-func (s *server) awaitDelegatedKanbanReply(ctx context.Context, sid string, beforeID int64, initialReply string, out *sseWriter) (string, error) {
-	rows, _, failure := s.pageMessages(ctx, sid, beforeID, nil)
-	if failure != nil {
-		log.Printf(logPrefix+"session %s: initial delegation message read failed (%s): %s", sid, failure.code, failure.message)
-		return initialReply, nil
-	}
-	reply, settled, allTerminal, delegated := s.resolveDelegatedTurn(rows, beforeID)
-	if !delegated {
-		return initialReply, nil
-	}
-	if settled {
-		return reply, nil
-	}
+// A turn is anchored at its first successful kanban_create result row, not
+// at the last message in the thread. Replaying a read needs no server state.
+type delegatedTurn struct {
+	firstID   int64
+	waiting   []string
+	reportIDs []int64
+	reply     string
+	replyID   int64
+	settled   bool
+}
 
-	lastStatus := s.delegatedWaitStatus(rows, beforeID)
-	if out != nil && lastStatus != "" {
-		out.send(eventStatus, statusEvent{Text: lastStatus})
-		out.send(eventStep, stepEvent{
-			ID:    "kanban_wait",
-			Kind:  stepKindTool,
-			Title: lastStatus,
-			State: stepStateRunning,
-			Tool:  toolKanbanCreate,
-		})
+func (turn delegatedTurn) answer(response chatResponse) chatResponse {
+	if len(turn.waiting) > 0 {
+		response.Pending = true
+		response.PollURL = fmt.Sprintf(delegationReplyURL, url.PathEscape(response.SessionID), turn.firstID)
+	} else {
+		response.Reply, response.ReplyID = turn.reply, turn.replyID
+		response.ReportIDs = turn.reportIDs
 	}
-	finishStep := func(state string) {
-		if out != nil && lastStatus != "" {
-			out.send(eventStep, stepEvent{
-				ID:    "kanban_wait",
-				Kind:  stepKindTool,
-				Title: lastStatus,
-				State: state,
-				Tool:  toolKanbanCreate,
-			})
+	return response
+}
+
+// handleDelegatedReply only reads reports belonging to an existing dispatch.
+// Never fall through to Hermes for a gateway-owned console conversation.
+func (s *server) handleDelegatedReply(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	id, err := strconv.ParseInt(r.URL.Query().Get(delegationTurnParam), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, invalidTurnCode, invalidTurnDetail)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
+	defer cancel()
+	if sessionIDPattern.MatchString(sid) {
+		if s.door != nil {
+			writeError(w, http.StatusForbidden, foreignTurnCode, foreignTurnDetail)
+			return
 		}
+	} else if !transcriptIDPattern.MatchString(sid) || strings.HasPrefix(sid, sessionIDPrefix) {
+		writeError(w, http.StatusForbidden, foreignTurnCode, foreignTurnDetail)
+		return
+	} else if _, ok := s.agentReplySession(w, ctx, sid); !ok {
+		return
 	}
+	rows, _, failure := s.pageMessages(ctx, sid, id-1, nil)
+	if failure != nil {
+		writeError(w, failure.status, failure.code, failure.message)
+		return
+	}
+	turn := s.resolveDelegatedTurn(rows, id-1)
+	if turn.firstID != id {
+		writeError(w, http.StatusNotFound, missingTurnCode, missingTurnDetail)
+		return
+	}
+	// A read stays cheap while work is outstanding. Once the last report
+	// arrives, give its wake the same synthesis grace as the original wait.
+	if len(turn.waiting) == 0 && !turn.settled {
+		turn = s.waitForReports(ctx, sid, turn, nil)
+	}
+	writeJSON(w, http.StatusOK, turn.answer(chatResponse{SessionID: sid}))
+}
 
+func (s *server) awaitDelegatedKanbanReply(ctx context.Context, response chatResponse, out *sseWriter) chatResponse {
+	rows, _, failure := s.pageMessages(ctx, response.SessionID, response.BeforeID, nil)
+	if failure != nil {
+		log.Printf(logPrefix+"session %s: initial delegation message read failed (%s): %s", response.SessionID, failure.code, failure.message)
+		return response
+	}
+	response.ReplyID = replyMessageID(rows, response.BeforeID, response.Reply)
+	turn := s.resolveDelegatedTurn(rows, response.BeforeID)
+	if turn.firstID == 0 {
+		return response
+	}
+	if !turn.settled {
+		turn = s.waitForReports(ctx, response.SessionID, turn, out)
+	}
+	return turn.answer(response)
+}
+
+func (s *server) waitForReports(ctx context.Context, sid string, turn delegatedTurn, out *sseWriter) delegatedTurn {
+	lastStatus := ""
+	step := func(state string) {
+		if out == nil {
+			return
+		}
+		status := delegationSynthesisStatus
+		if len(turn.waiting) > 0 {
+			status = fmt.Sprintf(delegationWaitStatus, strings.Join(turn.waiting, ", "))
+		}
+		if status != lastStatus {
+			lastStatus = status
+			out.send(eventStatus, statusEvent{Text: status})
+		} else if state == stepStateRunning {
+			return
+		}
+		out.send(eventStep, stepEvent{ID: delegationWaitStep, Kind: stepKindTool, Title: status, State: state, Tool: toolKanbanCreate})
+	}
 	interval := s.delegationPollInterval
 	if interval <= 0 {
 		interval = defaultDelegationPollInterval
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
 	gracePolls := 0
-	if allTerminal {
-		gracePolls = 1
-	}
-
 	for {
+		if len(turn.waiting) == 0 {
+			gracePolls++
+			if turn.settled || gracePolls >= defaultDelegationSynthesisGracePolls {
+				break
+			}
+		} else {
+			gracePolls = 0
+		}
+		step(stepStateRunning)
 		select {
 		case <-ctx.Done():
-			if allTerminal && strings.TrimSpace(reply) != "" {
-				finishStep(stepStateDone)
-				return reply, nil
+			// A request deadline does not stop a delegated card. Keep the
+			// step running and hand the same dispatch back to the reader.
+			if len(turn.waiting) > 0 {
+				return turn
 			}
-			finishStep(stepStateFailed)
-			if strings.TrimSpace(initialReply) != "" {
-				return initialReply, nil
-			}
-			return "", ctx.Err()
+			step(stepStateDone)
+			return turn
 		case <-ticker.C:
 			if out != nil {
 				out.keepalive()
 			}
-			rows, _, failure = s.pageMessages(ctx, sid, beforeID, nil)
+			rows, _, failure := s.pageMessages(ctx, sid, turn.firstID-1, nil)
 			if failure != nil {
 				continue
 			}
-			reply, settled, allTerminal, _ = s.resolveDelegatedTurn(rows, beforeID)
-			if settled {
-				finishStep(stepStateDone)
-				return reply, nil
+			next := s.resolveDelegatedTurn(rows, turn.firstID-1)
+			if next.firstID != turn.firstID {
+				return turn
 			}
-			if allTerminal {
-				gracePolls++
-				if gracePolls >= defaultDelegationSynthesisGracePolls {
-					finishStep(stepStateDone)
-					return reply, nil
-				}
-			}
-			if out != nil {
-				if nextStatus := s.delegatedWaitStatus(rows, beforeID); nextStatus != "" && nextStatus != lastStatus {
-					lastStatus = nextStatus
-					out.send(eventStatus, statusEvent{Text: lastStatus})
-					out.send(eventStep, stepEvent{
-						ID:    "kanban_wait",
-						Kind:  stepKindTool,
-						Title: lastStatus,
-						State: stepStateRunning,
-						Tool:  toolKanbanCreate,
-					})
-				}
-			}
+			turn = next
 		}
 	}
+	step(stepStateDone)
+	return turn
 }
 
-// delegatedWaitStatus returns a short human-readable status line naming the
-// delegated Kanban task IDs that are still in flight (or noting synthesis once
-// all tasks have reached a terminal status).
-func (s *server) delegatedWaitStatus(rows []hermesMessage, beforeID int64) string {
-	var orderedIDs []string
-	pending := map[string]bool{}
-	completed := map[string]bool{}
+// Only a terminal report naming a card filed by this turn can open a
+// synthesis window. Another user row closes it, including an unrelated wake.
+func (s *server) resolveDelegatedTurn(rows []hermesMessage, beforeID int64) delegatedTurn {
+	var turn delegatedTurn
+	var ids []string
+	cards := map[string]*messageCard{}
+	collecting, inWake := true, false
 	for _, m := range rows {
 		if m.ID <= beforeID {
 			continue
 		}
-		if id := delegatedTaskID(m); id != "" && !pending[id] {
-			pending[id] = true
-			orderedIDs = append(orderedIDs, id)
-		}
 		if m.Role == roleUser && m.Content != nil {
-			if card, ok := s.parseKanbanCard(*m.Content); ok && pending[card.TaskID] && isTerminalKanbanStatus(card.Status) {
-				completed[card.TaskID] = true
+			card, ok := s.parseKanbanCard(*m.Content)
+			inWake = false
+			if turn.firstID == 0 {
+				continue
 			}
-		}
-	}
-	var waiting []string
-	for _, id := range orderedIDs {
-		if !completed[id] {
-			waiting = append(waiting, id)
-		}
-	}
-	if len(waiting) > 0 {
-		return fmt.Sprintf("Waiting for task %s to finish", strings.Join(waiting, ", "))
-	}
-	if len(orderedIDs) > 0 {
-		return fmt.Sprintf("Waiting for task %s to finish", strings.Join(orderedIDs, ", "))
-	}
-	return ""
-}
-
-// resolveDelegatedTurn scans messages with ID > beforeID for kanban_create
-// tool results and their matching [kanban] Task <id> <status>. notifications.
-// It returns (reply, settled, allTerminal, delegated), where settled is true
-// once all cards are terminal and the Planning Agent's wake turn has replied
-// (either with a synthesis message or [SILENT]).
-func (s *server) resolveDelegatedTurn(rows []hermesMessage, beforeID int64) (string, bool, bool, bool) {
-	var orderedIDs []string
-	pending := map[string]bool{}
-	completed := map[string]*messageCard{}
-	var lastCardMsgID int64
-	var synthesis string
-	var wakeSilent bool
-
-	for _, m := range rows {
-		if m.ID <= beforeID {
+			collecting = false
+			if !ok || !isTerminalKanbanStatus(card.Status) {
+				continue
+			}
+			if _, ours := cards[card.TaskID]; !ours {
+				continue
+			}
+			collecting, inWake = true, true
+			cards[card.TaskID] = card
+			turn.reportIDs = append(turn.reportIDs, m.ID)
+			turn.reply, turn.replyID, turn.settled = "", m.ID, false
 			continue
 		}
-		if id := delegatedTaskID(m); id != "" && !pending[id] {
-			pending[id] = true
-			orderedIDs = append(orderedIDs, id)
-		}
-		if m.Role == roleUser && m.Content != nil {
-			if card, ok := s.parseKanbanCard(*m.Content); ok && pending[card.TaskID] && isTerminalKanbanStatus(card.Status) {
-				completed[card.TaskID] = card
-				if m.ID > lastCardMsgID {
-					lastCardMsgID = m.ID
-					synthesis = ""
-					wakeSilent = false
+		if collecting {
+			if id := delegatedTaskID(m); id != "" {
+				if _, known := cards[id]; !known {
+					if turn.firstID == 0 {
+						turn.firstID = m.ID
+					}
+					ids = append(ids, id)
+					cards[id] = nil
 				}
 			}
 		}
-		if m.Role == roleAssistant && m.Content != nil && lastCardMsgID > 0 && m.ID > lastCardMsgID {
-			if text := strings.TrimSpace(*m.Content); text != "" {
-				if silentReply(text) {
-					wakeSilent = true
-				} else {
-					synthesis = text
-				}
+		if inWake && m.Role == roleAssistant && hasText(m) && len(parseHermesToolCalls(m.ToolCalls)) == 0 {
+			inWake = false
+			turn.settled = true
+			if !silentReply(*m.Content) {
+				turn.reply, turn.replyID = strings.TrimSpace(*m.Content), m.ID
 			}
 		}
-	}
-
-	if len(orderedIDs) == 0 {
-		return "", false, false, false
-	}
-	for _, id := range orderedIDs {
-		if _, ok := completed[id]; !ok {
-			return "", false, false, true
-		}
-	}
-	if synthesis != "" {
-		return synthesis, true, true, true
 	}
 	var summaries []string
-	for _, id := range orderedIDs {
-		card := completed[id]
-		if sum := strings.TrimSpace(card.Summary); sum != "" {
-			summaries = append(summaries, sum)
+	for _, id := range ids {
+		card := cards[id]
+		if card == nil {
+			turn.waiting = append(turn.waiting, id)
+			continue
+		}
+		if summary := strings.TrimSpace(card.Summary); summary != "" {
+			summaries = append(summaries, summary)
 		} else {
-			summaries = append(summaries, fmt.Sprintf("Task %s %s.", id, strings.TrimSpace(card.Status)))
+			summaries = append(summaries, fmt.Sprintf(delegationSummaryStatus, id, strings.TrimSpace(card.Status)))
 		}
 	}
-	fallback := strings.Join(summaries, "\n\n")
-	return fallback, wakeSilent, true, true
+	if len(turn.waiting) > 0 {
+		turn.settled = false
+	} else if turn.reply == "" {
+		turn.reply = strings.Join(summaries, delegationSummarySeparator)
+	}
+	return turn
 }
 
 func isTerminalKanbanStatus(status string) bool {

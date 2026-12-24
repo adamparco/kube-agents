@@ -4866,6 +4866,9 @@
           } else if (m.role === "assistant") {
             t.wakeOpen = false;
             deliver(t, m.content, "update", m);
+          } else if (onScreen(t.id)) {
+            // Another user turn separates an old report from a new answer.
+            openReport = null;
           }
           advanceMark(t, m.id);
         });
@@ -5918,11 +5921,39 @@
         return row;
       }
 
+      // A specialist report is the visible answer until the wake replies.
+      // Use the same replacement rule on a live poll and a transcript reload.
+      let openReport = null;
       function appendMessage(role, text, tag, at, card, meta, msg) {
-        return appendTo($("chat-stream"), role, text, tag, at, card, meta, msg);
+        if (
+          openReport &&
+          msg?.role === "assistant" &&
+          text?.trim() &&
+          (!msg.report_ids || msg.report_ids.includes(openReport.id))
+        )
+          openReport.row.remove();
+        const report = role === "kanban" && card;
+        if (report) text = card.summary || card.status;
+        const row = appendTo(
+          $("chat-stream"),
+          role,
+          text,
+          tag,
+          at,
+          card,
+          meta,
+          msg,
+        );
+        openReport =
+          (report && cardOutcomeState(card.status) !== "running") ||
+          msg?.report_ids?.includes(msg.id)
+            ? { row, id: msg.id }
+            : null;
+        return row;
       }
 
       function clearStream() {
+        openReport = null;
         $("chat-stream").replaceChildren();
         pending.centre = null;
         centreLastDay = "";
@@ -7687,9 +7718,50 @@
         );
       }
 
+      // A request deadline is not the end of a delegated turn. Hold the
+      // existing in-flight slot and follow only its read-only continuation.
+      async function followReply(id, data) {
+        if (!data.pending) return data;
+        const url = data.poll_url;
+        const failure = {
+          error:
+            "The agent may still be working. Check this thread for the answer before sending again.",
+        };
+        if (
+          !url?.startsWith(
+            `/api/sessions/${encodeURIComponent(id)}/reply?turn=`,
+          )
+        )
+          return failure;
+        setStatus(id, "Waiting for the specialist's reply");
+        let failures = 0;
+        while (data.pending) {
+          await new Promise((resolve) => setTimeout(resolve, MESSAGES_POLL_MS));
+          try {
+            const response = await fetch(url);
+            if (!response.ok && response.status < HTTP_SERVER_ERROR)
+              return failure;
+            if (!response.ok) throw new Error();
+            const next = await response.json();
+            if (next.session_id !== id || (!next.pending && !next.reply_id))
+              return failure;
+            data = next;
+            failures = 0;
+          } catch (err) {
+            if (++failures >= 3) return failure;
+          }
+        }
+        addStep(id, {
+          id: "kanban_wait",
+          state: "done",
+          title: "Specialist replied",
+        });
+        return data;
+      }
+
       // The turn without a live status, for a console older than the stream
       // route.
-      async function runTurnPlain(body) {
+      async function runTurnPlain(id, body) {
         try {
           const resp = await fetch("/api/chat", {
             method: "POST",
@@ -7700,7 +7772,7 @@
             body,
           });
           const data = await readBody(resp);
-          if (resp.ok) return { reply: data.reply || "" };
+          if (resp.ok) return followReply(id, data);
           return { error: failureText(resp.status, data) };
         } catch (err) {
           return {
@@ -7711,7 +7783,7 @@
 
       // Runs one turn on a session through the stream route, updating its
       // status line as events arrive. Falls back to /api/chat when the stream
-      // route is not there or the request fails before any response.
+      // route is missing. A network error does not prove the POST failed.
       async function runTurn(id, text) {
         const body = JSON.stringify({ message: text, session_id: id });
         let resp;
@@ -7725,7 +7797,10 @@
             body,
           });
         } catch (err) {
-          return runTurnPlain(body);
+          return {
+            error:
+              unreachableText() + "Check this thread before sending again.",
+          };
         }
         if (resp.status === 404 || resp.status === 405) {
           // An agent session the server does not know is also a 404, with a
@@ -7733,7 +7808,7 @@
           const data = await readBody(resp);
           if (data.error === "session_not_found")
             return { error: `Request failed (HTTP 404): ${data.detail}` };
-          return runTurnPlain(body);
+          return runTurnPlain(id, body);
         }
         if (
           !resp.ok ||
@@ -7752,7 +7827,7 @@
               addStep(id, data);
             else if (name === "delta" && data && typeof data.text === "string")
               appendDelta(id, data.text);
-            else if (name === "reply") result = { reply: data.reply || "" };
+            else if (name === "reply") result = data;
             else if (name === "error")
               result = {
                 error: `Request failed: ${data.detail || data.error || "no detail"}`,
@@ -7769,11 +7844,49 @@
             };
           }
         }
-        return (
-          result || {
-            error: "The web console closed the stream without a reply.",
-          }
-        );
+        return result
+          ? followReply(id, result)
+          : {
+              error: "The web console closed the stream without a reply.",
+            };
+      }
+
+      // The reply may be a summary with no assistant row. Match its ID,
+      // not its prose. Do not advance past a later wake or show a report
+      // already covered by the answer as a second message.
+      async function deliverDelegatedReply(t, outcome, meta, typed) {
+        const data = await fetchNewMessages(t);
+        const messages = data?.messages || [];
+        if (outcome.reply_id > t.mark) {
+          const covered = new Set(outcome.report_ids);
+          let ours = false;
+          const earlier = messages.filter((m) => {
+            if (m.id >= outcome.reply_id) return false;
+            if (m.role === "user")
+              ours =
+                m.author === "kanban"
+                  ? covered.has(m.id)
+                  : m.content.trim() === typed;
+            if (ours) noteMessageActivity(t.id, m);
+            return !ours;
+          });
+          showUpdates(t, earlier);
+          const reply = messages.find((m) => m.id === outcome.reply_id);
+          if (reply) noteMessageActivity(t.id, reply);
+          deliver(
+            t,
+            outcome.reply,
+            "",
+            {
+              id: outcome.reply_id,
+              role: "assistant",
+              report_ids: outcome.report_ids,
+            },
+            meta,
+          );
+          advanceMark(t, outcome.reply_id);
+        }
+        showUpdates(t, messages);
       }
 
       async function submitMessage(text) {
@@ -7807,12 +7920,16 @@
                 elapsed: Math.max(1, Math.round(nowSeconds() - turn.startedAt)),
               }
             : null;
+        if (outcome.report_ids?.length && findThread(t.id)) {
+          if (!onScreen(t.id)) playChime();
+          await deliverDelegatedReply(t, outcome, meta, text);
+        }
         delete inflight[t.id];
         t.busyUntil = 0;
         saveThreads();
         if (pending.centre && pending.centre.id === t.id)
           removePending("centre");
-        if (findThread(t.id)) {
+        if (findThread(t.id) && !outcome.report_ids?.length) {
           if (outcome.error === undefined) {
             if (!onScreen(t.id)) playChime();
             deliver(

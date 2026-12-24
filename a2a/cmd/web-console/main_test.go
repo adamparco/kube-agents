@@ -1152,9 +1152,7 @@ func TestRunTurnWithoutDelegationReturnsImmediately(t *testing.T) {
 	s.delegationPollInterval = 500 * time.Millisecond
 	h := s.routes()
 
-	start := time.Now()
 	rec := serve(h, chatReq(`{"message":"what is your agent role?"}`))
-	elapsed := time.Since(start)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -1162,14 +1160,10 @@ func TestRunTurnWithoutDelegationReturnsImmediately(t *testing.T) {
 	if got.Reply != "pods are healthy" {
 		t.Errorf("reply = %q, want direct reply", got.Reply)
 	}
-	if elapsed >= 250*time.Millisecond {
-		t.Errorf("direct turn without kanban_create waited %s, want no polling delay", elapsed)
-	}
-	// Four message reads and no poll: handleChat's existence check on the
-	// page-minted ID, runTurn's beforeID read, the post-turn delegation
-	// check, and replyMessageID.
-	if gets := fake.gets(got.SessionID); gets != 4 {
-		t.Errorf("message gets = %d, want 4 (existence + beforeID + post-turn check + reply ID)", gets)
+	// One pre-turn read and one snapshot for both the reply ID and
+	// delegation detection. A direct reply must never enter the poll loop.
+	if gets := fake.gets(got.SessionID); gets != 2 {
+		t.Errorf("message gets = %d, want 2 (existence + post-turn snapshot)", gets)
 	}
 }
 
