@@ -10,7 +10,8 @@ ordinary pull requests and says so once on the fix:
    of fix in that environment (`automation_rules.with_deny`).
 
 Both go through normal review. kube-agents never merges either, and closes,
-reopens or edits nothing it did not open here.
+reopens or edits nothing it did not open here. The agent's `post_merge_followups.notice_reverts`
+records a revert only after the forge reports that it merged.
 
 The fix's label decides the revert, whatever `KUBEAGENTS_AUTOMERGE` says now:
 an operator who turns the switch off after a bad auto-merge still gets the
@@ -40,7 +41,6 @@ import sys
 import tempfile
 import urllib.parse
 from collections.abc import Callable
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -200,22 +200,6 @@ def _commit_status_reader(forge: Forge) -> StatusReader:
             return None
 
     return _read
-
-
-def _sync_reverted_outcome(repo: str, number: int, reverted_at: str) -> bool:
-    """Best-effort notification to loopback Session KV that a tracked PR was reverted."""
-    try:
-        import post_merge_check
-
-        return post_merge_check.sync_value_pr_state(
-            repo,
-            number,
-            "merged",
-            status="reverted",
-            reverted_at=reverted_at,
-        )
-    except Exception:  # noqa: BLE001 -- never fail step-down on a down Session KV
-        return False
 
 
 def _existing_proposal(forge: Forge, branch: str) -> dict | None:
@@ -535,8 +519,6 @@ def step_down(
         result.update(rate_limit_fields([exc]))
         return result
     result["comment"] = (answer.get("comment") or {}).get("url")
-    if result.get("revert"):
-        _sync_reverted_outcome(repo, number, datetime.now(timezone.utc).isoformat())
     return result
 
 
