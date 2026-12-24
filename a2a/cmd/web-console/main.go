@@ -162,6 +162,10 @@ const (
 	messagesTimeout      = 10 * time.Second
 	sessionLookupTimeout = 10 * time.Second
 
+	latestMessagePath      = "/api/sessions/%s/messages?order=latest&limit=1&offset=0"
+	cursorReadFailedDetail = "Could not read this thread. Your message was not sent."
+	sessionCreateFailed    = "session_create_failed"
+
 	// defaultDelegationPollInterval is how often runTurn polls session
 	// messages while waiting for a kanban_create card filed during the turn
 	// to reach a terminal status.
@@ -1093,14 +1097,9 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created := false
-	beforeID, exists := s.latestMessageID(r.Context(), sid)
-	if !exists && !agentSession {
-		if err := s.createSession(r.Context(), sid); err != nil {
-			writeError(w, http.StatusBadGateway, "session_create_failed", err.Error())
-			return
-		}
-		created = true
+	beforeID, created, ok := s.prepareTurnSession(w, r.Context(), sid, agentSession)
+	if !ok {
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
@@ -1111,7 +1110,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		// after the pod was replaced. Recreate it and run the turn once more.
 		beforeID = 0
 		if createErr := s.createSession(ctx, sid); createErr != nil {
-			writeError(w, http.StatusBadGateway, "session_create_failed", createErr.Error())
+			writeError(w, http.StatusBadGateway, sessionCreateFailed, createErr.Error())
 			return
 		}
 		created = true
@@ -1126,22 +1125,32 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.awaitDelegatedKanbanReply(ctx, answer, nil))
 }
 
-// latestMessageID reads the session's newest message row ID, or 0 when the
-// session is empty or the read fails. The second return value is false only
-// when Hermes reports 404 for the session, so handleChat creates a fresh
-// client-minted session before its first turn.
-func (s *server) latestMessageID(parent context.Context, sid string) (int64, bool) {
+// prepareTurnSession establishes a known lower bound before either chat
+// POST. A failed read is not an empty session: starting at zero would let a
+// previous delegation answer this turn. Retry only the GET, within its budget.
+func (s *server) prepareTurnSession(w http.ResponseWriter, parent context.Context, sid string, agentSession bool) (beforeID int64, created, ok bool) {
 	ctx, cancel := context.WithTimeout(parent, messagesTimeout)
 	defer cancel()
-	path := fmt.Sprintf("/api/sessions/%s/messages?order=latest&limit=1&offset=0", url.PathEscape(sid))
+	path := fmt.Sprintf(latestMessagePath, url.PathEscape(sid))
 	listed, failure := s.fetchMessagesPage(ctx, path)
+	if failure != nil && failure.status == http.StatusBadGateway && ctx.Err() == nil {
+		listed, failure = s.fetchMessagesPage(ctx, path)
+	}
 	if failure != nil {
-		return 0, failure.status != http.StatusNotFound
+		if failure.status != http.StatusNotFound || agentSession {
+			writeJSON(w, failure.status, errorResponse{Error: failure.code, Detail: cursorReadFailedDetail, SessionID: sid})
+			return 0, false, false
+		}
+		if err := s.createSession(parent, sid); err != nil {
+			writeError(w, http.StatusBadGateway, sessionCreateFailed, err.Error())
+			return 0, false, false
+		}
+		return 0, true, true
 	}
 	if len(listed) == 0 {
-		return 0, true
+		return 0, false, true
 	}
-	return listed[len(listed)-1].ID, true
+	return listed[len(listed)-1].ID, false, true
 }
 
 // replyMessageID matches the initial reply in the same snapshot used to

@@ -4472,6 +4472,9 @@
       // new messages on the thread's session. One loop polls every open thread
       // at this interval.
       const MESSAGES_POLL_MS = 10000;
+      // A silent handoff may never post a report. After two minutes of
+      // follow-up reads, release the composer and let normal polling resume.
+      const REPLY_FOLLOW_MS = 120000;
       // The thread list (IDs, titles, marks) lives in localStorage, so it
       // survives a reload and is shared across tabs. A thread's mark is the
       // highest message ID shown or accounted for, so nothing is shown twice.
@@ -4616,7 +4619,9 @@
         const merged = stored.map((t) => {
           const mine = findThread(t.id);
           if (!mine) return t;
-          if (t.mark > mine.mark) {
+          // A different tab reading the answer does not mean the sender
+          // has shown it. Let this tab finish delivering its own turn first.
+          if (!inflight[mine.id] && t.mark > mine.mark) {
             mine.mark = t.mark;
             mine.markKnown = true;
           }
@@ -6879,11 +6884,14 @@
                 elapsed: Math.max(1, Math.round(nowSeconds() - turn.startedAt)),
               }
             : null;
-        if (meta && outcome.error === undefined) lastTurnMeta[id] = meta;
+        if (meta && !outcome.pending && outcome.error === undefined)
+          lastTurnMeta[id] = meta;
         delete inflight[id];
         if (pending.side && pending.side.id === id) removePending("side");
         if (pane.mode === "post" && pane.id === id) {
-          if (outcome.error !== undefined) {
+          if (outcome.pending) {
+            appendTo($("side-body"), "agent", outcome.note, "note");
+          } else if (outcome.error !== undefined) {
             appendTo($("side-body"), "agent", outcome.error, "error");
           } else if (!(await refreshPane(true))) {
             const replyRow = appendTo(
@@ -7734,11 +7742,23 @@
         )
           return failure;
         setStatus(id, "Waiting for the specialist's reply");
+        const deadline = Date.now() + REPLY_FOLLOW_MS;
+        const background = {
+          pending: true,
+          reply_id: data.reply_id,
+          note: "Still waiting for the specialist. You can ask for an update in this thread.",
+        };
         let failures = 0;
         while (data.pending) {
-          await new Promise((resolve) => setTimeout(resolve, MESSAGES_POLL_MS));
+          const delay = Math.min(MESSAGES_POLL_MS, deadline - Date.now());
+          if (delay <= 0) return background;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return background;
           try {
-            const response = await fetch(url);
+            const response = await fetch(url, {
+              signal: AbortSignal.timeout(remaining),
+            });
             if (!response.ok && response.status < HTTP_SERVER_ERROR)
               return failure;
             if (!response.ok) throw new Error();
@@ -7748,6 +7768,7 @@
             data = next;
             failures = 0;
           } catch (err) {
+            if (Date.now() >= deadline) return background;
             if (++failures >= 3) return failure;
           }
         }
@@ -7930,7 +7951,13 @@
         if (pending.centre && pending.centre.id === t.id)
           removePending("centre");
         if (findThread(t.id) && !outcome.report_ids?.length) {
-          if (outcome.error === undefined) {
+          if (outcome.pending) {
+            // Even on a fresh thread, the next poll must show a late answer
+            // rather than using it to initialize the mark.
+            t.markKnown = true;
+            advanceMark(t, outcome.reply_id);
+            if (onScreen(t.id)) appendMessage("agent", outcome.note, "note");
+          } else if (outcome.error === undefined) {
             if (!onScreen(t.id)) playChime();
             deliver(
               t,

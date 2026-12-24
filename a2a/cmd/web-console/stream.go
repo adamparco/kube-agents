@@ -194,14 +194,9 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created := false
-	beforeID, exists := s.latestMessageID(r.Context(), sid)
-	if !exists && !agentSession {
-		if err := s.createSession(r.Context(), sid); err != nil {
-			writeError(w, http.StatusBadGateway, "session_create_failed", err.Error())
-			return
-		}
-		created = true
+	beforeID, created, ok := s.prepareTurnSession(w, r.Context(), sid, agentSession)
+	if !ok {
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.streamCeiling)
