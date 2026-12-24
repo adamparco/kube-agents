@@ -2,6 +2,7 @@
 """Preview the GitHub minter's one-time volume migration from a pinned Helm render on stdin."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -102,23 +103,23 @@ def policy_versions(kubectl, namespace, release):
     items = kubectl("get", "configmap", *MAPS)["items"]
     maps = {item["metadata"]["name"]: item for item in items}
     require(len(items) == len(MAPS) and maps.keys() == set(MAPS), "expected all nine minter ConfigMaps")
-    base = maps[BASE]["data"]
-    require(base.get("default.yaml"), "missing base policy")
+    require(maps[BASE].get("data", {}).get("default.yaml"), "missing base policy")
+    versions = {}
     for n, name in enumerate(MAPS):
         item = maps[name]
         check_object(item, name, namespace, release)
         require(item["kind"] == "ConfigMap" and not item.get("binaryData"), f"unexpected data in {name}")
+        meta = item["metadata"]
+        require(meta.get("uid") and meta.get("resourceVersion"), f"missing UID or resourceVersion on {name}")
+        versions[name] = (meta["uid"], meta["resourceVersion"])
         if n:
-            require(item["metadata"]["labels"][SHARD_LABEL] == str(n), f"unexpected shard label on {name}")
-            # Later sources shadow earlier files. Even a new key would change the effective policies.
-            require(
-                all(key in base and base[key] == value for key, value in item.get("data", {}).items()),
-                f"{name} contains a new or different policy; reconcile it before migrating",
-            )
-    return {name: item["metadata"]["resourceVersion"] for name, item in maps.items()}
+            require(meta["labels"][SHARD_LABEL] == str(n), f"unexpected shard label on {name}")
+            # Even byte-identical copies can survive a revocation if the old operator only updates shard 0.
+            require(not item.get("data"), f"{name} must be empty; stop and review policy reconciliation")
+    return versions
 
 
-def migrate(args, desired):
+def migrate(args, desired, render_digest):
     def kubectl(*words):
         command = [
             "kubectl",
@@ -143,6 +144,7 @@ def migrate(args, desired):
     actual, index, old = minter(live, args.namespace, release)
     require(actual == target, "minter mount, ServiceAccount or image repository does not match the render")
     if matches(old, PROJECTED, "projected"):
+        require(args.apply is None, "The minter has already migrated; this preview is stale. No patch made.")
         print(f"{MINTER} already projects the policy shards; no patch needed.")
         return
     require(matches(old, LEGACY, "configMap"), "expected the unmodified legacy config-volume source")
@@ -167,6 +169,12 @@ def migrate(args, desired):
         {"op": "replace", "path": path, "value": PROJECTED},
     ]
 
+    # Bind the approval to the whole input and the exact patch, including its UID and version tests.
+    preview = [args.context, args.namespace, render_digest, patch, versions]
+    preview_id = hashlib.sha256(json.dumps(preview, sort_keys=True).encode()).hexdigest()
+    if args.apply is not None:
+        require(args.apply == preview_id, "The preview ID does not match. Preview again and obtain fresh approval.")
+
     def submit(*flags):
         result = kubectl("patch", "deployment", MINTER, "--type=json", "--patch", json.dumps(patch), *flags)
         volumes = result["spec"]["template"]["spec"]["volumes"]
@@ -179,12 +187,13 @@ def migrate(args, desired):
 
     print(f"{args.context}/{args.namespace}: {MINTER} {VOLUME} from {BASE} to nine projected ConfigMaps")
     submit("--dry-run=server")
-    if not args.apply:
-        print("Server dry run passed. No changes made. Re-run with --apply only after approval.")
-        return
     require(versions == policy_versions(kubectl, args.namespace, release), "policy ConfigMaps changed during preview")
+    if args.apply is None:
+        print("Server dry run passed. No changes made. After approval, re-run with --apply PREVIEW_ID.")
+        print(f"Preview ID: {preview_id}")
+        return
     submit()
-    print(f"Updated {VOLUME}. Check the {MINTER} rollout before resuming reconciliation.")
+    print(f"Updated {VOLUME}. Verify the {MINTER} and shard-aware operator rollouts before resuming policy writes.")
 
 
 def main(argv=None):
@@ -192,14 +201,15 @@ def main(argv=None):
     parser.add_argument("--context", required=True)
     parser.add_argument("--namespace", required=True)
     parser.add_argument(
-        "--apply", action="store_true", help="patch the live Deployment after a successful server dry run"
+        "--apply", metavar="PREVIEW_ID", help="apply only the approved preview after repeating the server dry run"
     )
     args = parser.parse_args(argv)
     if not args.context.strip() or not args.namespace.strip():
         parser.error("an explicit context and namespace are required")
     try:
-        (desired,) = [doc for doc in yaml.safe_load_all(sys.stdin) if doc and doc.get("kind") == "Deployment"]
-        migrate(args, desired)
+        render = sys.stdin.buffer.read()
+        (desired,) = [doc for doc in yaml.safe_load_all(render) if doc and doc.get("kind") == "Deployment"]
+        migrate(args, desired, hashlib.sha256(render).hexdigest())
     except RuntimeError as error:
         print(error, file=sys.stderr)
         return 1

@@ -5,6 +5,7 @@ from copy import deepcopy
 import io
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import unittest
@@ -25,6 +26,8 @@ def _pod(deploy):
 
 class MinterVolumeMigration(unittest.TestCase):
     def setUp(self):
+        self.context = "test"
+        self.namespace = "example-ns"
         self.maps = []
         sources = []
         for n in range(9):
@@ -32,11 +35,10 @@ class MinterVolumeMigration(unittest.TestCase):
             labels = dict(_LABELS)
             if n:
                 labels["kubeagents.x-k8s.io/minter-policy-shard"] = str(n)
-            meta = dict(name=name, namespace="example-ns", labels=labels, resourceVersion=str(n + 1))
+            meta = dict(name=name, namespace=self.namespace, labels=labels, uid=f"map-{n}", resourceVersion=str(n + 1))
             self.maps.append(dict(apiVersion="v1", kind="ConfigMap", metadata=meta))
             sources.append({"configMap": {"name": name, **({"optional": True} if n else {})}})
         self.maps[0]["data"] = {"default.yaml": "base", "repo.yaml": "identical"}
-        self.maps[3]["data"] = {"repo.yaml": "identical"}
         self.target = {"name": "config-volume", "projected": {"sources": sources}}
         container = dict(
             name="token-minter",
@@ -66,7 +68,7 @@ class MinterVolumeMigration(unittest.TestCase):
         self.change_owner = self.missing_shard = False
 
     def _kubectl(self, command, **kwargs):
-        self.assertEqual(command[:5], ["kubectl", "--context", "test", "--namespace", "example-ns"])
+        self.assertEqual(command[:5], ["kubectl", "--context", self.context, "--namespace", self.namespace])
         args = command[5:]
         if args[:3] == ["get", "deployment", _NAME]:
             obj = self.live
@@ -97,13 +99,82 @@ class MinterVolumeMigration(unittest.TestCase):
         output = io.StringIO()
         with (
             patch("subprocess.run", self._kubectl),
-            patch("sys.stdin", io.StringIO(manifest or json.dumps(self.desired))),
+            patch("sys.stdin", io.TextIOWrapper(io.BytesIO((manifest or json.dumps(self.desired)).encode()))),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
-            code = upgrade_minter_volume.main(["--context", "test", "--namespace", "example-ns", *args])
+            code = upgrade_minter_volume.main(["--context", self.context, "--namespace", self.namespace, *args])
         self.assertEqual(code, expected, output.getvalue())
         return output.getvalue()
+
+    def _preview_id(self):
+        output = self._run()
+        self.assertIn("--apply", output)
+        match = re.search(r"^Preview ID: ([0-9a-f]{64})$", output, re.MULTILINE)
+        self.assertIsNotNone(match, output)
+        return match.group(1)
+
+    def test_rejects_even_identical_shard_copies_without_verified_operator_reconciliation(self):
+        self.maps[3]["data"] = {"repo.yaml": self.maps[0]["data"]["repo.yaml"]}
+        output = self._run(expected=1)
+        self.assertIn("empty", output)
+        self.assertNotIn("Preview ID:", output)
+        self.assertFalse(self.patches)
+
+    def test_refuses_a_shard_populated_after_preview_without_disclosing_the_policy(self):
+        approved = self._preview_id()
+        self.patches.clear()
+        self.maps[5]["data"] = {"repo.yaml": self.maps[0]["data"]["repo.yaml"]}
+        output = self._run("--apply", approved, expected=1)
+        self.assertIn("empty", output)
+        self.assertNotIn("identical", output)
+        self.assertFalse(self.patches)
+
+    def test_no_preview_id_after_map_drift_during_dry_run(self):
+        self.change_maps = True
+        self.assertNotIn("Preview ID:", self._run(expected=1))
+        self.assertEqual([dry for dry, _ in self.patches], [True])
+
+    def test_stale_apply_is_refused_if_another_writer_already_migrated_the_deployment(self):
+        approved = self._preview_id()
+        self.patches.clear()
+        _pod(self.live)["volumes"][1] = deepcopy(self.target)
+        self.live["metadata"]["resourceVersion"] = "18"
+        self.assertIn("preview", self._run("--apply", approved, expected=1))
+        self.assertFalse(self.patches)
+
+    def test_refuses_stale_preview_even_if_replacement_passes_the_same_checks(self):
+        def change_namespace():
+            self.namespace = "other-ns"
+            for obj in [self.desired, self.live, *self.maps]:
+                obj["metadata"]["namespace"] = self.namespace
+
+        for reason, change in {
+            "recreated deployment": lambda: self.live["metadata"].update(uid="replacement"),
+            "deployment revision": lambda: self.live["metadata"].update(resourceVersion="18"),
+            "recreated shard": lambda: self.maps[8]["metadata"].update(uid="replacement"),
+            "base revision": lambda: self.maps[0]["metadata"].update(resourceVersion="999"),
+            "render": lambda: self.desired["spec"].update(replicas=3),
+            "namespace": change_namespace,
+            "context": lambda: setattr(self, "context", "other"),
+        }.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                preview_id = self._preview_id()
+                self.patches.clear()
+                change()
+                result = self._run("--apply", preview_id, expected=1)
+                self.assertIn("preview", result)
+                self.assertNotIn("Preview ID:", result)
+                self.assertFalse(self.patches)
+                self.assertNotEqual(self._preview_id(), preview_id)
+
+    def test_preview_binds_the_whole_render_not_only_the_deployment(self):
+        preview_id = self._preview_id()
+        self.patches.clear()
+        changed = json.dumps(self.desired) + "\n---\nkind: ConfigMap\nmetadata: {name: changed}\n"
+        self._run("--apply", preview_id, manifest=changed, expected=1)
+        self.assertFalse(self.patches)
 
     def test_default_only_previews_and_apply_replaces_the_volume_atomically(self):
         # Retaining the jointly owned configMap during SSA would give this volume two sources.
@@ -114,10 +185,10 @@ class MinterVolumeMigration(unittest.TestCase):
             {"op": "test", "path": _VOLUME_PATH, "value": _LEGACY},
             {"op": "replace", "path": _VOLUME_PATH, "value": self.target},
         ]
-        self.assertIn("--apply", self._run())
+        preview_id = self._preview_id()
         self.assertEqual(self.patches, [(True, expected)])
         self.patches.clear()
-        self._run("--apply")
+        self._run("--apply", preview_id)
         self.assertEqual(self.patches, [(True, expected), (False, expected)])
 
     def test_requires_an_explicit_target_and_full_apply_flag(self):
@@ -127,6 +198,7 @@ class MinterVolumeMigration(unittest.TestCase):
             ["--namespace", "example-ns"],
             ["--context", "test"],
             ["--namespace", "example-ns", "--context", "test", "--app"],
+            ["--namespace", "example-ns", "--context", "test", "--apply"],
         ):
             with self.subTest(argv=argv), patch("subprocess.run") as run, contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -136,13 +208,13 @@ class MinterVolumeMigration(unittest.TestCase):
     def test_image_repository_guard_preserves_registry_ports_for_digest_pins(self):
         for deploy, repo in ((self.desired, "minter"), (self.live, "foreign")):
             _pod(deploy)["containers"][0]["image"] = f"registry.example:5000/{repo}@sha256:{'a' * 64}"
-        self._run("--apply", expected=1)
+        self._run(expected=1)
         self.assertFalse(self.patches)
 
     def test_already_projected_is_a_noop(self):
         _pod(self.live)["volumes"][1] = deepcopy(self.target)
         _pod(self.live)["volumes"][1]["projected"]["defaultMode"] = 420
-        self.assertIn("already", self._run("--apply"))
+        self.assertIn("already", self._run())
         self.assertFalse(self.patches)
 
     def test_refuses_wrong_target_unhealthy_deployment_or_unexpected_sources(self):
@@ -173,7 +245,7 @@ class MinterVolumeMigration(unittest.TestCase):
             with self.subTest(line=change.__code__.co_firstlineno):
                 self.setUp()
                 change()
-                result = self._run("--apply", expected=1)
+                result = self._run(expected=1)
                 self.assertNotIn("different-policy", result)
                 self.assertFalse(self.patches)
 
@@ -181,13 +253,17 @@ class MinterVolumeMigration(unittest.TestCase):
         for fault in ("refuse_dry_run", "change_spec", "change_maps", "change_owner"):
             with self.subTest(fault=fault):
                 self.setUp()
+                preview_id = self._preview_id()
+                self.patches.clear()
                 setattr(self, fault, True)
-                self._run("--apply", expected=1)
+                self._run("--apply", preview_id, expected=1)
                 self.assertEqual([dry for dry, _ in self.patches], [True])
 
     def test_conflict_is_not_retried(self):
+        preview_id = self._preview_id()
+        self.patches.clear()
         self.conflict = True
-        self._run("--apply", expected=1)
+        self._run("--apply", preview_id, expected=1)
         self.assertEqual([dry for dry, _ in self.patches], [True, False])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
