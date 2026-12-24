@@ -43,10 +43,29 @@ class CertificateExpiryDelivery(unittest.TestCase):
             policy = Path(tmp) / "capabilities" / PACK / "capability.yaml"
             self.assertTrue(policy.is_file(), "worker does not ship certificate policy")
             self.assertEqual(policy.read_bytes(), (ROOT / "agents/platform/capabilities" / PACK / policy.name).read_bytes())
+            # A valid extension needs its built-in base, even though the caller
+            # is interested only in certificates. It is not a standalone pack.
+            config = Path(tmp) / "repo/.kube-agents"
+            other = config / "capabilities/backup-dr-readiness"
+            other.mkdir(parents=True)
+            (other / "capability.yaml").write_text(
+                "schema: kube-agents.capability/v1\nname: backup-dr-readiness\nmetadata: {owner: storage}\n"
+            )
+            overlay = config / "criteria" / f"{PACK}.yaml"
+            overlay.parent.mkdir()
             cmd = (
                 'import sys; sys.path.insert(0, "scripts"); import audit_certificates as audit; '
-                'print(audit.load_expiry_policy().critical_days)'
+                'from pathlib import Path; from datetime import timedelta; '
+                'policy = audit.load_expiry_policy(repo_dir=Path("repo")); '
+                'print(f"{policy.critical_days} {policy.urgency(timedelta(hours=72), healthy=True)}" '
+                'if policy else "unevaluated")'
             )
-            result = subprocess.run([sys.executable, "-I", "-B", "-c", cmd], cwd=tmp, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), "7")
+            for days, expected in ((None, "7 critical"), (2, "2 warning"), (0, "unevaluated")):
+                with self.subTest(critical_days=days):
+                    if days is not None:
+                        overlay.write_text(f"critical_days: {days}\n")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", "-c", cmd], cwd=tmp, text=True, capture_output=True
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
