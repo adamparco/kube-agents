@@ -4602,12 +4602,19 @@
             : "";
       }
 
+      // The active transcript's mark belongs to this tab, even while its
+      // updates arrive by background poll. Keep higher marks from other tabs
+      // for storage only, so saving the rail cannot roll shared history back.
+      const sharedMarks = new WeakMap();
       function saveThreads() {
-        localStorage.setItem(THREADS_KEY, JSON.stringify(threads));
+        const stored = threads.map((t) => {
+          const mark = sharedMarks.get(t);
+          return mark > t.mark ? { ...t, mark, markKnown: true } : t;
+        });
+        localStorage.setItem(THREADS_KEY, JSON.stringify(stored));
       }
 
-      // Another tab saved the list. Take it, keeping the higher mark of any
-      // thread both tabs hold, so a tab never re-shows what it already showed.
+      // Another tab saved the list. Take its higher mark for inactive threads.
       // A thread both hold keeps its object here: a running turn holds that
       // object and writes its mark and unread flag to it after the reply.
       // A thread with a turn running here is kept even if the other tab
@@ -4619,11 +4626,16 @@
         const merged = stored.map((t) => {
           const mine = findThread(t.id);
           if (!mine) return t;
-          // A different tab reading the answer does not mean the sender
-          // has shown it. Let this tab finish delivering its own turn first.
-          if (!inflight[mine.id] && t.mark > mine.mark) {
-            mine.mark = t.mark;
-            mine.markKnown = true;
+          if (t.mark > mine.mark) {
+            if (mine.id === activeId || inflight[mine.id]) {
+              sharedMarks.set(
+                mine,
+                Math.max(t.mark, sharedMarks.get(mine) || 0),
+              );
+            } else {
+              mine.mark = t.mark;
+              mine.markKnown = true;
+            }
           }
           if (t.title) mine.title = t.title;
           if (t.updated > mine.updated) mine.updated = t.updated;

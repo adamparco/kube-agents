@@ -1811,7 +1811,7 @@ func TestPageMergeOfStoredThreadsKeepsTheLiveObjects(t *testing.T) {
 const parseThreads = raw => JSON.parse(raw);
 const onScreen = id => view === "thread" && activeId === id;
 const threadsChanged = () => {}; const selectThread = id => calls.push("select:" + id); const selectChannel = n => calls.push("channel:" + n);
-` + pageJS(t, "findThread", "mergeStoredThreads") + `
+` + pageJS(t, "findThread", "sharedMarks", "mergeStoredThreads") + `
 const x = { id: "x", title: "", mark: 5, markKnown: true, updated: 1, unread: false, started: true };
 threads = [x];
 mergeStoredThreads(JSON.stringify([{ id: "x", title: "T", mark: 7, markKnown: true, updated: 2, unread: false, started: true }]));

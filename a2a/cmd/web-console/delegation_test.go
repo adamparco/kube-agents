@@ -333,7 +333,7 @@ function tab() {
  const saveThreads=()=>{stored=JSON.stringify(threads)};
  const threadsChanged=()=>{}, noteMessageActivity=()=>{}, refreshDelegationPills=()=>{};
  const deliver=(t,text)=>shown.push(text);
-` + pageJS(t, "SESSION_ID_RE", "MAX_THREADS", "nowSeconds", "onScreen", "findThread", "parseThreads", "cleanThread", "mergeStoredThreads", "advanceMark", "showUpdates", "pollThread", "deliverDelegatedReply") + `
+` + pageJS(t, "SESSION_ID_RE", "MAX_THREADS", "nowSeconds", "onScreen", "findThread", "parseThreads", "cleanThread", "sharedMarks", "mergeStoredThreads", "advanceMark", "showUpdates", "pollThread", "deliverDelegatedReply") + `
  return {t,inflight,shown,pollThread,mergeStoredThreads,deliverDelegatedReply};
 }
 (async()=>{
@@ -400,5 +400,60 @@ const fetch=async(url,opts={})=>{
 })();`
 	if got, want := runPageJS(t, script), `[2,true,true,false,false,true,1,false,2]`; got != want {
 		t.Fatalf("[posts, bounded centre, bounded side, centre busy, side busy, resumed side, late answers, false completion, notes] = %s, want %s", got, want)
+	}
+}
+
+// After the foreground wait ends, another tab can see the report first.
+// Its storage event must not let the sender skip a row it has never drawn.
+func TestPageTwoTabsDeliverAfterForegroundWait(t *testing.T) {
+	script := `const sid="web-console-0123456789abcdef0123456789abcdef";
+let stored, now=0, posts=0;
+const localStorage={setItem:(key,raw)=>{stored=raw},getItem:()=>stored};
+Date.now=()=>now;
+const setTimeout=(fn,ms)=>{now+=ms;fn()};
+const rows=[];
+function tab() {
+ const t={id:sid,mark:0,markKnown:true,title:"check",started:true};
+ let threads=[t],view="thread",activeId=sid;
+ const inflight={},pending={},shown=[],after=[];
+ const handleSlashCommand=()=>false,showPending=()=>{},threadsChanged=()=>{};
+ const noteMessageActivity=()=>{},refreshDelegationPills=()=>{},setStatus=()=>{};
+ const appendMessage=()=>{},deliver=(t,text)=>shown.push(text);
+ const readSSE=async (data,send)=>send("reply",data);
+ const handoff={session_id:sid,reply_id:2,reply:"checking.",pending:true,poll_url:"/api/sessions/"+sid+"/reply?turn=1"};
+ const fetch=async(url,opts={})=>{
+   if(opts.method==="POST") {
+     posts++;
+     return {ok:true,headers:{get:()=>"text/event-stream"},body:handoff};
+   }
+   if(url===handoff.poll_url) return {ok:true,json:async()=>handoff};
+   const mark=Number(new URL(url,"http://localhost").searchParams.get("after"));
+   after.push(mark);
+   return {ok:true,json:async()=>({latest_id:rows.at(-1).id,messages:rows.filter(m=>m.id>mark)})};
+ };
+` + pageJS(t, "SESSION_ID_RE", "MAX_THREADS", "THREADS_KEY", "MESSAGES_POLL_MS", "REPLY_FOLLOW_MS", "HTTP_SERVER_ERROR", "CONSOLE_HEADER", "STATUS_SENDING", "nowSeconds", "onScreen", "findThread", "parseThreads", "cleanThread", "saveThreads", "sharedMarks", "mergeStoredThreads", "isThreadBusy", "startInflight", "followReply", "runTurn", "submitMessage", "advanceMark", "showUpdates", "fetchNewMessages", "pollThread") + `
+ return {t,shown,after,saveThreads,mergeStoredThreads,send:()=>submitMessage("check"),poll:()=>pollThread(t),busy:()=>isThreadBusy(t)};
+}
+(async()=>{
+ const sender=tab(),reader=tab();
+ await sender.send();
+ const released=!sender.busy()&&sender.t.mark===2;
+ reader.t.mark=2;
+ rows.push({id:5,role:"assistant",author:"agent",content:"late answer"});
+ await reader.poll();
+ sender.mergeStoredThreads(stored);
+ // A local save before the poll must not roll back the shared high-water mark.
+ sender.saveThreads();
+ const shared=JSON.parse(stored)[0].mark;
+ await sender.poll();
+ rows.push({id:6,role:"assistant",author:"agent",content:"follow-up"});
+ await reader.poll();
+ sender.mergeStoredThreads(stored);
+ await sender.poll();
+ await sender.poll();
+ console.log(JSON.stringify([posts,released,shared,reader.shown,sender.after,sender.shown]));
+})();`
+	if got, want := runPageJS(t, script), `[1,true,5,["late answer","follow-up"],[2,5,6],["late answer","follow-up"]]`; got != want {
+		t.Fatalf("[posts, released, shared cursor, reader, sender cursors, sender] = %s, want %s", got, want)
 	}
 }
