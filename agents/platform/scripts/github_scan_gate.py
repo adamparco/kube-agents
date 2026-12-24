@@ -60,10 +60,11 @@ poller by disabling its roster entry. ``GITHUB_WATCHER_SWEEPS`` gives that back.
 
 import base64
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 import hashlib
 import io
+from itertools import zip_longest
 import json
 import os
 import re
@@ -101,6 +102,7 @@ from dream_diary import (  # noqa: F401 - the sweep's names, shared with the hel
 import clean_merges
 import forge
 import gitops_workspace
+import kanban_session_cards
 import kubeagents_switches
 import post_merge_check
 import post_merge_report
@@ -521,6 +523,60 @@ PR_RISK_GATE_JOB = "pr-risk-gate"
 PR_RISK_GATE_SHA_LEN = 12
 PR_RISK_GATE_PUSH_GRACE_SECONDS = 900
 PR_RISK_GATE_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
+PR_RISK_GATE_KEY_PREFIX = "pr-risk-gate-"
+PR_RISK_GATE_KEY_GLOB = PR_RISK_GATE_KEY_PREFIX + "*"
+# Hermes deduplicates even against a blocked card. One distinct, stable key
+# buys one more admission attempt, including after a partial batch or a crash.
+PR_RISK_GATE_RETRY_SUFFIX = "-slot-retry"
+PR_RISK_GATE_FINAL_REFUSAL = 2
+PR_RISK_GATE_INTRO = (
+    "An open non-agent pull request needs automated pre-merge disruption and risk review: "
+    "**{repo}#{number}** (head branch `{branch}`, head SHA `{sha}`).\n"
+)
+PR_RISK_GATE_EVENT_KIND = "kind"
+PR_RISK_GATE_EVENT_FROM = "source_status"
+PR_RISK_GATE_EVENT_REASON = "reason"
+PR_RISK_GATE_CAPACITY = "capacity"
+PR_RISK_GATE_READY = "ready"
+# kanban_admission.refuse_overdue_ready, not the running worker's RSS cap.
+PR_RISK_GATE_SLOT_WAIT = re.compile(
+    r"^capacity: the card waited [1-9][0-9,]* s for a worker slot against the [1-9][0-9,]* s bound;"
+)
+PR_RISK_GATE_SHA = "sha"
+PR_RISK_GATE_TIMESTAMP = "ts"
+PR_RISK_GATE_OUTCOME = "review"
+PR_RISK_GATE_REVIEWED = "reviewed"
+PR_RISK_GATE_RETRIED = "retry_filed"
+PR_RISK_GATE_REPORTED = "capacity_reported"
+PR_RISK_GATE_SETTLED = (PR_RISK_GATE_REVIEWED, PR_RISK_GATE_REPORTED)
+PR_RISK_GATE_SEEN_REFRESH_S = 24 * 3600
+PR_RISK_GATE_NO_SLOT = (
+    "**{pr} ({sha}) still needs review.** No worker was available on either attempt. Please review the change manually."
+)
+PR_RISK_GATE_READ_ERROR = "github_scan_gate: deferring PR reviews; board unreadable: {error}\n"
+PR_RISK_GATE_OCCUPIED = "SELECT priority, idempotency_key FROM tasks WHERE status IN ('ready', 'running')"
+PR_RISK_GATE_ORIGINS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_task_origins'"
+PR_RISK_GATE_REFUSALS = """
+    SELECT t.idempotency_key, substr(t.body, 1, instr(t.body, char(10))), e.payload
+      FROM tasks t JOIN kanban_task_origins o ON o.task_id = t.id
+      JOIN task_events e ON e.id = (
+          SELECT MAX(id) FROM task_events WHERE task_id = t.id AND kind IN ('blocked', 'unblocked', 'gave_up')
+      )
+     WHERE t.status = 'blocked' AND t.block_kind = ? AND e.kind = 'blocked'
+       AND t.assignee = ? AND o.origin = ? AND t.idempotency_key GLOB ?
+       AND t.claim_lock IS NULL AND t.worker_pid IS NULL AND t.current_run_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM task_events WHERE task_id = t.id AND kind = 'claimed')
+       -- A refusal from ready can record a zero-duration blocked run, even
+       -- though no worker ever claimed it. Exclude any other run history.
+       AND NOT EXISTS (
+           SELECT 1 FROM task_runs r WHERE r.task_id = t.id AND (
+               r.status IS NOT 'blocked' OR r.outcome IS NOT 'blocked'
+               OR r.started_at IS NULL OR r.started_at IS NOT r.ended_at
+               OR r.claim_lock IS NOT NULL OR r.worker_pid IS NOT NULL OR r.last_heartbeat_at IS NOT NULL
+           )
+       )
+       AND NOT EXISTS (SELECT 1 FROM tasks WHERE idempotency_key = t.idempotency_key || ?)
+"""
 LISTING_INCLUDE_EXTERNAL_FIELD = "includeExternal"
 LISTING_EXTERNAL_PROPOSALS_FIELD = "externalProposals"
 LISTING_EXTERNAL_TRUNCATED_FIELD = "externalTruncated"
@@ -5266,6 +5322,20 @@ def _pr_risk_gate_max_per_tick() -> int:
     return max(0, parsed)
 
 
+def _pr_risk_gate_seen_entry(value: object, stamp: float) -> dict[str, object] | None:
+    if isinstance(value, str):
+        return {PR_RISK_GATE_SHA: value, PR_RISK_GATE_TIMESTAMP: stamp}
+    if not isinstance(value, dict) or not isinstance(value.get(PR_RISK_GATE_SHA), str):
+        return None
+    raw_ts = value.get(PR_RISK_GATE_TIMESTAMP)
+    ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else stamp
+    entry = {PR_RISK_GATE_SHA: value[PR_RISK_GATE_SHA], PR_RISK_GATE_TIMESTAMP: ts}
+    outcome = value.get(PR_RISK_GATE_OUTCOME)
+    if outcome in (*PR_RISK_GATE_SETTLED, PR_RISK_GATE_RETRIED):
+        entry[PR_RISK_GATE_OUTCOME] = outcome
+    return entry
+
+
 def _load_pr_risk_gate_seen(*, now: float | None = None) -> dict[str, dict[str, object]]:
     """Load timestamped seen map, migrating legacy `{"repo#num": "sha"}` strings cleanly."""
     try:
@@ -5279,12 +5349,9 @@ def _load_pr_risk_gate_seen(*, now: float | None = None) -> dict[str, dict[str, 
     for k, v in data.items():
         if not isinstance(k, str):
             continue
-        if isinstance(v, dict) and isinstance(v.get("sha"), str):
-            raw_ts = v.get("ts")
-            ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else stamp
-            loaded[k] = {"sha": v["sha"], "ts": ts}
-        elif isinstance(v, str):
-            loaded[k] = {"sha": v, "ts": stamp}
+        entry = _pr_risk_gate_seen_entry(v, stamp)
+        if entry is not None:
+            loaded[k] = entry
     return loaded
 
 
@@ -5302,17 +5369,9 @@ def _prune_pr_risk_gate_seen(
     for key, entry in record.items():
         if key in closed:
             continue
-        if isinstance(entry, str):
-            sha, ts = entry, stamp
-        elif isinstance(entry, dict) and isinstance(entry.get("sha"), str):
-            sha = entry["sha"]
-            raw_ts = entry.get("ts")
-            ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else stamp
-        else:
-            continue
-        if ts < cutoff:
-            continue
-        kept[key] = {"sha": sha, "ts": ts}
+        normalized = _pr_risk_gate_seen_entry(entry, stamp)
+        if normalized is not None and float(normalized[PR_RISK_GATE_TIMESTAMP]) >= cutoff:
+            kept[key] = normalized
     if len(kept) > PR_RISK_GATE_MAX_SEEN_ENTRIES:
         ordered = sorted(kept.items(), key=lambda item: (float(item[1]["ts"]), item[0]))
         kept = dict(ordered[-PR_RISK_GATE_MAX_SEEN_ENTRIES:])
@@ -5518,13 +5577,114 @@ def _is_rate_limited_error(error: forge.ForgeError) -> bool:
     return getattr(error, "reason", "") == PR_RATE_LIMITED
 
 
+@dataclass
+class _PrReviewWindow:
+    slots: int
+    active: set[str] = field(default_factory=set)
+    refused: dict[str, str] = field(default_factory=dict)
+
+
+def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
+    """Bound this tick by background slots and find never-started reviews.
+
+    Treat ready work as ahead of us. This is a conservative snapshot, not a
+    reservation: the dispatcher still enforces its host-wide admission rules.
+    Never open a write connection or hold a board read across a forge call.
+    """
+    board = gitops_workspace.board_path()
+    try:
+        from hermes_cli import kanban_db_dispatch as dispatch, kanban_priority
+    except ImportError:
+        # Off the gateway there may be no board or Hermes installation.
+        if not board.is_file():
+            return _PrReviewWindow(budget)
+        limit = background = 1
+        is_user = None
+    else:
+        limit = dispatch.resolve_max_in_progress(dispatch.configured_max_in_progress())
+        background = kanban_priority.class_cap(limit) or limit
+        is_user = kanban_priority.is_user_priority
+    window = _PrReviewWindow(min(budget, background) if background is not None else budget)
+    if not board.is_file():
+        return window
+
+    try:
+        with closing(kanban_session_cards.open_board(str(board))) as conn:
+            for priority, key in conn.execute(PR_RISK_GATE_OCCUPIED):
+                if isinstance(key, str) and key.startswith(PR_RISK_GATE_KEY_PREFIX):
+                    window.active.add(key.removesuffix(PR_RISK_GATE_RETRY_SUFFIX))
+                if limit is not None:
+                    limit -= 1
+                    if not is_user or not is_user(priority):
+                        background -= 1
+                    window.slots = max(0, min(window.slots, limit, background))
+            if not conn.execute(PR_RISK_GATE_ORIGINS).fetchone():
+                return window
+            params = (
+                PR_RISK_GATE_CAPACITY, ASSIGNEE, CARD_ORIGIN_SCHEDULED,
+                PR_RISK_GATE_KEY_GLOB, PR_RISK_GATE_RETRY_SUFFIX,
+            )
+            for key, body, raw in conn.execute(PR_RISK_GATE_REFUSALS, params):
+                try:
+                    event = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    isinstance(event, dict)
+                    and event.get(PR_RISK_GATE_EVENT_KIND) == PR_RISK_GATE_CAPACITY
+                    and event.get(PR_RISK_GATE_EVENT_FROM, PR_RISK_GATE_READY) == PR_RISK_GATE_READY
+                    and PR_RISK_GATE_SLOT_WAIT.match(str(event.get(PR_RISK_GATE_EVENT_REASON)))
+                    and isinstance(body, str)
+                ):
+                    window.refused[key] = body
+    except sqlite3.Error as err:
+        sys.stderr.write(PR_RISK_GATE_READ_ERROR.format(error=type(err).__name__))
+        return _PrReviewWindow(0)
+    return window
+
+
+def _pr_risk_gate_key(repo: str, pr: forge.PullRequest) -> str:
+    return f"{PR_RISK_GATE_KEY_PREFIX}{_slug(repo)}-{pr.number}-{_key_part(pr.head_sha[:PR_RISK_GATE_SHA_LEN])}"
+
+
+def _pr_risk_gate_intro(repo: str, pr: forge.PullRequest) -> str:
+    return PR_RISK_GATE_INTRO.format(repo=repo, number=pr.number, branch=pr.head_ref, sha=pr.head_sha)
+
+
+def _pr_review_order(
+    repo: str, prs: list[forge.PullRequest], window: _PrReviewWindow
+) -> Iterator[tuple[forge.PullRequest, int]]:
+    """Alternate refused and new heads without changing quota or repo order."""
+    if not window.refused and not window.active:
+        for pr in prs:
+            yield pr, 0
+        return
+    deferred, fresh = [], []
+    for pr in prs:
+        if not pr.head_sha:
+            continue
+        key = _pr_risk_gate_key(repo, pr)
+        if key in window.active:
+            continue
+        # Short SHAs and repository slugs can collide. Only the exact first
+        # line of our own card binds a refusal to this repo, PR and full head.
+        intro = _pr_risk_gate_intro(repo, pr)
+        if window.refused.get(key + PR_RISK_GATE_RETRY_SUFFIX) == intro:
+            deferred.append((pr, PR_RISK_GATE_FINAL_REFUSAL))
+        elif window.refused.get(key) == intro:
+            deferred.append((pr, 1))
+        else:
+            fresh.append((pr, 0))
+    for pair in zip_longest(deferred, fresh):
+        yield from filter(None, pair)
+
+
 def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
     short_sha = pr.head_sha[:PR_RISK_GATE_SHA_LEN]
     marker = f"<!-- kube-agents-pr-gate:{short_sha} -->"
     pr_url_line = f"URL: {pr.url}\n" if pr.url else ""
     body = (
-        f"An open non-agent pull request needs automated pre-merge disruption and risk review: "
-        f"**{repo}#{pr.number}** (head branch `{pr.head_ref}`, head SHA `{pr.head_sha}`).\n"
+        f"{_pr_risk_gate_intro(repo, pr)}"
         f"{pr_url_line}\n"
         "Run the **change-impact-reviewer** skill for this pull request and no other, applying "
         "`gke-change-impact-preflight` (`/opt/data/profiles/platform/capabilities/gke-change-impact-preflight/capability.yaml`) "
@@ -5548,7 +5708,7 @@ def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
     return Card(
         title=f"Review PR risk for {repo}#{pr.number} ({short_sha})"[:200],
         body=body,
-        idempotency_key=f"pr-risk-gate-{_slug(repo)}-{pr.number}-{_key_part(short_sha)}",
+        idempotency_key=_pr_risk_gate_key(repo, pr),
         origin=CARD_ORIGIN_SCHEDULED,
     )
 
@@ -5603,7 +5763,11 @@ def _push_pr_review_in_flight(repo: str, pr_number: int | str, head_sha: str) ->
 
 
 def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None) -> SweepResult:
-    """Queue a change-impact-reviewer card once per new head SHA on open non-agent PRs."""
+    """Review open non-agent heads, with one fresh inspection after a slot refusal.
+
+    A scheduled inspection never edits or unblocks an earlier task. It passes
+    the same per-head, push, comment and quota checks as a first inspection.
+    """
     if not _pr_risk_gate_enabled():
         return SweepResult()
     budget = _pr_risk_gate_max_per_tick()
@@ -5622,6 +5786,12 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
 
     now = time.time()
     deadline = time.monotonic() + PR_RISK_GATE_RUN_LIMIT_S
+    window = _pr_risk_gate_window(budget)
+    # A final refusal needs no worker, but still shares the per-tick bound.
+    notices = sum(key.endswith(PR_RISK_GATE_RETRY_SUFFIX) for key in window.refused)
+    budget = min(budget, window.slots + notices)
+    if budget <= 0:
+        return SweepResult()
     seen = _load_pr_risk_gate_seen(now=now)
     discovered = {k: dict(v) for k, v in seen.items()}
     updated = {k: dict(v) for k, v in seen.items()}
@@ -5671,6 +5841,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 closed_keys.add(skey)
 
     cards: list[Card] = []
+    warnings: list[str] = []
     rate_limited_quotas: set[str] = set()
     using_job = getattr(provider, "using_job", None)
     job_ctx = using_job(PR_RISK_GATE_JOB) if callable(using_job) else nullcontext()
@@ -5680,8 +5851,8 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         """Inspect PRs for `repo`. Returns True if completed (not rate-limited)."""
         nonlocal seen_changed_discovered
         viewer_key = forge.normalise_login(viewer)
-        for pr in open_prs:
-            if len(cards) >= budget or time.monotonic() >= deadline:
+        for pr, refusals in _pr_review_order(repo, open_prs, window):
+            if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             if pr.is_ignored or not pr.head_sha:
                 continue
@@ -5691,13 +5862,18 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 continue
             key = f"{repo}#{pr.number}"
             prev = updated.get(key)
-            if prev is not None and prev.get("sha") == pr.head_sha:
-                prev_ts = float(prev.get("ts") or 0.0)
-                if now - prev_ts > 24 * 3600:
-                    refreshed = {"sha": pr.head_sha, "ts": now}
-                    discovered[key] = refreshed
-                    updated[key] = dict(refreshed)
-                    seen_changed_discovered = True
+            # A seen head records filing, not dispatch. Only a confirmed
+            # admission refusal can reopen it, never a missing board row.
+            if prev is not None and prev.get(PR_RISK_GATE_SHA) == pr.head_sha:
+                outcome = prev.get(PR_RISK_GATE_OUTCOME)
+                retry_filed = refusals == 1 and outcome == PR_RISK_GATE_RETRIED
+                if not refusals or outcome in PR_RISK_GATE_SETTLED or retry_filed:
+                    if now - float(prev[PR_RISK_GATE_TIMESTAMP]) > PR_RISK_GATE_SEEN_REFRESH_S:
+                        discovered[key] = updated[key] = {**prev, PR_RISK_GATE_TIMESTAMP: now}
+                        seen_changed_discovered = True
+                    continue
+            exhausted = refusals == PR_RISK_GATE_FINAL_REFUSAL
+            if not exhausted and len(cards) >= window.slots:
                 continue
             # Check in-flight push review BEFORE calling list_comments to avoid wasted forge calls.
             if _push_pr_review_in_flight(repo, pr.number, pr.head_sha):
@@ -5713,21 +5889,28 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 if _is_rate_limited_error(err):
                     rate_limited_quotas.add(qk)
                     return False
-                already_reviewed = False
-            if already_reviewed:
-                entry = {"sha": pr.head_sha, "ts": now}
-                discovered[key] = entry
-                updated[key] = dict(entry)
+                if refusals:
+                    continue  # No retry or final notice without checking for a review.
+            entry = {PR_RISK_GATE_SHA: pr.head_sha, PR_RISK_GATE_TIMESTAMP: now}
+            if already_reviewed or exhausted:
+                entry[PR_RISK_GATE_OUTCOME] = PR_RISK_GATE_REVIEWED if already_reviewed else PR_RISK_GATE_REPORTED
+                if not already_reviewed:
+                    warnings.append(PR_RISK_GATE_NO_SLOT.format(pr=key, sha=pr.head_sha[:PR_RISK_GATE_SHA_LEN]))
+                discovered[key] = updated[key] = entry
                 seen_changed_discovered = True
                 continue
-            cards.append(_pr_risk_gate_card(repo, pr))
-            updated[key] = {"sha": pr.head_sha, "ts": now}
+            card = _pr_risk_gate_card(repo, pr)
+            if refusals:
+                card.idempotency_key += PR_RISK_GATE_RETRY_SUFFIX
+                entry[PR_RISK_GATE_OUTCOME] = PR_RISK_GATE_RETRIED
+            cards.append(card)
+            updated[key] = entry
         return True
 
     with job_ctx:
         # 1. Inspect repos served by the shared ProposalListing (zero extra list calls).
         for qk, repo in _interleave_by_quota(list(listed_entries), listing_cursors):
-            if len(cards) >= budget or time.monotonic() >= deadline:
+            if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             if qk in rate_limited_quotas:
                 continue
@@ -5749,7 +5932,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
 
         # 2. Walk unlisted/stale/truncated repos in sorted order with per-quota cursor.
         for qk, repo in _interleave_by_quota(fallback_repos, cursors):
-            if len(cards) >= budget or time.monotonic() >= deadline:
+            if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             if qk in rate_limited_quotas:
                 continue
@@ -5786,7 +5969,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         _save_pr_risk_gate_seen(discovered, now=now, closed_keys=closed_keys)
 
     if not cards:
-        return SweepResult()
+        return SweepResult(warnings=warnings)
 
     def _settle(filed: bool) -> None:
         if dry_run:
@@ -5796,7 +5979,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         elif seen_changed_discovered or (closed_keys and seen):
             _save_pr_risk_gate_seen(discovered, now=now, closed_keys=closed_keys)
 
-    return SweepResult(cards=cards, settle=_settle)
+    return SweepResult(cards=cards, warnings=warnings, settle=_settle)
 
 
 SWEEPS = {

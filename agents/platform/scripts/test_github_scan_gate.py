@@ -30,6 +30,7 @@ import errno
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -8023,6 +8024,221 @@ class ListingNoneSweepTest(unittest.TestCase):
         self.counted(self.A, "yesterday")
         self.counted("", "2026-12-01T00:00:00Z")
         self.assertEqual([], self.sweep().warnings)
+
+
+class PrRiskGateCapacityTest(unittest.TestCase):
+    """Replay the dispatcher's ready-lane refusal on the board the watcher reads."""
+
+    WAIT = "capacity: the card waited 604 s for a worker slot against the 600 s bound; the install cannot take this now."
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HERMES_HOME": str(self.home), "PLATFORM_AGENT_HOME": str(self.home),
+            "PR_RISK_GATE_ENABLED": "true", "PR_RISK_GATE_MAX_PER_TICK": "10",
+            "SESSION_KV_DB_PATH": "", gate.PR_LISTING_ENV: "off",
+        }))
+        self.enterContext(mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=[REPO]))
+        self.dispatch = mock.Mock()
+        self.dispatch.configured_max_in_progress.return_value = 6
+        self.dispatch.resolve_max_in_progress.side_effect = lambda limit: limit
+        patches = Path(__file__).resolve().parents[3] / "deploy/docker/patches"
+        with mock.patch.object(sys, "path", [str(patches), *sys.path]):
+            priority = importlib.import_module("kanban_priority")
+        hermes = mock.Mock(kanban_db_dispatch=self.dispatch, kanban_priority=priority)
+        self.enterContext(mock.patch.dict(sys.modules, {"hermes_cli": hermes}))
+        self.board = self.home / "kanban.db"
+        self.conn = self.enterContext(contextlib.closing(sqlite3.connect(self.board, isolation_level=None)))
+        self.conn.executescript("""
+            CREATE TABLE tasks (id TEXT PRIMARY KEY, idempotency_key TEXT, status TEXT, block_kind TEXT,
+                assignee TEXT, title TEXT, body TEXT, priority INTEGER DEFAULT 0, claim_lock TEXT,
+                worker_pid INTEGER, current_run_id INTEGER, created_at INTEGER DEFAULT 0);
+            CREATE TABLE kanban_task_origins (task_id TEXT PRIMARY KEY, origin TEXT);
+            CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);
+            CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, outcome TEXT,
+                started_at INTEGER, ended_at INTEGER, claim_lock TEXT, worker_pid INTEGER,
+                last_heartbeat_at INTEGER, summary TEXT);
+        """)
+        self.pr = forge.PullRequest(number=304, head_ref="feature", author="alice", head_sha="a" * 40)
+        self.provider = FakeProvider([self.pr])
+
+    def sweep(self, dry_run=False):
+        return gate.sweep_pr_risk_gate(dry_run=dry_run, provider=self.provider)
+
+    def refused(self, card, tid="original"):
+        self.conn.execute(
+            "INSERT INTO tasks (id,idempotency_key,status,block_kind,assignee,title,body) "
+            "VALUES (?,?,'blocked','capacity','platform',?,?)",
+            (tid, card.idempotency_key, card.title, card.body),
+        )
+        self.conn.execute("INSERT INTO kanban_task_origins VALUES (?,?)", (tid, card.origin))
+        self.conn.execute("INSERT INTO task_events (task_id,kind,payload) VALUES (?,'blocked',?)",
+                          (tid, json.dumps({"kind": "capacity", "reason": self.WAIT, "source_status": "ready"})))
+
+    def test_filed_but_never_started_review_gets_one_new_key(self):
+        initial = self.sweep()
+        original, = initial.cards
+        initial.settle(True)
+        self.refused(original)
+        before = self.board.read_bytes()
+        retry = self.sweep()
+        self.assertEqual(1, len(retry.cards))
+        card, = retry.cards
+        self.assertNotEqual(original.idempotency_key, card.idempotency_key)
+        self.assertEqual((original.body, original.origin), (card.body, card.origin))
+        retry.settle(False)
+        refile = self.sweep()
+        self.assertEqual([card], refile.cards)
+        self.assertEqual(before, self.board.read_bytes())
+        self.refused(card, "retry")
+        refile.settle(True)
+        self.assertEqual([], self.sweep().cards)
+
+    def test_zero_duration_refusal_receipt_is_not_a_worker_run(self):
+        initial = self.sweep()
+        card, = initial.cards
+        self.refused(card)
+        initial.settle(True)
+        # The deployed Hermes block_task writes a terminal run even from
+        # ready. The dispatcher never claimed the original card.
+        self.conn.execute(
+            "INSERT INTO task_runs (task_id,status,outcome,started_at,ended_at,summary) "
+            "VALUES ('original','blocked','blocked',1798129246,1798129246,?)", (self.WAIT,)
+        )
+        retry = self.sweep()
+        self.assertEqual(1, len(retry.cards))
+        self.assertNotEqual(card.idempotency_key, retry.cards[0].idempotency_key)
+        for column in ("claim_lock", "worker_pid", "last_heartbeat_at"):
+            with self.subTest(column=column):
+                self.conn.execute(f"UPDATE task_runs SET {column} = 1")
+                self.assertEqual([], self.sweep().cards)
+                self.conn.execute(f"UPDATE task_runs SET {column} = NULL")
+        self.conn.execute("UPDATE task_runs SET ended_at = started_at + 1")
+        self.assertEqual([], self.sweep().cards)
+
+    def test_second_refusal_warns_once_for_this_head_even_with_no_slots(self):
+        initial = self.sweep()
+        self.refused(initial.cards[0])
+        initial.settle(True)
+        retry = self.sweep()
+        self.refused(retry.cards[0], "retry")
+        retry.settle(True)
+        self.conn.executemany("INSERT INTO tasks (id,status) VALUES (?, 'running')", [(i,) for i in range(6)])
+        record = self.home / gate.PR_RISK_GATE_RECORD
+        before = record.read_bytes()
+        self.assertEqual([], self.sweep(dry_run=True).cards)
+        self.assertEqual(before, record.read_bytes())
+        result = self.sweep()
+        self.assertEqual([], result.cards)
+        self.assertEqual(1, len(result.warnings))
+        self.assertIn(f"{REPO}#304", result.warnings[0])
+        self.assertIn(self.pr.head_sha[:12], result.warnings[0])
+        self.conn.execute("DELETE FROM tasks WHERE status = 'running'")
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual([], self.sweep().cards)
+        self.provider.prs = [dataclasses.replace(self.pr, head_sha="b" * 40)]
+        self.assertEqual([gate._pr_risk_gate_card(REPO, self.provider.prs[0])], self.sweep().cards)
+
+    def test_legacy_refusal_still_checks_push_and_viewer_marker_before_retry(self):
+        card = gate._pr_risk_gate_card(REPO, self.pr)
+        self.refused(card)
+        record = self.home / gate.PR_RISK_GATE_RECORD
+        record.parent.mkdir()
+        record.write_text(json.dumps({f"{REPO}#304": self.pr.head_sha}))
+        marker = f"<!-- kube-agents-pr-gate:{self.pr.head_sha[:12]} -->"
+        self.provider.comments[304] = [make_comment("x", marker, author="mallory")]
+        with mock.patch.object(gate, "_push_pr_review_in_flight", return_value=True):
+            self.assertEqual([], self.sweep().cards)
+        self.provider.fail_on.add(304)
+        self.assertEqual([], self.sweep().cards)
+        self.provider.fail_on.clear()
+        before = record.read_bytes()
+        dry = self.sweep(dry_run=True)
+        self.assertEqual(1, len(dry.cards))
+        dry.settle(True)
+        self.assertEqual(before, record.read_bytes())
+        self.provider.comments[304].append(make_comment("y", marker, author=f"{SELF}[bot]"))
+        self.assertEqual([], self.sweep().cards)
+        # A confirmed marker is a receipt. Don't re-read the discussion every tick.
+        with mock.patch.object(self.provider, "list_comments", side_effect=AssertionError("already reviewed")):
+            self.assertEqual([], self.sweep().cards)
+
+    def test_only_scheduled_unclaimed_never_started_slot_refusals_retry(self):
+        initial = self.sweep()
+        initial.settle(True)
+        self.refused(initial.cards[0])
+        for change in (
+            "UPDATE tasks SET status = 'running'", "UPDATE tasks SET status = 'done'",
+            "UPDATE tasks SET block_kind = 'needs_input'", "UPDATE tasks SET claim_lock = 'owner'",
+            "UPDATE tasks SET worker_pid = 123", "UPDATE tasks SET assignee = 'cluster'",
+            "UPDATE kanban_task_origins SET origin = 'chat'", "UPDATE kanban_task_origins SET origin = 'drift'",
+            "UPDATE kanban_task_origins SET origin = 'event'", "UPDATE tasks SET idempotency_key = 'other'",
+            "UPDATE tasks SET body = replace(body, 'aaaaaaaaaaaaaaaa', 'aaaaaaaaaaaabbbb')",
+            "INSERT INTO task_runs (task_id) VALUES ('original')",
+            "INSERT INTO task_events (task_id,kind) VALUES ('original','claimed')",
+            "INSERT INTO task_events (task_id,kind) VALUES ('original','gave_up')",
+            "INSERT INTO task_events (task_id,kind) VALUES ('original','unblocked')",
+            "UPDATE task_events SET payload = 'invalid'",
+            "UPDATE task_events SET payload = json_set(payload, '$.source_status', 'running')",
+            "UPDATE task_events SET payload = json_set(payload, '$.kind', 'dependency')",
+            "UPDATE task_events SET payload = json_set(payload, '$.reason', 'capacity: the worker used 2,000 MiB')",
+        ):
+            with self.subTest(change=change):
+                self.conn.execute(change)
+                try:
+                    self.assertEqual([], self.sweep().cards)
+                finally:
+                    self.conn.executescript("DELETE FROM tasks; DELETE FROM kanban_task_origins; "
+                                            "DELETE FROM task_runs; DELETE FROM task_events;")
+                    self.refused(initial.cards[0])
+        self.assertEqual(1, len(self.sweep().cards))
+
+    def test_partial_batch_with_a_running_retry_is_not_recreated(self):
+        initial = self.sweep()
+        self.refused(initial.cards[0])
+        initial.settle(False)  # Another create failed after this one succeeded.
+        retry = self.sweep()
+        self.assertNotEqual(initial.cards[0].idempotency_key, retry.cards[0].idempotency_key)
+        retry.settle(False)
+        self.conn.execute("INSERT INTO tasks (id,status,idempotency_key) VALUES ('retry','running',?)",
+                          (retry.cards[0].idempotency_key,))
+        self.assertEqual([], self.sweep().cards)
+
+    def test_refused_and_new_heads_share_the_same_tick_budget(self):
+        first, second, third, fourth = [dataclasses.replace(self.pr, number=i) for i in range(1, 5)]
+        self.provider.prs = [first, second]
+        initial = self.sweep()
+        initial.settle(True)
+        for i, card in enumerate(initial.cards):
+            self.refused(card, str(i))
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}):
+            for order in ([first, second, third, fourth], [third, fourth, first, second]):
+                self.provider.prs = order
+                self.assertEqual([initial.cards[0].title, gate._pr_risk_gate_card(REPO, third).title],
+                                 [card.title for card in self.sweep().cards])
+
+    def test_absent_board_does_not_create_one_or_invalidate_seen(self):
+        missing = self.home / "missing.db"
+        with mock.patch.object(gate.gitops_workspace, "board_path", return_value=missing):
+            initial = self.sweep()
+            self.assertEqual(1, len(initial.cards))
+            initial.settle(True)
+            self.assertEqual([], self.sweep().cards)
+        self.assertFalse(missing.exists())
+
+    def test_only_available_background_slots_are_filled(self):
+        self.provider.prs = [dataclasses.replace(self.pr, number=i) for i in range(10)]
+        self.conn.executemany("INSERT INTO tasks (id,status) VALUES (?,?)", enumerate(["running"] * 3 + ["ready"]))
+        # Six slots, one reserved for interactive work, four background cards already ahead.
+        self.assertEqual(1, len(self.sweep().cards))
+        self.conn.execute("INSERT INTO tasks (id,status) VALUES ('waiting','ready')")
+        self.assertEqual([], self.sweep().cards)
+        self.conn.execute("UPDATE tasks SET priority = 100 WHERE id = 'waiting'")
+        self.assertEqual(1, len(self.sweep().cards))  # The interactive slot is now occupied.
+        self.dispatch.configured_max_in_progress.return_value = 3
+        self.assertEqual([], self.sweep().cards)
+        self.conn.execute("UPDATE tasks SET status='done'")
+        self.assertEqual(2, len(self.sweep().cards))
 
 
 class PrRiskGateScaleAndUxTest(unittest.TestCase):
