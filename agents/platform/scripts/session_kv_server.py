@@ -98,11 +98,15 @@ ORIGIN_DRIFT = "drift"
 ORIGIN_SCHEDULED = "scheduled"
 BOARD_REVIEW_ASSIGNEE = "platform"
 BOARD_SCHEDULED_IDS_SQL = "SELECT task_id FROM kanban_task_origins WHERE origin = ? AND task_id IN ({marks})"
-BOARD_REVIEW_ATTEMPTS_SQL = """
+BOARD_REVIEW_SELECT = """
     SELECT id, idempotency_key, title, substr(body, 1, instr(body, char(10))), status, block_kind
-      FROM tasks WHERE assignee = ? AND id IN ({marks})
+      FROM tasks WHERE assignee = ?
 """
-BOARD_REVIEW_READ_ERROR = "Could not identify the scheduled reviews in this group."
+BOARD_REVIEW_ATTEMPTS_SQL = BOARD_REVIEW_SELECT + " AND id IN ({marks})"
+BOARD_REVIEW_ACTIVE_SQL = BOARD_REVIEW_SELECT + (
+    " AND status IN ('ready', 'running') AND idempotency_key IN ({marks})"
+)
+BOARD_REVIEW_READ_ERROR = "Could not identify the scheduled reviews for this action."
 # The sessions this server opens for the event watcher (`create_session`); only
 # those take their origin from the first inject.
 WATCHER_SESSION_PREFIX = "k8s-evt-"
@@ -15469,9 +15473,17 @@ def _board_retry_ids(conn: sqlite3.Connection, ids: list[str]) -> list[str]:
     if not _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
         return ids
     scheduled = [row[0] for row in _ids_where_in(conn, BOARD_SCHEDULED_IDS_SQL, ids, (ORIGIN_SCHEDULED,))]
-    if len(scheduled) <= 1:
+    if not scheduled:
         return ids
     reviews = _ids_where_in(conn, BOARD_REVIEW_ATTEMPTS_SQL, scheduled, (BOARD_REVIEW_ASSIGNEE,))
+    # A stale button may predate the second attempt or list just the original
+    # after a grouped Retry. Its counterpart is evidence, never a new target.
+    keys = pr_review_attempts.sibling_keys(reviews)
+    siblings = _ids_where_in(conn, BOARD_REVIEW_ACTIVE_SQL, keys, (BOARD_REVIEW_ASSIGNEE,))
+    if siblings:
+        sibling_ids = [row[0] for row in siblings]
+        stamps = {row[0] for row in _ids_where_in(conn, BOARD_SCHEDULED_IDS_SQL, sibling_ids, (ORIGIN_SCHEDULED,))}
+        reviews.extend(row for row in siblings if row[0] in stamps)
     return pr_review_attempts.coalesce_retries(ids, reviews)
 
 
@@ -15506,11 +15518,11 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
 
     Body: ``action`` (``retry`` or ``drop``), ``tasks`` (the row's card ids)
     and ``by`` (who pressed, logged). Retry coalesces a scheduled review and
-    its slot retry into one target; Drop retains both. Answers each target's ``outcome``:
-    ``done``, ``moved`` (no longer blocked: someone or something got there
-    first), ``gone`` (no such card, or archived) or ``failed`` (Hermes raised;
-    the message stays in this log). A board that is not there answers every
-    card ``gone``.
+    its slot retry into one target; Drop retains both. Answers each card's
+    ``outcome``: ``done``, ``moved`` (no longer blocked or superseded by a
+    sibling), ``gone`` (no such card, or archived) or ``failed`` (Hermes
+    raised; the message stays in this log). A board that is not there answers
+    every card ``gone``.
     """
     action = str(request_data.get("action") or "").strip().lower()
     if action in dial_state.ACTIONS:
@@ -15546,12 +15558,16 @@ def board_action(request_data: Dict[str, Any]) -> Dict[str, Any]:
     except sqlite3.Error as exc:
         raise HTTPException(status_code=503, detail=f"the kanban board could not be read: {exc}") from None
     with closing(conn):
-        if action == BOARD_ACTION_RETRY and len(ids) > 1 and budget.allows(CARD_STOP_ARCHIVE_RESERVE_S):
+        superseded = set()
+        if action == BOARD_ACTION_RETRY and budget.allows(CARD_STOP_ARCHIVE_RESERVE_S):
             try:
-                ids = _board_retry_ids(conn, ids)
+                superseded = set(ids).difference(_board_retry_ids(conn, ids))
             except sqlite3.Error as exc:
                 raise HTTPException(status_code=503, detail=BOARD_REVIEW_READ_ERROR) from exc
         for task_id in ids:
+            if task_id in superseded:
+                results.append({"id": task_id, "outcome": BOARD_OUTCOME_MOVED})
+                continue
             if not budget.allows(CARD_STOP_ARCHIVE_RESERVE_S):
                 results.append({"id": task_id, "outcome": BOARD_OUTCOME_FAILED})
                 continue

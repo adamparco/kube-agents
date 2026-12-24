@@ -8266,6 +8266,28 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         self.conn.execute("INSERT INTO tasks (id,status,assignee,claim_lock) VALUES ('locked','ready','platform','held')")
         self.assertEqual([gate._pr_risk_gate_card(REPO, pr) for pr in prs[1:]], self.sweep().cards)
 
+    def test_pruned_ready_profile_does_not_occupy_slots_but_its_keys_stay_active(self):
+        prs = [dataclasses.replace(self.pr, number=n + 1) for n in range(6)]
+        self.provider.prs = prs
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?, 'ready','pruned')",
+                              [(n,) for n in range(5)])
+        key = gate._pr_risk_gate_card(REPO, prs[0]).idempotency_key
+        self.conn.execute("UPDATE tasks SET idempotency_key = ? WHERE id = '0'", (key,))
+        exists = mock.Mock(return_value=False)
+        self.dispatch._profile_exists_fn.return_value = exists
+        self.assertEqual([gate._pr_risk_gate_card(REPO, pr) for pr in prs[1:]], self.sweep().cards)
+        exists.assert_called_once_with("pruned")
+        # An unavailable resolver, an inconclusive answer and a real running
+        # worker must not be taken as evidence of an empty slot.
+        exists.side_effect = RuntimeError("profile lookup unavailable")
+        self.assertEqual([], self.sweep().cards)
+        exists.side_effect = None
+        exists.return_value = None
+        self.assertEqual([], self.sweep().cards)
+        exists.return_value = False
+        self.conn.execute("UPDATE tasks SET status = 'running'")
+        self.assertEqual([], self.sweep().cards)
+
     def test_cached_listing_cannot_retry_or_warn_for_a_head_the_live_view_does_not_confirm(self):
         initial = self.sweep()
         initial.settle(True)

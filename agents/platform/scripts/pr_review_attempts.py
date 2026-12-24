@@ -7,6 +7,18 @@ CAPACITY = "capacity"
 BLOCKED = "blocked"
 
 
+def sibling_keys(scheduled_reviews: list) -> list[str]:
+    """At most one key to check for each requested, blocked review."""
+    keys = {
+        key for _, key, _, _, status, _ in scheduled_reviews
+        if status == BLOCKED and isinstance(key, str) and key.startswith(KEY_PREFIX)
+    }
+    return [
+        key.removesuffix(RETRY_SUFFIX) if key.endswith(RETRY_SUFFIX) else key + RETRY_SUFFIX
+        for key in keys
+    ]
+
+
 def coalesce_retries(ids: list[str], scheduled_reviews: list) -> list[str]:
     """One Retry target per verified pair, never adding an unrequested ID.
 
