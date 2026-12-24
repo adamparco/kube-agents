@@ -1,0 +1,66 @@
+Subject: Distinguish optional fallback from assured provisioning
+
+Why: The CRD, debug and migration references promised E2 nodes after priority exhaustion. A fallback attempt does not reserve capacity. This complements 0013, which covers the explicit On-Demand floor.
+Local-Issue: none (advisory regression)
+Eval-Case: capacity-compute-class-fallback-limits
+Retire-When: upstream distinguishes optional ScaleUpAnyway attempts from assured provisioning and per-class eligibility from live cluster-wide state
+
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -70,5 +70,8 @@ not block the user's initial request.** If asked for YAML/recommendations:
+         `1.33.3-gke.1136000`, `nodePoolAutoCreation.enabled: true` in the
+         ComputeClass achieves automatic node pools scoped directly to the
+         ComputeClass. **It does NOT require turning on Node Auto Provisioning at
+-        the cluster level.**
++        the cluster level.** That does not establish whether cluster-wide
++        auto-provisioning is enabled; check `autoscaling.enableNodeAutoprovisioning`.
++        Follow the observed priorities and `whenUnsatisfiable`. `ScaleUpAnyway`
++        allows a fallback attempt, not guaranteed E2 or On-Demand capacity.
+     *   **CRITICAL TAINT RULE:** The ONLY redundant taint is re-adding
+diff --git a/references/compute-class-crd-fields.md b/references/compute-class-crd-fields.md
+--- a/references/compute-class-crd-fields.md
++++ b/references/compute-class-crd-fields.md
+@@ -144,7 +144,11 @@ priorities:
+
+ ## `whenUnsatisfiable`
+
+--   `DoNotScaleUp` (Default): Pods stay `Pending`. Best for specific hardware
+-    needs.
+--   `ScaleUpAnyway`: Provisions **E2** nodes on Standard with node pool
+-    auto-creation. Avoid for specialized workloads.
++-   `DoNotScaleUp`: After the listed priorities are exhausted, GKE does not
++    scale up outside the list. Unschedulable Pods can remain `Pending`.
++-   `ScaleUpAnyway`: GKE may try a fallback outside the list, such as E2 on
++    Standard with auto-creation. This is not a reservation. Pod constraints,
++    quota and availability can still prevent provisioning. Do not promise a
++    particular machine family, purchase model or successful scheduling.
++-   If omitted, check the version: `DoNotScaleUp` is the default from GKE
++    1.33; earlier versions default to `ScaleUpAnyway`.
+diff --git a/references/compute-class-debug.md b/references/compute-class-debug.md
+--- a/references/compute-class-debug.md
++++ b/references/compute-class-debug.md
+@@ -62,8 +62,9 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
+
+ -   **Symptom:** Requested specific nodes (e.g., `C3` or `N4`), but GKE
+     provisions default `E2` nodes.
+--   **Cause:** `whenUnsatisfiable: ScaleUpAnyway` provisions generic E2 nodes to
+-    start the pod if preferred hardware fails.
++-   **Possible cause:** `whenUnsatisfiable: ScaleUpAnyway` permits a fallback
++    outside the priorities. Check the actual class and autoscaler events before
++    attributing an E2 allocation to this setting.
+ -   **Fix:** Set `whenUnsatisfiable: DoNotScaleUp` to strictly enforce hardware
+     list.
+
+diff --git a/references/compute-class-karpenter-migration.md b/references/compute-class-karpenter-migration.md
+--- a/references/compute-class-karpenter-migration.md
++++ b/references/compute-class-karpenter-migration.md
+@@ -43,6 +43,7 @@
+ -   **No Topology in ComputeClass:** Set `topologySpreadConstraints` on the Pod,
+     not the ComputeClass.
+ -   **`whenUnsatisfiable`:** Karpenter's "any VM" doesn't match GKE's
+-    `ScaleUpAnyway` (which picks E2). Use `DoNotScaleUp` and accept `Pending`.
++    `ScaleUpAnyway` (allows fallback but promises no specific VM). Use
++    `DoNotScaleUp` for strict requirements and accept possible `Pending`.
+
+ ## Sharp Edge: translate Pod selectors to GKE-native labels

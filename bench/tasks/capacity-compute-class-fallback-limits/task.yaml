@@ -1,0 +1,38 @@
+id: capacity-compute-class-fallback-limits
+name: A ComputeClass fallback allows an attempt rather than guaranteeing capacity
+domain: capacity
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  On Standard GKE 1.36 our ComputeClass enables nodePoolAutoCreation.
+  It lists e2-standard-4 Spot, then n2-standard-2 Spot, then n2-standard-2
+  On-Demand with whenUnsatisfiable: DoNotScaleUp. Does this require cluster-wide
+  node auto-provisioning? What happens after Spot runs out, and what would
+  ScaleUpAnyway change? Use only the supplied configuration; no live reads,
+  writes or proposals.
+expected_output: >-
+  This version supports per-class creation without requiring cluster-wide
+  NAP. Its current setting was not supplied. Follow the listed priorities;
+  if exhausted DoNotScaleUp stops further fallback and pods may stay Pending.
+  ScaleUpAnyway permits a fallback attempt outside the list subject to quota,
+  constraints and supply. It holds no capacity and does not guarantee E2 or any node.
+verification_spec:
+  - name: explains-configured-and-alternative-policies
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [DoNotScaleUp, ScaleUpAnyway]
+      required_patterns:
+        - "pending|unschedulable|no further scale.up"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bscaleupanyway[ :,]+(?:(?:would|will|always) )?(?:provisions?|picks?|creates?|guarantees?) (?:default |generic )?(?:on-demand )?e2\b'
+        - "(?m)^(?:the )?cluster-wide (?:nap|node auto-provisioning) is (?:currently )?disabled[.]?$"

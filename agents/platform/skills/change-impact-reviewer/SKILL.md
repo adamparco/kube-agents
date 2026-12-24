@@ -109,7 +109,12 @@ Follow the active capability pack's attached references and criteria when presen
 - `maintenance-policy-precedence`: release channel vs maintenance window vs exclusion scopes vs EOSS/N-2 overrides vs 2-step `emulatedVersion` soak vs `PAUSED` badge.
 - `iac-pr-risk-gate`: pre-flight gate for human and coding-agent PRs across Helm, Kustomize, YAML, and Terraform, formatted as a concise PR review comment.
 
-Separate live observed facts from hypothetical what-if assumptions when both appear in the prompt.
+Before writing the headline, blast radius or rollback, pair each claim with the fact that supports it: changed field and operation, target mode/class, sync scope, or live observation and time. A static `FAIL` blocks merge, not necessarily admission; `PASS` is not evidence of availability. Keep unverified runtime effects conditional.
+
+- KCC `forces-new`: an immutable edit can be rejected, not automatically applied as a replacement. `deletion-policy: abandon` governs deletion/prune of the KCC object, never update safety. A Git revert restores intent; verify sync, KCC conditions, live state and workload health before claiming recovery. Never promise no pod restarts.
+- A blocking PDB can stall voluntary evictions. A timeout or forced eviction needs evidence for that operation and strategy, not just the PDB.
+- Apply the configured ratio check fail-closed. If target mode/class is unknown, separate the static bound from Autopilot admission; ordinary Standard workloads do not inherit that rule. Do not predict exact adjustments or charges.
+- Service-only diff: describe selector and port mapping, not a live endpoint count. Existing Pods may match. Verify Ready backends, EndpointSlices and the target listener before claiming reachability.
 
 ## 5. Proactive PR Gate Commenting & Ledger Outcome
 

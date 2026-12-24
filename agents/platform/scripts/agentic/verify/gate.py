@@ -54,6 +54,13 @@ DEFAULT_PREFLIGHT_INVARIANTS: tuple[dict[str, Any], ...] = (
     {"type": "system_namespaces_excluded"},
     {"type": "pdb_allows_disruption"},
 )
+KCC_NETWORK_FIELDS = frozenset({"network", "subnetwork"})
+KCC_NETWORK_REASON = (
+    "A different VPC or subnet (ContainerCluster networkRef/subnetworkRef) requires a new cluster. "
+    "KCC can reject an immutable edit. If set, deletion-policy: abandon governs CR deletion only. "
+    "A Git revert restores intent; verify reconciliation, live networking and pod restarts."
+)
+KCC_NETWORK_IMPACT = "Replacement risk; KCC can reject the immutable network edit rather than recreate the cluster"
 MAX_REASONS_IN_SUMMARY = 20
 MAX_PREFLIGHT_MARKDOWN_CHARS = 60_000
 _TRUNCATION_NOTICE = (
@@ -85,6 +92,17 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
 
     disruption = str(rendered.get("disruption") or DISRUPTION_IN_PLACE)
     reasons: list[str] = []
+    # A PR may mix Terraform replacements, KCC deletes (field "*") and edits.
+    # The aggregate format and disruption alone do not identify an update.
+    if any(
+        isinstance(change, Mapping)
+        and change.get("source") == renderer.FORMAT_KCC
+        and change.get("disruption") == DISRUPTION_FORCES_NEW
+        and str(change.get("resource")).partition("/")[0] == renderer.KCC_CLUSTER_KIND
+        and str(change.get("field")).partition(".")[0] in KCC_NETWORK_FIELDS
+        for change in rendered.get("attribute_changes") or ()
+    ):
+        reasons.append(KCC_NETWORK_REASON)
     errors = [str(e) for e in (rendered.get("errors") or [])]
     reasons.extend(errors)
     oversized_files = {str(p) for p in (rendered.get("oversized_files") or ())}
@@ -406,6 +424,8 @@ def format_preflight_markdown(result: VerifyResult) -> str:
         decision_note = "held pending verification (fail-closed)"
 
     disruption_text = format_disruption(result.risk.disruption)
+    if result.risk.disruption == DISRUPTION_FORCES_NEW and KCC_NETWORK_REASON in result.risk.reasons:
+        disruption_text = KCC_NETWORK_IMPACT
     if result.risk.disruption and result.risk.disruption not in disruption_text:
         disruption_text = f"{disruption_text} (`{result.risk.disruption}`)"
     if result.verdict == VERDICT_FAIL and result.risk.disruption == DISRUPTION_IN_PLACE:

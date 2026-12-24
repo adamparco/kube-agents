@@ -43,7 +43,8 @@
 -   **No Topology in ComputeClass:** Set `topologySpreadConstraints` on the Pod,
     not the ComputeClass.
 -   **`whenUnsatisfiable`:** Karpenter's "any VM" doesn't match GKE's
-    `ScaleUpAnyway` (which picks E2). Use `DoNotScaleUp` and accept `Pending`.
+    `ScaleUpAnyway` (allows fallback but promises no specific VM). Use
+    `DoNotScaleUp` for strict requirements and accept possible `Pending`.
 
 ## Sharp Edge: translate Pod selectors to GKE-native labels
 

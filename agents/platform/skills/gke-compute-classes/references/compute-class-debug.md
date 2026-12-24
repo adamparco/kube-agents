@@ -62,8 +62,9 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
 
 -   **Symptom:** Requested specific nodes (e.g., `C3` or `N4`), but GKE
     provisions default `E2` nodes.
--   **Cause:** `whenUnsatisfiable: ScaleUpAnyway` provisions generic E2 nodes to
-    start the pod if preferred hardware fails.
+-   **Possible cause:** `whenUnsatisfiable: ScaleUpAnyway` permits a fallback
+    outside the priorities. Check the actual class and autoscaler events before
+    attributing an E2 allocation to this setting.
 -   **Fix:** Set `whenUnsatisfiable: DoNotScaleUp` to strictly enforce hardware
     list.
 
