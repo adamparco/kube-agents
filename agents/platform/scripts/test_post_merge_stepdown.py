@@ -673,7 +673,7 @@ class AutomergeMarkerAndValueSyncTest(unittest.TestCase):
             pms.is_automerge_marked({"labels": [ar.AUTOMERGE_LABEL]}),
         )
 
-    def test_step_down_reads_commit_status_on_gitlab_and_syncs_reverted(self):
+    def test_gitlab_step_down_opens_a_revert_without_reporting_it_merged(self):
         sha = "c" * 40
         calls = []
 
@@ -706,8 +706,8 @@ class AutomergeMarkerAndValueSyncTest(unittest.TestCase):
                 return {"comment": {"url": "https://gitlab.com/acme/infra/-/merge_requests/5#note_1"}}
             raise AssertionError(f"unexpected {verb}")
 
-        synced = []
-        with unittest.mock.patch.object(pms, "_sync_reverted_outcome", side_effect=lambda *a: synced.append(a) or True):
+        opener = FakeOpen()
+        with unittest.mock.patch("post_merge_check.sync_value_pr_state") as sync:
             res = pms.step_down(
                 "https://gitlab.com/acme/infra",
                 5,
@@ -716,12 +716,12 @@ class AutomergeMarkerAndValueSyncTest(unittest.TestCase):
                 pms.STILL_BROKEN,
                 automerge="off",
                 forge=gitlab_forge,
-                open_proposal=FakeOpen(),
+                open_proposal=opener,
             )
         self.assertEqual("stepped-down", res["action"])
         self.assertIn(("commit-status-get", {"revision": sha, "context": pms.AUTOMERGE_STATUS_CONTEXT}), calls)
-        self.assertEqual(1, len(synced))
-        self.assertEqual(("https://gitlab.com/acme/infra", 5), synced[0][:2])
+        self.assertEqual([branch for branch, _, _ in opener.opened], ["platform-agent/revert-5"])
+        sync.assert_not_called()
 
 
 if __name__ == "__main__":
