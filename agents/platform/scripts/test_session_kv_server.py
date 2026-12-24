@@ -14,6 +14,7 @@ import time
 import unicodedata
 import subprocess
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import MagicMock, call, patch
@@ -14924,6 +14925,72 @@ class TestBoardAction(unittest.TestCase):
         self.card("t_old", "archived")
         results = self.act("drop", ["t_old", "t_nope"]).json()["results"]
         self.assertEqual(results, [{"id": "t_old", "outcome": "gone"}, {"id": "t_nope", "outcome": "gone"}])
+
+    def _refused_review_group(self):
+        import github_scan_gate as gate
+
+        pr = gate.forge.PullRequest(number=304, head_ref="feature", author="alice", head_sha="a" * 40)
+        card = gate._pr_risk_gate_card("acme/infra", pr)
+        tasks = []
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.executescript("""
+                ALTER TABLE tasks ADD COLUMN idempotency_key TEXT;
+                ALTER TABLE tasks ADD COLUMN assignee TEXT;
+                ALTER TABLE tasks ADD COLUMN body TEXT;
+                ALTER TABLE tasks ADD COLUMN block_kind TEXT;
+                ALTER TABLE task_events ADD COLUMN payload TEXT;
+            """)
+            conn.execute(session_kv_server.KANBAN_TASK_ORIGINS_SCHEMA)
+            for tid, suffix in (("original", ""), ("retry", gate.PR_RISK_GATE_RETRY_SUFFIX)):
+                conn.execute("INSERT INTO tasks (id,title,status,assignee,body,idempotency_key,block_kind) "
+                             "VALUES (?,?,'blocked','platform',?,?,'capacity')",
+                             (tid, card.title, card.body, card.idempotency_key + suffix))
+                conn.execute("INSERT INTO kanban_task_origins (task_id,origin) VALUES (?,?)", (tid, card.origin))
+                payload = {"kind": "capacity", "source_status": "ready", "reason":
+                           "capacity: the card waited 604 s for a worker slot against the 600 s bound; no slot."}
+                conn.execute("INSERT INTO task_events (task_id,kind,payload) VALUES (?,'blocked',?)",
+                             (tid, json.dumps(payload)))
+                tasks.append({"task_id": tid, "title": card.title, "age_hours": 1, "person": False})
+        _, rows, _ = session_kv_server.kanban_board_health.stuck_rows(tasks)
+        row, = rows
+        self.assertEqual(["original", "retry"], row["tasks"])
+        return row["tasks"]
+
+    def test_grouped_retry_only_unblocks_latest_scheduled_review_attempt(self):
+        ids = self._refused_review_group()
+        self.assertEqual(200, self.act("retry", ids).status_code)
+        self.assertEqual([("unblock", "retry")], self.calls)
+        self.assertEqual(("blocked", "ready"), (self.status("original"), self.status("retry")))
+        # The same stale button, in reverse order, cannot revive the older attempt either.
+        self.act("retry", ids[::-1])
+        self.assertEqual([("unblock", "retry")], self.calls)
+
+    def test_grouped_retry_keeps_an_active_original_and_unrelated_cards(self):
+        ids = self._refused_review_group()
+        self.card("other", "blocked")
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.execute("UPDATE tasks SET status='running' WHERE id='original'")
+        self.act("retry", ids[::-1] + ["other"])
+        self.assertEqual([("unblock", "other")], self.calls)
+
+    def test_grouped_retry_requires_the_same_full_review_head(self):
+        ids = self._refused_review_group()
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.execute("UPDATE tasks SET body=replace(body, ?, ?) WHERE id='retry'", ("a" * 40, "a" * 12 + "b" * 28))
+        self.act("retry", ids)
+        self.assertEqual([("unblock", "original"), ("unblock", "retry")], self.calls)
+
+    def test_grouped_drop_still_archives_both_scheduled_attempts(self):
+        ids = self._refused_review_group()
+        self.act("drop", ids)
+        self.assertEqual([("archive", "original"), ("archive", "retry")], self.calls)
+
+    def test_grouped_retry_does_not_coalesce_unrelated_or_unstamped_cards(self):
+        ids = self._refused_review_group()
+        with closing(sqlite3.connect(self.board)) as conn, conn:
+            conn.execute("UPDATE kanban_task_origins SET origin = 'chat' WHERE task_id = 'retry'")
+        self.act("retry", ids)
+        self.assertEqual([("unblock", "original"), ("unblock", "retry")], self.calls)
 
     def test_a_row_of_several_cards_acts_on_each(self):
         self.card("t_a", "blocked")
