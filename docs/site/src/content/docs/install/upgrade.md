@@ -62,8 +62,10 @@ Skip this procedure if the chart reconciles normally. `upgrade.sh` never runs th
 
 Pause automatic sync, including any parent application, and wait for active syncs to finish.
 Keep Terraform and policy edits on hold. Confirm the target revision and save the previous Git
-revision for rollback. Let GitOps sync the target chart's eight empty shard ConfigMaps first
-if they aren't present. Don't change field ownership or force a sync.
+revision for rollback. Check that the target operator image is from release 0.64.0 or later:
+`operator.image.tag` can pin an older operator even on a new chart. Let GitOps sync the target
+chart's eight empty shard ConfigMaps first if they aren't present. Don't change field ownership
+or force a sync.
 
 From a release bundle containing the helper, use Python 3 with PyYAML, `kubectl` and Helm.
 Set `CONTEXT` and `NAMESPACE` explicitly. Use the pinned target chart archive (`CHART`),
@@ -83,15 +85,29 @@ preview_minter
 ```
 
 The helper requires a settled rolling Deployment with at least two replicas. The release,
-ServiceAccount, image repository and policy mount must match the target. Each file on a
-[policy shard](/deploy/token-minter/#single-organization-scoping-boundary) must already exist
-byte-for-byte on the base ConfigMap. ConfigMaps and Deployments can't be locked together.
-Keep writers paused through the rollout. If a check fails, inspect the difference before retrying.
+ServiceAccount, image repository and policy mount must match the target. All eight hashed
+[policy shards](/deploy/token-minter/#single-organization-scoping-boundary) must be empty.
+Even identical copies can keep a revoked policy active if an older operator updates only shard 0.
+If a shard contains data, stop for a policy review. Don't clear it to pass the check.
 
-After approval, run `preview_minter --apply`. It repeats the dry run, checks the ConfigMap
-versions again and replaces only the tested volume on the same Deployment UID and resource
-version. Wait for `kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/github-token-minter`
-to succeed, then sync the pinned revision and resume reconciliation.
+Review the dry run and approve its printed preview ID. It binds the context, namespace, exact
+render and patch to the UIDs and resource versions of the Deployment and all nine ConfigMaps.
+Run `preview_minter --apply "$PREVIEW_ID"` with that approved ID. Any mismatch requires a new
+preview and approval. The helper repeats the dry run, rechecks the maps and replaces only
+the tested volume. ConfigMaps and Deployments can't be locked together.
+
+Keep policy writes paused. Wait for the minter rollout, manually sync the pinned revision,
+then check both rollouts and the running operator image against the approved release:
+
+```bash
+kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status deployment/github-token-minter
+kubectl --context "$CONTEXT" -n "$NAMESPACE" rollout status "deployment/$RELEASE-controller-manager"
+kubectl --context "$CONTEXT" -n "$NAMESPACE" get "deployment/$RELEASE-controller-manager" \
+  -o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].image}{"\\n"}'
+```
+
+Resume automatic sync and policy writes only after the shard-aware operator has rolled out
+and reconciled the policies. If you can't verify that, keep writes paused.
 
 To roll back, keep sync paused and verify shard 0 still holds every required policy.
 Restore the previous Git revision and reconcile it. If the reverse change hits the same conflict,
