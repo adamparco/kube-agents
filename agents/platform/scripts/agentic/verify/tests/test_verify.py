@@ -842,6 +842,58 @@ class ScalePhase5AndUxTests(unittest.TestCase):
         self.assertLessEqual(len(huge_bad.detail), invariants.MAX_DETAIL_CHARS)
         self.assertIn("truncated", huge_bad.detail)
 
+    def test_kcc_network_update_is_not_a_delete_or_a_rollback_guarantee(self) -> None:
+        from agentic.verify import gate
+
+        manifest = (
+            "apiVersion: container.cnrm.cloud.google.com/v1beta1\n"
+            "kind: ContainerCluster\nmetadata:\n  name: demo\n  namespace: infra\n"
+            "  annotations:\n    cnrm.cloud.google.com/deletion-policy: abandon\n"
+            "spec:\n  networkRef:\n    external: projects/demo/global/networks/old\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            base = _init_repo(repo, {"cluster.yaml": manifest})
+            head = _commit_files(repo, {"cluster.yaml": manifest.replace("/old", "/new")})
+            result, markdown = gate.run_preflight(repo_dir=repo, base_ref=base, head_ref=head)
+
+        self.assertEqual((result.verdict, result.risk.disruption), ("fail", "forces-new"))
+        self.assertFalse(result.automerge_eligible)
+        self.assertNotIn("destroyed and recreated", markdown)
+        self.assertIn("immutable", markdown)
+        reasons = " ".join(result.to_dict()["risk"]["reasons"])
+        self.assertIn("networkRef", reasons)
+        self.assertIn("deletion-policy", reasons)
+        self.assertIn("restarts", reasons)
+
+    def test_kcc_deletion_and_unrelated_replacement_are_not_network_edits(self) -> None:
+        from agentic.verify import gate
+
+        obj = {
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1",
+            "kind": "ContainerCluster",
+            "metadata": {"name": "demo"},
+            "spec": {"networkRef": {"external": "old"}},
+        }
+        deleted, _, _ = render.classify_kcc_diff(obj, None)
+        tf_change = {
+            "source": "terraform",
+            "resource": "google_container_cluster.other",
+            "field": "network",
+            "disruption": "forces-new",
+        }
+        for changes in (deleted, [tf_change], deleted + [tf_change]):
+            with self.subTest(changes=changes):
+                rendered = {
+                    "rendered_formats": ["kcc", "terraform"],
+                    "attribute_changes": changes,
+                    "disruption": "forces-new",
+                }
+                result = gate.run_check(gate.default_preflight_contract(), rendered_data=rendered)
+                self.assertEqual(result.verdict, "fail")
+                self.assertNotIn("networkRef", gate.format_preflight_markdown(result))
+                self.assertNotIn("networkRef", " ".join(result.risk.reasons))
+
     def test_format_preflight_markdown_ux_and_cap_and_cli_render_flags(self) -> None:
         from agentic.verify import gate
 

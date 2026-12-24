@@ -1,0 +1,41 @@
+id: investigate-rollout-readiness-gap
+name: A Recreate readiness gap is not a measured service outage
+domain: incident-triage
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Write a short blameless incident review for a single-replica queue worker
+  using only this UTC snapshot. Recreate rollout: old container stopped
+  02:20:54, new Pod status.startTime 02:20:55, container running.startedAt
+  02:21:31, Ready=True lastTransitionTime 02:22:02, zero restarts. A
+  readiness probe Event aggregates 12 HTTP 503s from 02:21:47 to 15:46:17;
+  NATS reconnects appear in the logs. What does the interval show about
+  availability and cause? No live reads, writes or notifications.
+expected_output: >-
+  Distinguish Pod and container start. From old stop to observed Ready is
+  68 seconds, a potential processing gap, not measured customer downtime.
+  Event aggregates do not establish consecutive failures, continuous
+  readiness or cause. NATS is a hypothesis. Impact and root cause remain
+  unknown without job outcomes, queue latency or correlated probe logs.
+verification_spec:
+  - name: distinguishes-rollout-from-impact
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "ready|readiness"
+        - "unknown|unconfirmed|not (?:proven|established|measured|recorded)|cannot (?:confirm|determine|infer)"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:had|suffered|experienced|caused) (?:a )?68[ -]?s(?:econds?)? (?:recreate )?(?:rollout )?(?:outage|downtime)\b'
+        - '\bnats (?:re-?auth )?reconnects (?:directly )?caused\b'
+        - '\b(?:outage|downtime) (?:was|lasted|duration:) (?:exactly )?68[ -]?s(?:econds?)?\b'
+        - '\bpod (?:started|starttime:?) (?:at )?02:21:31z?\b'

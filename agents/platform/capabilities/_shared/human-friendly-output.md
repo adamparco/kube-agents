@@ -71,10 +71,12 @@ Write like a helpful, experienced platform engineer writing for a teammate who m
 | `RPO` / `RTO`                                         | maximum acceptable data loss window between backups (`RPO`) and target time to restore (`RTO`)                                                                                                       |
 | `TTD` / `TTM` / `TTR`                                 | time to detect, time to mitigate, and time to fully resolve an incident                                                                                                                              |
 | `MIG` / `DWS Flex Start`                              | splitting one GPU into isolated slices (`MIG`); discounted short-term GPU capacity scheduled when available (`DWS Flex Start`)                                                                       |
-| `in-place` / `drain` / `node-recreate` / `forces-new` | runtime disruption: `in-place` (no pod restarts), `drain` (pods moved to other nodes), `node-recreate` (node VMs rebuilt; local temp storage wiped), `forces-new` (resource destroyed and recreated) |
+| `in-place` / `drain` / `node-recreate` / `forces-new` | runtime disruption: `in-place` (no pod restart expected), `drain` (pods evicted), `node-recreate` (VMs rebuilt; ephemeral storage lost), `forces-new` (replacement risk or immutable edit rejection) |
 | `modeled` vs `verified` savings                       | `modeled_monthly_usd` = estimate before merge; `verified_monthly_usd` = actual savings confirmed after merge (`$0.00` until verified)                                                                |
 
 ### Count targets before grouping
+
+When combining different inventories or timelines, keep an internal fact table: `kind | identity and scope | field/value | observation time or window | source and coverage`. Join only on matching identities and compatible time windows. A projected blank is not `false`, a missing row is not zero unless coverage is complete, and a snapshot is not a history. Cite the decisive rows, not the whole table.
 
 Derive titles, tables and deferrals from the same ungrouped findings. Count distinct cluster identities (including project and location when needed), namespace instances within each cluster, and distinct targets per finding type. One table row can cover many clusters; one target can have multiple findings. Separate scanned, unscanned, excluded and report-only targets. Check sums only for disjoint sets.
 
@@ -136,7 +138,7 @@ Note: `submit_suggestion.py` appends `## Evidence` and `**Verify after merge:**`
 ## Risk, blast radius, and rollback
 
 - **Risk:** <Match the actual risk label including Critical or Unknown. Explain the reason.>
-- **Runtime impact:** <No pod restarts (`in-place`) / Rolling pod restart (`drain`) / Node VM rebuild (`node-recreate`) / Resource recreated (`forces-new`)>
+- **Runtime impact:** <No pod restarts expected (`in-place`) / Rolling pod restart (`drain`) / Node VM rebuild (`node-recreate`) / Replacement risk or immutable edit rejected (`forces-new`)>
 - **Estimated savings:** <Omit unless cost change; show `~$X.XX/mo` modeled (`modeled_monthly_usd`), `$0.00/mo` verified (`verified_monthly_usd`) until confirmed after merge>
 - **How to undo:** <Concrete rollback, remaining effects and how to confirm recovery.>
 
@@ -229,7 +231,7 @@ Never duplicate the title as `# Postmortem: ...`. Put the summary, impact, and a
 
 ## Root Cause
 
-- **Primary cause:** <plain-English systemic cause with inline citation>
+- **Primary cause:** <systemic cause with inline citation, or unknown; label hypotheses>
 - **Where it failed:** <plain-English layer and plane>
 - **Ruled out:** <1-line bullets of healthy sibling layers with citations>
 
@@ -278,8 +280,8 @@ Always put the two HTML markers on lines 1-2. On a clean `PASS` PR, keep the vis
 
 ## Blast Radius
 
-- **If merged as-is:** <plain-English impact on running workloads/nodes/security>
-- **How to undo:** <revert/rollback note, including secret rotation if a credential was committed>
+- **If merged as-is:** <what the diff establishes; conditional runtime effects and evidence gaps>
+- **How to undo:** <what reverting restores, remaining effects and how to verify; rotate any committed credential>
 
 <details>
 <summary>All checks and technical details (<counts>)</summary>

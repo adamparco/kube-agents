@@ -9,7 +9,8 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
    - Any non-excluded namespace containing a `StatefulSet` or a bound `PVC` is a stateful namespace requiring coverage (unless exempted in `.kube-agents/intent.yaml`).
 2. **Backup for GKE** (via `agentic.fleet_query gcp` or workspace fixtures):
    - Verify `addonsConfig.gkeBackupAgentConfig.enabled` on the cluster (via projected `gcloud container clusters list` / `describe`).
-   - List plans and recent backups:
+   - A blank projected `enabled` value means not reported, not necessarily `false` or a missing `gkeBackupAgentConfig`. Check the complete parent object before claiming omission. If asked just about agent status, stop there; no schedule, successful backup or restore follows from that flag.
+   - For coverage, list plans and recent backups:
      ```bash
      python3 -m agentic.fleet_query gcp \
        --path gkebackup.googleapis.com/v1/projects/<project>/locations/-/backupPlans \

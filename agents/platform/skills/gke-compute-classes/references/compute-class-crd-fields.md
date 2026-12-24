@@ -144,7 +144,11 @@ priorities:
 
 ## `whenUnsatisfiable`
 
--   `DoNotScaleUp` (Default): Pods stay `Pending`. Best for specific hardware
-    needs.
--   `ScaleUpAnyway`: Provisions **E2** nodes on Standard with node pool
-    auto-creation. Avoid for specialized workloads.
+-   `DoNotScaleUp`: After the listed priorities are exhausted, GKE does not
+    scale up outside the list. Unschedulable Pods can remain `Pending`.
+-   `ScaleUpAnyway`: GKE may try a fallback outside the list, such as E2 on
+    Standard with auto-creation. This is not a reservation. Pod constraints,
+    quota and availability can still prevent provisioning. Do not promise a
+    particular machine family, purchase model or successful scheduling.
+-   If omitted, check the version: `DoNotScaleUp` is the default from GKE
+    1.33; earlier versions default to `ScaleUpAnyway`.

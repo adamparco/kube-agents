@@ -58,6 +58,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
      ```
      Pass `--auth-mode adc` only when running outside a credential broker with explicit operator approval/harness configuration.
    - **Cluster-level GKE facts note**: The `container.googleapis.com` cluster list and get routes in `agentic.fleet_query gcp` are projected to `{name, location, status, id}`. When evaluating blueprint fields such as `releaseChannel.channel`, `autopilot.enabled`, `addonsConfig`, `networkConfig`, `shieldedNodes`, or `resourceLabels`, collect compact projected JSON via `gcloud container clusters list --project=<project> --format="json(name,location,releaseChannel.channel,autopilot.enabled,addonsConfig,networkConfig,shieldedNodes,resourceLabels)"` instead.
+   - For Backup for GKE, count explicit `enabled: true` separately from `false` and blank projections. A blank value does not establish that the parent object is missing. Agent enablement is not backup coverage.
    - When evaluating offline workspace fixtures or JSON snapshots, read those files directly, note that evidence came from workspace files rather than live clusters, and check `.kube-agents/` overlays in the same workspace.
 
 3. **Evaluate deterministically**.

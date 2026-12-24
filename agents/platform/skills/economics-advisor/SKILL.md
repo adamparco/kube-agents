@@ -227,9 +227,7 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
      "status": "proposed",
      "scope": { "clusters": [], "namespaces": [], "repo": "" },
      "receipt_bundles": [],
-     "command_receipts": [
-       { "command": "fleet_query price", "exit_code": 0 }
-     ],
+     "command_receipts": [{ "command": "fleet_query price", "exit_code": 0 }],
      "evidence_refs": [],
      "pr": { "state": "none", "risk_level": "low" },
      "impact": {
@@ -262,6 +260,10 @@ requested file writes complete.
 2. **Collect read-only evidence.** Batch independent cluster, telemetry, and
    inventory reads (`gcloud` with projected `--format`, `fleet_query k8s`,
    `fleet_query gcp`). Treat missing telemetry as `unknown`, never zero.
+   For accelerators, count distinct pool definitions, VM instances and
+   reservations separately using each inventory's scope, filters and timestamp.
+   A current pool scan alone identifies configured candidates, not project VM
+   totals, reservations, historical utilization or spend.
 3. **Compute via tools and apply guards.** Run **one** combined
    `agentic.fleet_query analyze` call for percentiles, peaks, headroom, ratios,
    days-to-expiry, UTC timestamp (when recording to the ledger), and unit
