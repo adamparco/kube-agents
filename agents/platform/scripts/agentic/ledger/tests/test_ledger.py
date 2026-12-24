@@ -1126,6 +1126,85 @@ class ServerAndCLITests(unittest.TestCase):
                 httpd.server_close()
                 thread.join(timeout=5)
 
+    def test_fleet_query_summary_to_ledger_without_transcribing_output(self) -> None:
+        from agentic.fleet_query import query_k8s
+
+        raw = b'{"items":[{"metadata":{"name":"not-in-the-ledger"}}]}\n'
+        result = query_k8s(resource="pods", contexts=["ctx-private"], summary=True,
+                           runner=lambda *_: (0, raw, b"private-stderr", 3))
+        self.assertIn("receipt_bundle", result)
+        bundle = result["receipt_bundle"]
+        outcome = make_outcome("fleet-cli", status="clean", receipts=[{"command": "unsupported", "exit_code": 0}])
+        outcome["receipt_bundles"] = [bundle]
+        for action in ("inserted", "unchanged"):
+            out = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(outcome))), redirect_stdout(out):
+                self.assertEqual(main(["record", "--db", str(self.db_path), "--input", "-"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["action"], action)
+        with closing(OutcomeStore(self.db_path)) as store:
+            packet = build_evidence_packet(store.get_run("fleet-cli"))
+        self.assertTrue(verify_packet(packet))
+        legacy, live = packet["command_receipts"]
+        self.assertEqual((legacy["stdout_sha256"], legacy["timestamp"]), ("", ""))
+        self.assertEqual(live["stdout_sha256"], schema.sha256_hex(raw.decode()))
+        self.assertEqual(live["timestamp"], bundle["receipts"][0]["timestamp"])
+        self.assertEqual(packet["receipt_coverage"], {
+            "receipts_total": 2, "receipts_with_sha256": 1,
+            "receipts_with_timestamp": 1, "receipts_with_excerpt": 0,
+        })
+        for marker in ("private-stderr", "not-in-the-ledger", "ctx-private", "bundle_sha256"):
+            self.assertNotIn(marker, json.dumps(packet))
+
+    def test_receipt_bundle_copy_errors_are_gaps_not_output_or_authority(self) -> None:
+        from agentic.fleet_query import query_k8s
+
+        query = query_k8s(resource="pods", contexts=["ctx"], summary=True,
+                          runner=lambda *_: (0, b'{"items":[]}', b"", 1))
+        self.assertIn("receipt_bundle", query)
+        bundle = query["receipt_bundle"]
+        changed = dict(bundle, receipts=[dict(bundle["receipts"][0], stdout_sha256="a" * 64)])
+        outcome = make_outcome("untrusted", status="clean")
+        outcome.pop("command_receipts")
+        with closing(OutcomeStore(self.db_path)) as store:
+            bad = dict(outcome, receipt_bundles=[changed, query["receipt_summary"]])
+            result = store.record(bad, untrusted=True)["record"]
+            self.assertEqual(result["command_receipts"], [])
+            self.assertIn("2 invalid", str(result["evidence_refs"]))
+            good = dict(outcome, receipt_bundles=[bundle])
+            with self.assertRaisesRegex(ValidationError, "command_receipts"):
+                store.record(good, untrusted=True)
+            with self.assertRaises(ValidationError):
+                store.record(dict(good, run_id="forged", status="verified"), untrusted=True)
+            good["run_id"] = "new"
+            self.assertEqual(store.record(good, untrusted=True)["action"], "inserted")
+            self.assertEqual(store.record(good, untrusted=True)["action"], "unchanged")
+
+    def test_omitted_evidence_refs_survive_a_gap_on_replay(self) -> None:
+        record = make_outcome("keep-refs", evidence_refs=["issue-1"])
+        with closing(OutcomeStore(self.db_path)) as store:
+            store.record(record, untrusted=True)
+            record.pop("evidence_refs")
+            record["receipt_bundles"] = [{}]
+            replay = store.record(record, untrusted=True)["record"]
+            self.assertIn("issue-1", replay["evidence_refs"])
+            self.assertEqual(store.record(record, untrusted=True)["action"], "unchanged")
+
+    def test_even_a_recomputed_checksum_cannot_relay_extra_fields_or_malformed_rows(self) -> None:
+        row = {"command": "Fleet Query: kubectl (arguments withheld)", "exit_code": 0,
+               "stdout_sha256": "f" * 64, "timestamp": "2026-12-24T11:00:00Z"}
+        cases = [dict(row, command="private-arguments"), dict(row, excerpt="private-output"),
+                 dict(row, exit_code=False), dict(row, exit_code=124), dict(row, timestamp="yesterday"),
+                 dict(row, stdout_sha256="missing"), dict(row, stdout_sha256="f" * 63)]
+        bundles = []
+        for rows in [[case] for case in cases] + [[row] * 9]:
+            body = {"receipts": rows, "omitted": 0}
+            bundles.append(dict(body, bundle_sha256=schema.sha256_hex(schema.canonical_json(body))))
+        with closing(OutcomeStore(self.db_path)) as store:
+            record = store.record(dict(make_outcome("invalid"), receipt_bundles=bundles), untrusted=True)["record"]
+        self.assertEqual(record["command_receipts"], [])
+        self.assertIn("8 invalid", str(record["evidence_refs"]))
+        self.assertNotIn("private-", json.dumps(record))
+
     def test_cli_subcommands(self) -> None:
         rec_file = Path(self.tmp.name) / "in.json"
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

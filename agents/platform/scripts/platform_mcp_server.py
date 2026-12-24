@@ -18,6 +18,7 @@ from mcp.server import MCPServer
 import sandbox_exec
 import first_run_report
 import cron_runs
+from agentic.receipts import expand_receipt_bundles
 from agent_common_server import _run_env
 from untrusted_text import strip_unsafe
 from chat_platforms import HOME_CHANNEL_ENV_SUFFIX, enabled_chat_platforms
@@ -36,6 +37,8 @@ from gke_endpoint import dns_endpoint_args
 from profile_scaffold import profiles_base
 import fleet_scope_targets
 
+OUTCOME_MAX_BODY_BYTES = 256 * 1024
+OUTCOME_TOO_LARGE = f"ERROR: outcome payload exceeds maximum size of {OUTCOME_MAX_BODY_BYTES} bytes."
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
 # The image's masking wrapper the session store's server runs under, as the
 # entrypoint runs it; its log, appended to as before.
@@ -1655,7 +1658,6 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
 
 
 OUTCOME_SUBJECT = "the value ledger"
-OUTCOME_MAX_BODY_BYTES = 256 * 1024
 
 
 @mcp.tool()
@@ -1680,7 +1682,12 @@ def record_outcome(outcome: dict) -> str:
             `cluster_count` int, `cohort` str, and `clusters_truncated` bool;
             `scope.clusters` is capped at 1000 items, so for larger fleet rollups
             record `cluster_count`, set `clusters_truncated: true`, and pass a
-            bounded sample), `command_receipts` (list of `{command, exit_code}`),
+            bounded sample), `receipt_bundles` (list of up to 32 intact Fleet
+            Query `receipt_bundle` objects from this run, including summaries;
+            copy unchanged, never use a summary or file hash for stdout),
+            `command_receipts` (other reads only: `{command, exit_code}` plus
+            `timestamp` and `stdout_sha256` only when captured at execution;
+            omit raw output, credentials and excerpts),
             `evidence_refs`, `finding_ids`, `token_usage` (`{input_tokens,
             output_tokens, model, cost_usd}`; leave `cost_usd` unset or `0.0`
             when actual turn spend is unknown rather than guessing, so unattributed
@@ -1703,9 +1710,16 @@ def record_outcome(outcome: dict) -> str:
     except (TypeError, ValueError, OverflowError) as exc:
         return f"ERROR: outcome payload is not valid strict JSON: {exc}"
     if len(encoded) > OUTCOME_MAX_BODY_BYTES:
-        return f"ERROR: outcome payload exceeds maximum size of {OUTCOME_MAX_BODY_BYTES} bytes."
+        return OUTCOME_TOO_LARGE
     try:
-        return json.dumps(_findings_request("POST", "/v1/value/runs", outcome), indent=2, allow_nan=False)
+        expanded = expand_receipt_bundles(outcome)
+        # Invalid bundles are replaced with a gap note, which can be larger.
+        if expanded is not outcome and len(json.dumps(expanded, allow_nan=False).encode()) > OUTCOME_MAX_BODY_BYTES:
+            return OUTCOME_TOO_LARGE
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+    try:
+        return json.dumps(_findings_request("POST", "/v1/value/runs", expanded), indent=2, allow_nan=False)
     except Exception as exc:
         return _loopback_error(exc, OUTCOME_SUBJECT)
 

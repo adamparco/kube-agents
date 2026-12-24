@@ -59,6 +59,20 @@ class CommandReceipt:
     exit_code: int
     stdout_sha256: str
     duration_ms: int
+    timestamp: str = ""
+
+    @classmethod
+    def capture(
+        cls, *, command: str, exit_code: int, output: bytes | None, duration_ms: int
+    ) -> CommandReceipt:
+        """Stamp a live read, never a cache load or a rendered summary.
+
+        A failed runner can return a timeout prefix, a broker-cut payload or
+        a synthetic empty buffer on launch failure. None proves complete output.
+        """
+        stamp = utc_now_iso()
+        digest = sha256_hex(output) if exit_code == EXIT_OK and output is not None else ""
+        return cls(command, exit_code, digest, duration_ms, stamp)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +80,7 @@ class CommandReceipt:
             "exit_code": self.exit_code,
             "stdout_sha256": self.stdout_sha256,
             "duration_ms": self.duration_ms,
+            "timestamp": self.timestamp,
         }
 
 

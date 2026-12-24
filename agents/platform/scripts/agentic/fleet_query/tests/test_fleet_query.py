@@ -145,6 +145,7 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(["ctx-1"], [t.context for t in targets])
         self.assertEqual(["ctx-2"], excluded)
         self.assertEqual(1, len(receipts))
+        self.assertTrue(receipts[0].to_dict().get("timestamp"))
 
         gc_inc, gc_exc, gc_rec = discovery.discover_gcloud_clusters(
             project="demo-proj", exclude=["c2"], runner=runner
@@ -155,6 +156,58 @@ class DiscoveryTest(unittest.TestCase):
 
 
 class K8sQueryTest(unittest.TestCase):
+    def test_receipt_covers_full_stdout_at_execution_and_survives_cache(self):
+        raw = b'{"items":[{"metadata":{"name":"one"}},{"metadata":{"name":"two"}}]}\n'
+        stamp = "2026-12-24T12:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            args = dict(resource="pods", contexts=["ctx"], limit=1, cache_dir=tmp,
+                        runner=lambda *_: (0, raw, b"diagnostic", 3))
+            with mock.patch("agentic.fleet_query.utc_now_iso", return_value=stamp):
+                live = query_k8s(**args)
+            cached = query_k8s(**args)
+        self.assertTrue(cached["aggregates"]["cache_hit"])
+        self.assertEqual(live["receipts"], cached["receipts"])
+        receipt, = live["receipts"]
+        self.assertEqual(receipt.get("timestamp"), stamp)
+        self.assertEqual(receipt["stdout_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertNotIn("diagnostic", json.dumps(receipt))
+        self.assertEqual(cached["receipt_bundle"]["receipts"], [])
+        self.assertEqual(cached["receipt_bundle"]["omitted"], 1)
+
+    def test_summary_includes_only_bounded_ledger_metadata(self):
+        raw = b'{"items":[{"metadata":{"name":"private-output"}}]}'
+        result = query_k8s(resource="pods", contexts=[f"private-context-{i}" for i in range(12)],
+                           summary=True, runner=lambda *_: (0, raw, b"private-error", 2))
+        self.assertNotIn("receipts", result)
+        self.assertIn("receipt_bundle", result)
+        bundle = result["receipt_bundle"]
+        self.assertNotIn("private-", json.dumps(bundle))
+        self.assertEqual(len(bundle["receipts"]), 8)
+        self.assertEqual(bundle["omitted"], 4)
+        for row in bundle["receipts"]:
+            self.assertEqual(set(row), {"command", "exit_code", "timestamp", "stdout_sha256"})
+            self.assertEqual(row["stdout_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertNotEqual(row["stdout_sha256"], bundle["bundle_sha256"])
+
+    def test_malformed_or_policy_refused_page_never_has_a_digest(self):
+        for body in (b'{"items":[', b'{"kind":"SecretList"}', b'{"items":[{"kind":"Secret"}]}'):
+            with self.subTest(body=body):
+                result = query_k8s(resource="pods", contexts=["ctx"], runner=lambda *_: (0, body, b"", 1))
+                self.assertEqual(result["clusters_failed"], 1)
+                receipt, = result["receipt_bundle"]["receipts"]
+                self.assertEqual(receipt["stdout_sha256"], "")
+                self.assertEqual(receipt["timestamp"], result["receipts"][0]["timestamp"])
+
+    def test_incomplete_stdout_never_gets_an_output_digest(self):
+        for code, partial in ((124, b"timeout prefix"), (74, b"broker prefix"), (1, b"")):
+            with self.subTest(code=code):
+                result = query_k8s(resource="pods", contexts=["ctx"], max_retries=0,
+                                   runner=lambda *_: (code, partial, b"failed", 1))
+                receipt, = result["receipts"]
+                self.assertEqual(receipt["exit_code"], code)
+                self.assertEqual(receipt["stdout_sha256"], "")
+                self.assertRegex(receipt["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
     def test_pagination_projection_filtering_and_grouping(self):
         calls: list[list[str]] = []
 
@@ -411,6 +464,7 @@ class GcpQueryTest(unittest.TestCase):
             )
             self.assertEqual("demo-proj", seen_headers["x-goog-user-project"])
             self.assertIn("fields=", seen_urls[0])
+            self.assertTrue(res["receipt"].get("timestamp"))
             self.assertEqual({"clusters": [{"name": "c1", "location": "us-central1", "status": "RUNNING", "id": "1"}]}, res["data"])
             serialized = json.dumps(res)
             self.assertNotIn(sentinel_tok, serialized)
@@ -436,6 +490,10 @@ class GcpQueryTest(unittest.TestCase):
         )
         self.assertEqual(200, res["status_code"])
         self.assertEqual("broker", res["auth_mode"])
+        self.assertIn("receipt_bundle", res)
+        self.assertNotIn("googleapis", json.dumps(res["receipt_bundle"]))
+        self.assertEqual(res["receipt_bundle"]["receipts"][0]["stdout_sha256"],
+                         hashlib.sha256(b'{"entries":[]}').hexdigest())
         self.assertEqual(1, len(posted))
         self.assertEqual({"entries": []}, res["data"])
 
@@ -451,6 +509,15 @@ class GcpQueryTest(unittest.TestCase):
                 broker_session_factory=FakeBroker,
             )
             self.assertEqual(200, res_file["status_code"])
+
+    def test_partial_http_response_has_no_digest(self):
+        response = SimpleNamespace(status_code=206, content=b"partial")
+        result = query_gcp(
+            path="logging.googleapis.com/v2/projects/demo-proj/sinks",
+            auth_mode="broker", environ={gcp.BROKER_URL_ENV: "http://127.0.0.1:8080"},
+            broker_session_factory=lambda: SimpleNamespace(get=lambda url, timeout: response),
+        )
+        self.assertEqual(result["receipt"]["stdout_sha256"], "")
 
     def test_new_metadata_get_routes_allowed(self):
         for path, expected_rule in (
@@ -609,6 +676,11 @@ class KnowledgeTest(unittest.TestCase):
             )
             b_res = query_knowledge(kind="bulletin", input_file=str(rss), query="CVE-2026-12345")
             self.assertEqual(1, b_res["count"])
+            self.assertTrue(b_res["receipts"][0].get("timestamp"))
+            # Don't import the digest of an arbitrary caller-written input as live evidence.
+            self.assertIn("receipt_bundle", b_res)
+            self.assertEqual(b_res["receipt_bundle"]["receipts"], [])
+            self.assertEqual(b_res["receipt_bundle"]["omitted"], 1)
             self.assertEqual(["CVE-2026-12345"], b_res["items"][0]["cves"])
 
             vex = tmp_path / "v.json"

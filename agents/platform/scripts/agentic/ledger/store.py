@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..receipts import expand_receipt_bundles
 from . import evidence, proposals, schema
 
 SQLITE_BUSY_TIMEOUT_MS = 5000
@@ -1165,6 +1166,12 @@ class OutcomeStore:
         if not isinstance(raw, dict):
             raise schema.ValidationError("outcome record must be a JSON object")
         run_id = schema.validate_run_id(raw.get("run_id"))
+        # Expand before merging prior receipts, so replaying a run is idempotent
+        # and untrusted updates still go through the existing immutability check.
+        try:
+            raw = expand_receipt_bundles(raw)
+        except ValueError as exc:
+            raise schema.ValidationError(str(exc)) from exc
         effective_allow_verified = False if untrusted else bool(allow_verified)
         mirror = Path(jsonl_path) if jsonl_path is not None else None
         if mirror is not None:

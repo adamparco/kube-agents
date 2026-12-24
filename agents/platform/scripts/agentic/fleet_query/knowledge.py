@@ -29,10 +29,10 @@ from . import (
     FleetQueryError,
     InvalidQueryError,
     PolicyRefusedError,
-    sha256_hex,
     truncate_text,
     utc_now_iso,
 )
+from ..receipts import receipt_bundle
 from .cache import DEFAULT_CACHE_TTL_SECONDS, FileTTLCache
 from .discovery import CommandRunner, KUBECTL_BIN, run_subprocess
 
@@ -198,10 +198,10 @@ def _fetch_allowlisted_url(
             if len(body) > MAX_KNOWLEDGE_BYTES:
                 raise FleetQueryError(f"Response from {current} exceeds {MAX_KNOWLEDGE_BYTES} bytes")
         duration_ms = int(round((time.monotonic() - started) * MILLISECONDS_PER_SECOND))
-        receipt = CommandReceipt(
+        receipt = CommandReceipt.capture(
             command=f"GET {current}",
             exit_code=EXIT_OK,
-            stdout_sha256=sha256_hex(body),
+            output=None if status == HTTPStatus.PARTIAL_CONTENT else body,
             duration_ms=duration_ms,
         )
         return body, current, receipt
@@ -723,10 +723,10 @@ def query_knowledge(
         raw_bytes = _read_local_file(input_file, max_bytes=max_local)
         source_label = str(input_file)
         receipts.append(
-            CommandReceipt(
+            CommandReceipt.capture(
                 command=f"{LOCAL_FILE_RECEIPT_PREFIX}{shlex.quote(source_label)}",
                 exit_code=EXIT_OK,
-                stdout_sha256=sha256_hex(raw_bytes),
+                output=raw_bytes,
                 duration_ms=0,
             ).to_dict()
         )
@@ -795,10 +795,10 @@ def query_knowledge(
                 argv, min(timeout_seconds, DEFAULT_SUBPROCESS_TIMEOUT_SECONDS)
             )
             receipts.append(
-                CommandReceipt(
+                CommandReceipt.capture(
                     command=shlex.join(argv),
                     exit_code=exit_code,
-                    stdout_sha256=sha256_hex(stdout),
+                    output=stdout,
                     duration_ms=duration_ms,
                 ).to_dict()
             )
@@ -845,4 +845,5 @@ def query_knowledge(
         "items": items,
         "metadata": metadata,
         "receipts": receipts,
+        "receipt_bundle": receipt_bundle(receipts, skipped=int(cached)),
     }

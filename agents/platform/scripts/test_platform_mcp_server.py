@@ -2551,6 +2551,43 @@ class RecordOutcomeTests(unittest.TestCase):
         req.assert_called_once_with("POST", "/v1/value/runs", sample)
         self.assertEqual(out["run_id"], "r-1")
 
+    def test_record_outcome_imports_only_intact_bounded_fleet_metadata(self):
+        from agentic.fleet_query import query_k8s
+
+        raw = b'{"items":[{"metadata":{"name":"private-output"}}]}'
+        result = query_k8s(resource="pods", contexts=[f"private-context-{i}" for i in range(10)],
+                           summary=True, runner=lambda *_: (0, raw, b"private-error", 2))
+        self.assertIn("receipt_bundle", result)
+        bundle = result["receipt_bundle"]
+        bad = dict(bundle, stdout="private-raw")
+        sample = {"run_id": "r-1", "receipt_bundles": [bundle, bad]}
+        with patch.object(platform_mcp_server, "_findings_request", return_value={"recorded": True}) as req:
+            response = platform_mcp_server.record_outcome(sample)
+        method, path, body = req.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/value/runs"))
+        self.assertNotIn("receipt_bundles", body)
+        self.assertEqual(body["command_receipts"], bundle["receipts"])
+        # Pass counts separately: inserting an evidence_refs note here would
+        # replace earlier issue or PR links on a lifecycle update.
+        self.assertNotIn("evidence_refs", body)
+        self.assertEqual(body["receipt_gaps"], {"omitted": 2, "invalid": 1})
+        self.assertNotIn("private-", json.dumps(body) + response)
+        self.assertIn("receipt_bundles", sample)
+
+    def test_record_outcome_enforces_final_body_limit_after_gap_note(self):
+        sample = {"run_id": "r-1", "receipt_bundles": [{}]}
+        with patch.object(platform_mcp_server, "_findings_request") as req, \
+                patch.object(platform_mcp_server, "OUTCOME_MAX_BODY_BYTES", len(json.dumps(sample))):
+            response = platform_mcp_server.record_outcome(sample)
+        self.assertIn("exceeds maximum size", response)
+        req.assert_not_called()
+
+    def test_record_outcome_rejects_excessive_bundle_count(self):
+        with patch.object(platform_mcp_server, "_findings_request") as req:
+            response = platform_mcp_server.record_outcome({"receipt_bundles": [{}] * 33})
+        self.assertTrue(response.startswith("ERROR:"), response)
+        req.assert_not_called()
+
     def test_record_outcome_docstring_documents_scale_and_cost_fields(self):
         doc = platform_mcp_server.record_outcome.__doc__ or ""
         for token in (

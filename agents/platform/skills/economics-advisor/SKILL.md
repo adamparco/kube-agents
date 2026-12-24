@@ -208,9 +208,10 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
    Required `outcome.json` shape (keep it concise and minified or compact; never
    leave placeholder `<...>` strings, and never include forbidden merged impact
    keys such as `total_monthly_usd`, `combined_monthly_usd`,
-   `savings_monthly_usd`, `monthly_usd`, or `total_savings_usd`). Keep
-   `command_receipts` minimal (`{"command": "...", "exit_code": 0}`; omit
-   `timestamp` inside receipt entries unless you have an exact RFC 3339 string).
+   `savings_monthly_usd`, `monthly_usd`, or `total_savings_usd`). Keep each
+   Fleet Query `receipt_bundle` and pass it unchanged in `receipt_bundles`
+   per **Outcome receipts** in the shared output standard. Reserve
+   `command_receipts` for other reads with a safe label and observed exit code.
    Allowed `pr.state`: `none|open|merged|closed`; allowed `pr.risk_level`:
    `""|low|medium|high|critical|unknown`. Set `criteria_revision` to the value
    shown in the run header (or `""` if not shown).
@@ -225,8 +226,9 @@ parallel `price` calls, parallel `gcloud` and `fleet_query k8s` reads).
      "trigger_kind": "chat",
      "status": "proposed",
      "scope": { "clusters": [], "namespaces": [], "repo": "" },
+     "receipt_bundles": [],
      "command_receipts": [
-       { "command": "fleet_query price ...", "exit_code": 0 }
+       { "command": "fleet_query price", "exit_code": 0 }
      ],
      "evidence_refs": [],
      "pr": { "state": "none", "risk_level": "low" },
@@ -300,7 +302,8 @@ requested file writes complete.
    without anyone asking in chat.
 6. **Record ledger outcome.** When the `record_outcome` MCP tool is available
    (or an explicit `outcome_ledger.db` path is supplied or
-   configured), build `outcome.json` with `modeled_monthly_usd` set to the
+   configured), build `outcome.json` with this run's `receipt_bundles`,
+   `modeled_monthly_usd` set to the
    computed pre-merge estimate and `verified_monthly_usd: 0.0`, call
    `record_outcome` in-cluster (backed by `outcome_ledger.db`; signal storm
    state lives separately in `signals_storm.db`), or run `agentic.ledger record`
