@@ -15,6 +15,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -203,6 +204,171 @@ class TestAuditCertificates(unittest.TestCase):
         self.assertIn("1 total (1 Ready, 0 Unready/Degraded)", out)
         self.assertIn("CLEAN_AUDIT_STOP: YES", out)
 
+    @staticmethod
+    def _short_lived_cert():
+        return {
+            "kind": "Certificate",
+            "metadata": {"namespace": "shop", "name": "web"},
+            "spec": {"duration": "72h", "renewBefore": "24h", "issuerRef": {"name": "local"}},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "notAfter": "2030-01-04T02:00:00+02:00",
+                "renewalTime": "2030-01-02T19:00:00-05:00",
+            },
+        }
+
+    def test_ready_certificate_inside_critical_window_is_not_a_clean_audit(self):
+        item = self._short_lived_cert()
+        with mock.patch.object(audit_certificates, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2030, 1, 1, tzinfo=timezone.utc)
+            out = self._run_certs((0, audit_certificates.CERTIFICATES_CRD), lambda *_: (0, {"items": [item]}))
+        self.assertIn("CLEAN_AUDIT_STOP: NO", out)
+        self.assertNotIn("CLEAN_AUDIT_STOP: YES", out)
+        self.assertIn("1 total (1 Ready, 0 Unready/Degraded)", out)
+        self.assertIn("urgency=critical", out)
+        self.assertIn("notAfter=2030-01-04T00:00:00Z", out)
+        self.assertIn("renewalTime=2030-01-03T00:00:00Z", out)
+        self.assertNotIn("EXPIRED", out)
+
+    def _run_scoped_expiry(self, item, *flags, rc=0):
+        proc = subprocess.CompletedProcess([], rc, json.dumps(item), "unread" if rc else "")
+        buf = io.StringIO()
+        with (
+            mock.patch.object(audit_certificates, "datetime", wraps=datetime) as clock,
+            mock.patch.object(audit_certificates.subprocess, "run", return_value=proc) as run,
+            mock.patch.object(sys, "argv", ["audit_certificates.py", "--namespace", "shop", *flags]),
+            contextlib.redirect_stdout(buf),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            clock.now.return_value = datetime(2030, 1, 1, tzinfo=timezone.utc)
+            audit_certificates.main()
+        self.assertEqual(exit_code.exception.code, rc)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [
+            "kubectl", "get", "certificates.cert-manager.io",
+            *(["web"] if "--certificate" in flags else []), "-n", "shop",
+            audit_certificates.KUBECTL_CHUNK_SIZE_ARG, "-o", "json",
+        ])
+        out = buf.getvalue()
+        self.assertNotIn("CLEAN_AUDIT_STOP: YES", out)
+        return out
+
+    def test_named_certificate_only_reads_that_certificate_and_uses_effective_policy(self):
+        item = self._short_lived_cert()
+        item["spec"]["secretName"] = "not-for-display"
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("shop/web", out)
+        self.assertIn("Ready=True", out)
+        self.assertIn("critical_days=7", out)
+        self.assertIn("urgency=critical", out)
+        self.assertIn("notAfter=2030-01-04T00:00:00Z", out)
+        self.assertIn("renewalTime=2030-01-03T00:00:00Z", out)
+        self.assertNotIn("not-for-display", out)
+        with tempfile.TemporaryDirectory() as root:
+            repo = Path(root) / ".kube-agents" / "criteria"
+            repo.mkdir(parents=True)
+            (repo / "cert-and-secret-expiry.yaml").write_text("critical_days: 2\nwarn_days: 12\n")
+            out = self._run_scoped_expiry(item, "--certificate", "web", "--repo-dir", root)
+            self.assertIn("critical_days=2", out)
+            self.assertIn("warn_days=12", out)
+            self.assertIn("urgency=warning", out)
+            (Path(root) / "cert-and-secret-expiry.yaml").write_text("critical_days: 3\n")
+            out = self._run_scoped_expiry(item, "--certificate", "web", "--repo-dir", root, "--runtime-overlay-dir", root)
+            self.assertIn("critical_days=3", out)
+            self.assertIn("urgency=critical", out)
+
+    def test_scoped_lookup_does_not_confuse_issued_lifetime_with_time_left(self):
+        item = self._short_lived_cert()
+        item["status"]["notAfter"] = "2030-01-03T23:59:55Z"
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("remaining=2 days, 23:59:55", out)
+        self.assertIn("duration=72h", out)
+        self.assertIn("renewBefore=24h", out)
+
+    def test_unhealthy_status_cannot_clear_or_downgrade_rotation_risk(self):
+        item = self._short_lived_cert()
+        item["status"]["conditions"][0]["status"] = "False"
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("Ready=False urgency=critical", out)
+        item["status"]["notAfter"] = "2030-04-01T00:00:00Z"
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("Ready=False urgency=warning", out)
+        item["status"]["conditions"][0]["status"] = "True"
+        item["status"]["renewalTime"] = "2029-12-31T00:00:00Z"
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("Ready=True urgency=warning", out)
+        self.assertIn("reason=RenewalOverdue", out)
+
+    def test_namespace_expiry_boundaries_are_inclusive_and_not_rounded_to_whole_days(self):
+        cases = [
+            ("2030-01-01T00:00:00Z", "critical", True),
+            ("2030-01-01T00:00:01Z", "critical", False),
+            ("2030-01-08T01:00:00+01:00", "critical", False),
+            ("2030-01-08T00:00:01Z", "warning", False),
+            ("2030-01-31T00:00:00Z", "warning", False),
+            ("2030-01-31T00:00:01Z", "info", False),
+            (None, "unevaluated", False),
+            ("2030-01-01T00:00:00", "unevaluated", False),
+            ("0001-01-01T00:00:00+01:00", "unevaluated", False),
+        ]
+        items = []
+        for i, (timestamp, _, _) in enumerate(cases):
+            item = self._short_lived_cert()
+            item["metadata"]["name"] = f"web-{i}"
+            item["status"]["notAfter"] = timestamp
+            items.append(item)
+        out = self._run_scoped_expiry({"items": items})
+        for i, (timestamp, urgency, expired) in enumerate(cases):
+            with self.subTest(not_after=timestamp):
+                row = next(line for line in out.splitlines() if f"shop/web-{i} " in line)
+                self.assertIn("Ready=True", row)
+                self.assertIn(f"urgency={urgency}", row)
+                self.assertEqual("EXPIRED" in row, expired)
+
+    def test_missing_expiry_and_unread_certificate_never_report_clean(self):
+        item = self._short_lived_cert()
+        item["status"].pop("notAfter")
+        out = self._run_certs((0, audit_certificates.CERTIFICATES_CRD), lambda *_: (0, {"items": [item]}))
+        self.assertIn("CLEAN_AUDIT_STOP: NO", out)
+        self.assertIn("urgency=unevaluated", out)
+        self.assertNotIn("EXPIRED", out)
+        out = self._run_scoped_expiry({}, "--certificate", "web", rc=1)
+        self.assertIn("unevaluated", out)
+        self.assertNotIn("urgency=info", out)
+
+    def test_invalid_scoped_expiry_never_widens_the_read(self):
+        for flags in (
+            ["--certificate", "web"],
+            ["--namespace", ""],
+            ["--namespace", "shop", "--certificate=--all-namespaces"],
+            ["--namespace", "shop", "--certificate", "secrets/foo"],
+        ):
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(audit_certificates.subprocess, "run") as run,
+                mock.patch.object(sys, "argv", ["audit_certificates.py", *flags]),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as exit_code,
+            ):
+                audit_certificates.main()
+            self.assertEqual(exit_code.exception.code, 2)
+            run.assert_not_called()
+
+    def test_fleet_uses_changed_criteria_and_blocks_clean_if_policy_is_invalid(self):
+        item = self._short_lived_cert()
+        item["status"]["notAfter"] = "2030-02-05T00:00:00Z"
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(audit_certificates, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2030, 1, 1, tzinfo=timezone.utc)
+            for days, expected in [(31, "info"), (35, "warning"), (9000, "unevaluated")]:
+                with self.subTest(days=days):
+                    (Path(root) / "cert-and-secret-expiry.yaml").write_text(f"warn_days: {days}\n")
+                    out = self._run_certs(
+                        (0, audit_certificates.CERTIFICATES_CRD), lambda *_: (0, {"items": [item]}),
+                        runtime_overlay_dir=Path(root),
+                    )
+                    self.assertEqual("CLEAN_AUDIT_STOP: YES" in out, expected == "info")
+                    self.assertIn(f"urgency={expected}", out)
+
     def test_degraded_certificate_emits_clean_stop_no(self):
         def fake_run_cmd(args, env, timeout=audit_certificates.KUBECTL_TIMEOUT_SECONDS):
             return 0, "\n".join(audit_certificates.CERT_MANAGER_CRDS)
@@ -248,7 +414,7 @@ class TestAuditCertificates(unittest.TestCase):
         self.assertIn("Waiting for ACME challenge", out)
 
 
-    def _run_certs(self, crd_listing, kubectl_json, certrequests_listing=(0, "")):
+    def _run_certs(self, crd_listing, kubectl_json, certrequests_listing=(0, ""), **kwargs):
         seen_cmds = []
         seen_json_cmds = []
 
@@ -268,7 +434,7 @@ class TestAuditCertificates(unittest.TestCase):
             mock.patch.object(audit_certificates, "run_kubectl_json", side_effect=checked_kubectl_json),
             contextlib.redirect_stdout(buf),
         ):
-            rc = audit_certificates.audit_certificates()
+            rc = audit_certificates.audit_certificates(**kwargs)
         self.assertEqual(rc, 0)
         for call_args in seen_cmds + seen_json_cmds:
             self.assertNotIn("secrets", call_args)
