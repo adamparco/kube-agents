@@ -18,6 +18,9 @@ _BASE = f"{_NAME}-config"
 _VOLUME_PATH = "/spec/template/spec/volumes/1"
 _LEGACY = {"name": "config-volume", "configMap": {"name": _BASE, "defaultMode": 420}}
 _LABELS = {"app.kubernetes.io/part-of": "kube-agents", "app.kubernetes.io/instance": "example"}
+_TRACKED = "kubeagents.x-k8s.io/managed-minter-keys"
+_OPERATOR = "example-controller-manager"
+_OPERATOR_REPO = "ghcr.io/gke-labs/kube-agents/k8s-operator"
 
 
 def _pod(deploy):
@@ -66,12 +69,49 @@ class MinterVolumeMigration(unittest.TestCase):
         self.patches = []
         self.refuse_dry_run = self.change_spec = self.change_maps = self.conflict = False
         self.change_owner = self.missing_shard = False
+        self.operator_render = None
+        self.change_operator = False
+
+    def _partial_upgrade(self, version="0.64.0"):
+        # The operator copies repo.yaml to its hashed shard even before the minter switches mounts.
+        self.maps[3]["data"] = {"repo.yaml": self.maps[0]["data"]["repo.yaml"]}
+        for n in (0, 3):
+            self.maps[n]["metadata"]["annotations"] = {_TRACKED: "repo.yaml"}
+        labels = {
+            "app.kubernetes.io/version": version,
+            "helm.sh/chart": f"kube-agents-{version}",
+            "app.kubernetes.io/managed-by": "Helm",
+        }
+        self.desired["metadata"]["labels"].update(labels)
+        selector = {"app.kubernetes.io/name": "kube-agents-operator", "app.kubernetes.io/instance": "example"}
+        manager = dict(
+            name="manager", command=["/manager"], args=["--leader-elect"], image=f"{_OPERATOR_REPO}:{version}"
+        )
+        pod = dict(serviceAccountName="example-operator-sa", containers=[manager])
+        self.operator_render = dict(
+            apiVersion="apps/v1",
+            kind="Deployment",
+            metadata=dict(name=_OPERATOR, namespace=self.namespace, labels={**_LABELS, **labels, **selector}),
+            spec=dict(
+                replicas=1,
+                strategy={"type": "RollingUpdate"},
+                selector={"matchLabels": selector},
+                template={"metadata": {"labels": selector}, "spec": pod},
+            ),
+        )
+        self.operator = deepcopy(self.operator_render)
+        self.operator["metadata"].update(uid="controller", resourceVersion="23", generation=5)
+        self.operator["status"] = dict(
+            observedGeneration=5, replicas=1, updatedReplicas=1, readyReplicas=1, availableReplicas=1
+        )
 
     def _kubectl(self, command, **kwargs):
         self.assertEqual(command[:5], ["kubectl", "--context", self.context, "--namespace", self.namespace])
         args = command[5:]
         if args[:3] == ["get", "deployment", _NAME]:
             obj = self.live
+        elif args[:3] == ["get", "deployment", _OPERATOR]:
+            obj = self.operator
         elif args[:2] == ["get", "configmap"]:
             self.assertEqual(args[2:11], [cm["metadata"]["name"] for cm in self.maps])
             obj = {"items": self.maps[:-1] if self.missing_shard else self.maps}
@@ -82,6 +122,8 @@ class MinterVolumeMigration(unittest.TestCase):
             self.patches.append((dry, ops))
             if self.change_maps:
                 self.maps[1]["metadata"]["resourceVersion"] = "99"
+            if self.change_operator:
+                self.operator["metadata"]["resourceVersion"] = "24"
             if self.refuse_dry_run or (not dry and self.conflict):
                 return subprocess.CompletedProcess(command, 1, "", "conflict")
             obj = deepcopy(self.live)
@@ -97,9 +139,13 @@ class MinterVolumeMigration(unittest.TestCase):
         from scripts.installer import upgrade_minter_volume
 
         output = io.StringIO()
+        if manifest is None:
+            manifest = json.dumps(self.desired)
+            if self.operator_render is not None:
+                manifest += "\n---\n" + json.dumps(self.operator_render)
         with (
             patch("subprocess.run", self._kubectl),
-            patch("sys.stdin", io.TextIOWrapper(io.BytesIO((manifest or json.dumps(self.desired)).encode()))),
+            patch("sys.stdin", io.TextIOWrapper(io.BytesIO(manifest.encode()))),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
@@ -113,6 +159,79 @@ class MinterVolumeMigration(unittest.TestCase):
         match = re.search(r"^Preview ID: ([0-9a-f]{64})$", output, re.MULTILINE)
         self.assertIsNotNone(match, output)
         return match.group(1)
+
+    def test_recovers_only_tracked_copies_with_a_settled_matching_official_operator(self):
+        self._partial_upgrade()
+        approved = self._preview_id()
+        self.patches.clear()
+        self._run("--apply", approved)
+        self.assertEqual([dry for dry, _ in self.patches], [True, False])
+        self.assertEqual(self.patches[-1][1][-1], {"op": "replace", "path": _VOLUME_PATH, "value": self.target})
+
+    def test_refuses_unverified_or_unhealthy_operator_and_unowned_copies(self):
+        def set_image(image):
+            for d in (self.operator, self.operator_render):
+                _pod(d)["containers"][0]["image"] = image
+
+        def move_copy_to_wrong_shard():
+            self.maps[4]["data"] = self.maps[3].pop("data")
+            self.maps[4]["metadata"]["annotations"] = self.maps[3]["metadata"].pop("annotations")
+
+        for reason, change in {
+            "old release": lambda: self._partial_upgrade("0.63.0"),
+            "unknown GA": lambda: self._partial_upgrade("999.0.0"),
+            "candidate": lambda: self._partial_upgrade("0.65.0-qa.a1234"),
+            "third-party tag": lambda: set_image("example.org/k8s-operator:0.64.0"),
+            "unverified digest": lambda: set_image(f"{_OPERATOR_REPO}:0.64.0@sha256:{'a' * 64}"),
+            "old pin": lambda: set_image(f"{_OPERATOR_REPO}:0.63.0"),
+            "old desired": lambda: _pod(self.operator_render)["containers"][0].update(image=f"{_OPERATOR_REPO}:0.63.0"),
+            "live drift": lambda: _pod(self.operator)["containers"][0].update(image=f"{_OPERATOR_REPO}:0.65.0"),
+            "wrong command": lambda: _pod(self.operator)["containers"][0].update(command=["/other"]),
+            "changed arguments": lambda: _pod(self.operator)["containers"][0]["args"].append("--leader-elect=false"),
+            "shadowed manager": lambda: _pod(self.operator)["containers"][0].update(
+                volumeMounts=[{"mountPath": "/manager"}]
+            ),
+            "selector mismatch": lambda: self.operator["spec"]["selector"].update(matchLabels={"app": "other"}),
+            "wrong identity": lambda: _pod(self.operator).update(serviceAccountName="other"),
+            "wrong release": lambda: self.operator["metadata"]["labels"].update(
+                {"app.kubernetes.io/instance": "other"}
+            ),
+            "other owner": lambda: self.operator["metadata"].update(ownerReferences=[{"name": "other"}]),
+            "paused": lambda: self.operator["spec"].update(paused=True),
+            "old generation": lambda: self.operator["status"].update(observedGeneration=4),
+            "old replicas": lambda: self.operator["status"].update(updatedReplicas=0),
+            "terminating replicas": lambda: self.operator["status"].update(terminatingReplicas=1),
+            "zero scale": lambda: self.operator["spec"].update(replicas=0),
+            "unhealthy": lambda: self.operator["status"].update(readyReplicas=0),
+            "binary data": lambda: self.maps[3].update(binaryData={"extra.yaml": "YQ=="}),
+            "missing base ownership": lambda: self.maps[0]["metadata"].pop("annotations"),
+            "missing shard ownership": lambda: self.maps[3]["metadata"].pop("annotations"),
+            "identity without policy": lambda: self.maps[3]["metadata"]["annotations"].update({_TRACKED: "other.yaml"}),
+            "untracked extra key": lambda: self.maps[3]["data"].update({"default.yaml": "base"}),
+            "different policy": lambda: self.maps[3]["data"].update({"repo.yaml": "different"}),
+            "wrong shard": move_copy_to_wrong_shard,
+            "immutable": lambda: self.maps[3].update(immutable=True),
+        }.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                self._partial_upgrade()
+                change()
+                self.assertNotIn("Preview ID:", self._run(expected=1))
+                self.assertFalse(self.patches)
+
+    def test_operator_identity_and_revision_are_bound_and_rechecked(self):
+        for field in ("uid", "resourceVersion", "during-dry-run"):
+            with self.subTest(field=field):
+                self.setUp()
+                self._partial_upgrade()
+                approved = self._preview_id()
+                self.patches.clear()
+                if field == "during-dry-run":
+                    self.change_operator = True
+                else:
+                    self.operator["metadata"][field] = "changed"
+                self._run("--apply", approved, expected=1)
+                self.assertEqual([dry for dry, _ in self.patches], [True] if self.change_operator else [])
 
     def test_rejects_even_identical_shard_copies_without_verified_operator_reconciliation(self):
         self.maps[3]["data"] = {"repo.yaml": self.maps[0]["data"]["repo.yaml"]}

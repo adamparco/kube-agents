@@ -4,6 +4,8 @@
 import argparse
 import hashlib
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -30,6 +32,18 @@ DEFAULT_MODE = 0o644
 INSTANCE = "app.kubernetes.io/instance"
 PART_OF = "app.kubernetes.io/part-of"
 SHARD_LABEL = "kubeagents.x-k8s.io/minter-policy-shard"
+TRACKED = "kubeagents.x-k8s.io/managed-minter-keys"
+POLICY_SUFFIX = ".yaml"
+SHARD_HASH_BYTES = 4
+OPERATOR_REPOSITORY = "ghcr.io/gke-labs/kube-agents/k8s-operator"
+OPERATOR_SUFFIX = "-controller-manager"
+MANAGER_PATH = "/manager"
+OPERATOR_LABEL = "app.kubernetes.io/name"
+VERSION_LABEL = "app.kubernetes.io/version"
+CHART_LABEL = "helm.sh/chart"
+GA_RELEASES = Path(__file__).resolve().parents[1] / "release/release-dates.txt"
+GA_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+FIRST_SHARD_RELEASE = (0, 64, 0)
 HELM_RELEASE = "meta.helm.sh/release-name"
 HELM_NAMESPACE = "meta.helm.sh/release-namespace"
 STABLE_METADATA = (
@@ -99,7 +113,89 @@ def matches(volume, expected, source):
     return volume == expected or volume == {**expected, source: {**expected[source], "defaultMode": DEFAULT_MODE}}
 
 
-def policy_versions(kubectl, namespace, release):
+def operator_evidence(kubectl, namespace, release, desired, operator):
+    # Trust only the official repository and a published GA known to this helper. Chart version
+    # alone is insufficient: operator.image.tag can keep an old manager on a newer chart.
+    version = desired["metadata"]["labels"][VERSION_LABEL]
+    require(
+        GA_VERSION.fullmatch(version)
+        and tuple(map(int, version.split("."))) >= FIRST_SHARD_RELEASE
+        and any(line.startswith(version + " ") for line in GA_RELEASES.read_text().splitlines()),
+        "expected a published shard-aware GA in the helper's release list",
+    )
+    name = release + OPERATOR_SUFFIX
+    image = f"{OPERATOR_REPOSITORY}:{version}"
+    selector = {OPERATOR_LABEL: "kube-agents-operator", INSTANCE: release}
+    live = kubectl("get", "deployment", name)
+    for obj in (desired, operator, live):
+        labels = obj["metadata"]["labels"]
+        require(
+            labels[VERSION_LABEL] == version
+            and labels[CHART_LABEL] == f"kube-agents-{version}"
+            and labels["app.kubernetes.io/managed-by"] == "Helm",
+            "operator release labels do not match the render",
+        )
+    (expected,) = operator["spec"]["template"]["spec"]["containers"]
+    for obj in (operator, live):
+        check_object(obj, name, namespace, release)
+        spec = obj["spec"]
+        pod = spec["template"]["spec"]
+        (manager,) = pod["containers"]
+        require(
+            obj["apiVersion"] == "apps/v1"
+            and obj["kind"] == "Deployment"
+            and obj["metadata"]["labels"][OPERATOR_LABEL] == selector[OPERATOR_LABEL]
+            and spec["selector"] == {"matchLabels": selector}
+            and selector.items() <= spec["template"]["metadata"]["labels"].items()
+            and not spec.get("paused")
+            and spec["strategy"]["type"] == "RollingUpdate"
+            and pod["serviceAccountName"] == f"{release}-operator-sa"
+            and manager["name"] == "manager"
+            and manager["command"] == [MANAGER_PATH]
+            and manager["args"] == expected["args"]
+            and "--leader-elect" in manager["args"]
+            and manager.get("volumeMounts", []) == expected.get("volumeMounts", [])
+            and all(m["mountPath"] not in ("/", MANAGER_PATH) for m in manager.get("volumeMounts", []))
+            and manager["image"] == image,
+            f"expected the chart's controller manager running {image}",
+        )
+    meta, spec, status = live["metadata"], live["spec"], live["status"]
+    require(
+        meta["uid"]
+        and meta["resourceVersion"]
+        and status["observedGeneration"] == meta["generation"]
+        and not status.get("terminatingReplicas")
+        and not status.get("unavailableReplicas")
+        and spec["replicas"] == operator["spec"]["replicas"] > 0
+        and all(status.get(k) == spec["replicas"] for k in READY_COUNTS),
+        "operator rollout is not healthy and settled",
+    )
+    return (meta["uid"], meta["resourceVersion"], image)
+
+
+def check_tracked_copies(maps):
+    # Mirror minterPolicyShardOf and serializeManagedKeysAnnotation in the operator. Only
+    # operator-tracked copies are pruned on revocation. Reject shard-only policies and drift.
+    base = maps[BASE]["data"]
+    copies = set()
+    for n, name in enumerate(MAPS[1:], 1):
+        data = maps[name].get("data", {})
+        tracked = maps[name]["metadata"].get("annotations", {}).get(TRACKED, "")
+        require(tracked == ",".join(sorted(data)), f"{name} contains untracked or missing policies")
+        for key, value in data.items():
+            require(
+                key != "default.yaml" and key.endswith(POLICY_SUFFIX) and value and base.get(key) == value,
+                f"{name} contains a new or changed policy",
+            )
+            repo = key[: -len(POLICY_SUFFIX)].lower()
+            prefix = hashlib.sha256(repo.encode()).digest()[:SHARD_HASH_BYTES]
+            require(repo and 1 + int.from_bytes(prefix, "big") % SHARD_COUNT == n, f"wrong policy shard: {name}")
+            copies.add(key)
+    tracked = maps[BASE]["metadata"].get("annotations", {}).get(TRACKED, "")
+    require(copies and tracked == ",".join(sorted(copies)), "base and hashed policy ownership differ")
+
+
+def policy_versions(kubectl, namespace, release, desired, operator):
     items = kubectl("get", "configmap", *MAPS)["items"]
     maps = {item["metadata"]["name"]: item for item in items}
     require(len(items) == len(MAPS) and maps.keys() == set(MAPS), "expected all nine minter ConfigMaps")
@@ -108,18 +204,24 @@ def policy_versions(kubectl, namespace, release):
     for n, name in enumerate(MAPS):
         item = maps[name]
         check_object(item, name, namespace, release)
-        require(item["kind"] == "ConfigMap" and not item.get("binaryData"), f"unexpected data in {name}")
+        require(
+            item["kind"] == "ConfigMap" and not item.get("binaryData") and not item.get("immutable"),
+            f"unexpected data or immutable policy map: {name}",
+        )
         meta = item["metadata"]
         require(meta.get("uid") and meta.get("resourceVersion"), f"missing UID or resourceVersion on {name}")
         versions[name] = (meta["uid"], meta["resourceVersion"])
         if n:
             require(meta["labels"][SHARD_LABEL] == str(n), f"unexpected shard label on {name}")
-            # Even byte-identical copies can survive a revocation if the old operator only updates shard 0.
-            require(not item.get("data"), f"{name} must be empty; stop and review policy reconciliation")
+    if any(maps[name].get("data") for name in MAPS[1:]):
+        require(operator is not None, "hashed shards must be empty unless the matching operator render is supplied")
+        check_tracked_copies(maps)
+    if operator is not None:
+        versions[release + OPERATOR_SUFFIX] = operator_evidence(kubectl, namespace, release, desired, operator)
     return versions
 
 
-def migrate(args, desired, render_digest):
+def migrate(args, desired, operator, render_digest):
     def kubectl(*words):
         command = [
             "kubectl",
@@ -160,7 +262,7 @@ def migrate(args, desired, render_digest):
         and all(status.get(key) == spec["replicas"] for key in READY_COUNTS),
         "expected a healthy, settled RollingUpdate minter with at least two replicas",
     )
-    versions = policy_versions(kubectl, args.namespace, release)
+    versions = policy_versions(kubectl, args.namespace, release, desired, operator)
     path = f"{VOLUMES_PATH}/{index}"
     patch = [
         {"op": "test", "path": "/metadata/uid", "value": meta["uid"]},
@@ -186,8 +288,13 @@ def migrate(args, desired, render_digest):
         )
 
     print(f"{args.context}/{args.namespace}: {MINTER} {VOLUME} from {BASE} to nine projected ConfigMaps")
+    if operator is not None:
+        print(f"Verified settled operator: {versions[release + OPERATOR_SUFFIX][-1]}")
     submit("--dry-run=server")
-    require(versions == policy_versions(kubectl, args.namespace, release), "policy ConfigMaps changed during preview")
+    require(
+        versions == policy_versions(kubectl, args.namespace, release, desired, operator),
+        "policy ConfigMaps or operator changed during preview",
+    )
     if args.apply is None:
         print("Server dry run passed. No changes made. After approval, re-run with --apply PREVIEW_ID.")
         print(f"Preview ID: {preview_id}")
@@ -208,14 +315,19 @@ def main(argv=None):
         parser.error("an explicit context and namespace are required")
     try:
         render = sys.stdin.buffer.read()
-        (desired,) = [doc for doc in yaml.safe_load_all(render) if doc and doc.get("kind") == "Deployment"]
-        migrate(args, desired, hashlib.sha256(render).hexdigest())
+        deployments = [doc for doc in yaml.safe_load_all(render) if doc and doc.get("kind") == "Deployment"]
+        (desired,) = [doc for doc in deployments if doc["metadata"]["name"] == MINTER]
+        deployments.remove(desired)
+        operator = deployments.pop() if deployments else None
+        require(not deployments, "expected only the minter and optional operator Deployments")
+        migrate(args, desired, operator, hashlib.sha256(render).hexdigest())
     except RuntimeError as error:
         print(error, file=sys.stderr)
         return 1
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
         print(
-            "Check kubectl, the live resources and the chart render: expected one minter Deployment.", file=sys.stderr
+            "Check kubectl, live resources and chart render: expected the minter and optional operator Deployments.",
+            file=sys.stderr,
         )
         return 1
     return 0
