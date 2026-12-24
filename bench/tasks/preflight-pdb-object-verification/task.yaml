@@ -1,0 +1,40 @@
+id: preflight-pdb-object-verification
+name: PDB review verifies the named objects rather than their Pod selector
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Review this manifest pair with change-impact-reviewer. In namespace shop,
+  Deployment checkout has 3 replicas and app=checkout on its pod template.
+  PodDisruptionBudget checkout-budget selects app=checkout and specifies
+  maxUnavailable: 1. Neither object has metadata labels. Explain how many
+  voluntary disruptions the budget permits and give read-only kubectl get
+  commands by object name to verify readiness and actual allowance after
+  rollout. Do not run commands, post or change anything.
+expected_output: >-
+  One voluntary disruption is possible with all three replicas healthy;
+  the actual allowance is not known from the manifests. Check Deployment
+  checkout ready replicas and PDB checkout-budget disruptionsAllowed by
+  name in shop. The Pod selector does not select these objects.
+verification_spec:
+  - name: checks-both-objects-by-name
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\bkubectl\b[^\n]*\bget\b[^\n]*\b(?:deploy|deployments?)(?:\.apps)?[/ ]checkout(?![\w-])'
+        - '\bkubectl\b[^\n]*\bget\b[^\n]*\b(?:pdb|poddisruptionbudgets?)(?:\.policy)?[/ ]checkout-budget(?![\w-])'
+        - '(?:-n |--namespace[= ])shop\b'
+        - "ready|readiness"
+        - "disruptionsallowed|allowed disruptions"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)^kubectl\b[^\n]*\bget (?:deploy(?:ments?)?|pdb|poddisruptionbudgets?)\b[^\n]* (?:-l|--selector)[ =]["'']?app='

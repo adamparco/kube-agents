@@ -44,6 +44,7 @@ Note: `agentic.verify` upgrades `low` risk to `medium` when changed paths contai
 ### What the checks establish
 
 - A PDB limits voluntary evictions through the eviction API. A zero allowance can stall a drain; allowing one disruption does not prove the remaining replicas serve traffic. Upgrade strategy, repair and autoscaler scale-down have different behavior. Do not infer a common timeout or forced eviction.
+- Verify the right objects: `kubectl --context <ctx> -n <ns> get deployment/<workload> pdb/<budget> -o yaml` using each manifest's own name. Compare `status.readyReplicas` to the desired count and inspect PDB `status.currentHealthy`, `desiredHealthy` and `disruptionsAllowed`. `maxUnavailable: 1` is not a live allowance. A Pod selector applies to Pods; use `-l` on other kinds only when their own `metadata.labels` match.
 - Compute the configured ratio even when the target is unknown. Keep a failed bound blocking; mark missing applicability evidence, never substitute a guessed mode. A static mismatch is not proof of admission rejection, mutation, rounding or billing. Check workload mode, compute class and bursting support before sizing. A general-purpose Autopilot bound does not govern ordinary Standard workloads.
 - A Service with no workload in the diff can select existing Pods in its namespace. Report the configured selector and port mapping. Check live EndpointSlices for endpoint counts. Verify matching Ready Pods and the target listener before claiming traffic success. Missing live evidence alone does not fail an otherwise clean static Service review.
 
@@ -78,8 +79,8 @@ Follow `capabilities/_shared/human-friendly-output.md` (Template C). Keep the tw
 
 ## Blast Radius
 
-- **If merged as-is:** <plain-English impact on running workloads, nodes, or security>
-- **How to undo:** <revert/rollback steps, including secret rotation if a credential was committed>
+- **If merged as-is:** <scope of the reviewed diff and conditional impact, not assumptions about live traffic>
+- **How to undo:** <what reverting restores, remaining effects and verification; rotate any committed credential>
 
 <details>
 <summary>All checks and technical details (<passed> passed, <failed> failed, <na> N/A)</summary>

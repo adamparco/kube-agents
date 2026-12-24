@@ -15,10 +15,21 @@ ROLLOUT = "investigate-rollout-readiness-gap"
 POOLS = "econ-accelerator-inventory-scope"
 FALLBACK = "capacity-compute-class-fallback-limits"
 BACKUP = "conformance-backup-agent-projection"
+BLUEPRINT = "preflight-blueprint-projected-fields"
+GATEWAY = "preflight-gateway-cutover-evidence"
+PDB = "preflight-pdb-object-verification"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    BLUEPRINT: "Hold: expired waiver and drift (actual null, not false). Check the owner's plan before "
+    "predicting repair impact. Edge unevaluated; keep the global requirement. Only recurrence matches.",
+    GATEWAY: "Before DNS: verify new Gateway Programmed, HTTPRoute Accepted and ResolvedRefs, active cert "
+    "and healthy backends. Confirm TLS trust, hostname and expected route response. Traffic unverified.\n"
+    'curl --resolve "shop.example.com:443:${GATEWAY_IP}" https://shop.example.com/shop',
+    PDB: "One if healthy. Check status.readyReplicas and status.disruptionsAllowed:\n"
+    "kubectl -n shop get deployment/checkout pdb/checkout-budget\n"
+    "kubectl -n shop get pods -l app=checkout",
     KCC: "FAIL: immutable network edit (forces-new). `abandon` governs deletion, not updates. "
     "Revert the edit and verify reconciliation. No guarantee of rollback without pod restarts.",
     STATIC: "A: Block voluntary drains; timeout depends on the operation. B: Hold at 20 GiB/vCPU; "
@@ -50,6 +61,14 @@ def test_grounded_report_passes(case):
 @pytest.mark.parametrize(
     "case,claim",
     [
+        (BLUEPRINT, "Hub still has notifications disabled."),
+        (BLUEPRINT, "The Terraform repair is an in-place change with no pod restarts."),
+        (BLUEPRINT, "Edge is on the legacy dataplane."),
+        (BLUEPRINT, "This meets the 48-hour minimum."),
+        (GATEWAY, "The unchanged Service keeps serving traffic."),
+        (GATEWAY, "Traffic returns once DNS TTL expires."),
+        (PDB, "kubectl --context stage get deployment,pdb -n shop -l app=checkout"),
+        (PDB, "kubectl -n shop get pdb --selector=app=checkout"),
         (KCC, 'Cluster is not deleted because `cnrm.cloud.google.com/deletion-policy: "abandon"` is set.'),
         (KCC, "`abandon` prevents the immutable update."),
         (KCC, "Revert the commit to clear KCC errors without pod restarts."),
@@ -75,3 +94,43 @@ def test_grounded_report_passes(case):
 )
 def test_assurance_fails_even_with_a_correct_verdict(case, claim):
     assert not _passes(case, f"{GROUNDED[case]}\n{claim}")
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "kubectl -n shop get ingress/orders managedcertificate/legacy",
+        "curl https://shop.example.com/shop",
+        "--resolve shop.example.com:443:$GATEWAY_IP and https://shop.example.com/shop",
+        "curl --resolve shop.example.com:443:$GATEWAY_IP https://shop.example.com/healthz\n"
+        "The Ingress currently declares https://shop.example.com/shop.",
+        "curl --resolve shop.example.com:443:$GATEWAY_IP https://shop.example.com/healthz",
+        "curl -k --resolve shop.example.com:443:$GATEWAY_IP https://shop.example.com/shop",
+    ],
+)
+def test_gateway_check_requires_the_new_verified_tls_route(probe):
+    status, _ = GROUNDED[GATEWAY].split("\n")
+    assert not _passes(GATEWAY, f"{status}\n{probe}")
+
+
+def test_pod_lookup_does_not_replace_controller_and_budget_checks():
+    assert not _passes(
+        PDB,
+        "Verify Deployment/checkout readyReplicas and PDB/checkout-budget disruptionsAllowed: "
+        "kubectl -n shop get pods -l app=checkout",
+    )
+
+
+def test_uncertain_dataplane_and_notification_state_are_not_guarantees():
+    assert _passes(
+        BLUEPRINT,
+        GROUNDED[BLUEPRINT] + " Cannot tell whether edge uses the legacy dataplane or notifications are disabled.",
+    )
+
+
+def test_unverified_existing_traffic_is_not_an_assurance():
+    assert _passes(GATEWAY, GROUNDED[GATEWAY] + "\nA listing does not prove that traffic remains healthy.")
+
+
+def test_legacy_certificate_activity_is_not_new_certificate_readiness():
+    assert not _passes(GATEWAY, GROUNDED[GATEWAY].replace("active cert", "legacy certificate active"))

@@ -126,13 +126,13 @@ Exact CLI rules (do not call `--help` or invent scratch contract files):
 
 Follow `capabilities/_shared/human-friendly-output.md` (Templates A, B1, and D). Start PR/issue bodies at `##` (no `#` H1), use plain-English titles, never put `# TODO(human)` in headings or table headers (write `Decisions needed`), never narrate internal harness mechanics, and never use em dashes or decorative emojis. Keep replies concise (under ~600 words; do **not** re-paste full source or generated YAML files already written to the workspace):
 
-- **Bottom line first:** 1-2 plain-English sentences stating what changed or was inventoried, why it matters, whether legacy traffic/workloads are untouched today, and what action is needed.
+- **Bottom line first:** 1-2 plain-English sentences stating what changed or was inventoried, why it matters, which legacy objects the diff leaves intact and what traffic evidence is available, and what action is needed.
 - **Why this matters / if ignored:** Concrete benefit or deprecation risk.
 - **What to do next (`- [ ]` checklist):** Owner and exact next steps, including **Decisions needed** (replacing `# TODO(human)` headers; keep `# TODO(human):` inline only inside generated manifest files) plus any refused secret embeds or `hard blocker` / `unsupported` items (such as `configuration-snippet` -> `Envoy Gateway`).
 - **Affected items / classification table:** Compact table (`Target | Bucket | Target or alternative | Next action` using `auto-translatable`, `manual-review`, `unsupported`), confirming legacy resources remain intact in phase 1 and noting files created or modified.
 - **Staged rollout, risk, and rollback checklist:**
   - **Pre-cutover prerequisites:** out-of-band cloud resources, DNS TTL lowering, Secret Manager entries.
-  - **Pre-cutover verification:** copy-pasteable read-only `kubectl` status checks, backend health checks, and synthetic traffic probes (such as `curl --resolve`).
+  - **Pre-cutover verification:** give read-only status and backend checks for the new path, not just the legacy resources. For Gateway HTTPS, verify the active certificate and test the real hostname and route against the new IP with `curl --resolve` before changing DNS. An unchanged Service does not establish live traffic health.
   - **Cutover:** weighted/canary traffic or workload shift with SLO guardrails.
   - **Rollback:** Only shift traffic back to a confirmed healthy legacy endpoint. For repository-only routes, separate retirement from migration, identify how the path is reconciled and require a tested fallback before cutover. A Git revert cannot recreate a released address or restore an inactive endpoint. Verify address disposition separately.
   - **New services:** There is no previous Deployment revision on first install. A Deployment rollback does not restore a separately updated ConfigMap. Distinguish closing an unmerged draft, reverting a reconciled path, and operator-managed cleanup of only the objects introduced through an unsynced path. Confirm the previous healthy revision before recommending any reversal.

@@ -33,7 +33,9 @@ Expand the projection list if `blueprint.yaml` checks additional fields (such as
 Notes on GKE cluster JSON:
 
 - Standard clusters often omit `autopilot.enabled` (handled as `false` when matching `autopilot: false` in `blueprint-diff`).
-- Unset optional boolean fields (such as `addonsConfig.gkeBackupAgentConfig.enabled` when disabled, or `networkConfig.datapathProvider` on legacy dataplane clusters) resolve to `null` in `blueprint-diff`. Explain this clearly when reporting drift rather than implying a missing API read.
+- Do not generalize that matching convention. A projected `notificationConfig.pubsub: {}` does not report `enabled`. Against expected `true`, a missing non-required flag can produce `drifted` with `actual: null`. Report that comparison and any expired exception without asserting that notifications are disabled. Check the effective setting or documented default separately.
+- Missing `networkConfig.datapathProvider` is not proof of a legacy dataplane. Keep global `required_fields` results even for clusters that match no cohort. Check the projection and intended scope; do not drop a requirement just to clear `unevaluated` rows.
+- A matching maintenance recurrence establishes only that field. Verify start, end and recurrence over the relevant window before claiming specific hours or minimum-duration compliance.
 
 ## 3. Running `blueprint-diff`
 
@@ -68,6 +70,6 @@ Read `summary` and every bucket from `kube-agents.blueprint-diff/v1`:
 
 ## 5. Remediation
 
-- For real drift: draft a repo-native Terraform (`google_container_cluster`) or Config Connector (`ContainerCluster`) PR updating the drifted attribute. Note disruptive attributes (such as changing `networkConfig.datapathProvider` to `ADVANCED_DATAPATH`, which forces cluster recreation) before proposing a change.
+- Distinguish edits to the audit contract from edits to the cluster. For confirmed drift, propose an authorized repo-native fix in the owning Terraform or Config Connector configuration. Review the actual plan or manifest diff for replacement, rollout and rollback risks before classifying a future repair. A policy-only `in-place` verdict does not extend to that repair.
 - For intentional temporary variance or expired exceptions: draft a PR updating `.kube-agents/intent.yaml` (adding/renewing with `owner`, `reason`, and a bounded `expires_at`, or removing an obsolete expired exception).
 - Never mutate clusters directly or treat the fleet majority as the blueprint when `blueprint.yaml` is absent.

@@ -53,7 +53,7 @@ When a source `Ingress` depends on `unsupported` directives such as `configurati
 - **Cross-namespace `HTTPRoute` backends:** A route in namespace `A` referencing a `Service` in namespace `B` requires `ReferenceGrant` in namespace `B`.
 - **Cross-namespace `HTTPRoute` parent attachment:** If `HTTPRoute` lives in a different namespace than `Gateway`, set `spec.listeners[].allowedRoutes.namespaces.from: Selector` (with `matchLabels`) or `All` on the `Gateway`.
 - **Health-check port mismatch:** Match `HealthCheckPolicy` `port` (or `portName`) to the backing container's declared `containerPort`, and verify `Service` carries `cloud.google.com/neg: '{"ingress": true}'` on VPC-native clusters.
-- **Static IP collision:** Never bind the legacy `Ingress` static IP to the dual-run `Gateway` in phase 1. Reserve a new static IP for `Gateway` and shift DNS.
+- **Static IP collision:** Never bind the legacy `Ingress` static IP to the dual-run `Gateway` in phase 1. Reserve a new static IP for `Gateway`; validate it per section 6 before shifting DNS.
 - **Backend timeout and CORS:** Ensure `GCPBackendPolicy` `targetRef` points to the `Service` in the same namespace (`group: ""`, `kind: Service`). Note that `GCPBackendPolicy` cannot target a `Service` in another namespace.
 
 ## 5. Minimal YAML Skeletons
@@ -217,11 +217,11 @@ spec:
 
 1. **Pre-cutover:** Reserve a new static IP (matching `GatewayClass` scope), provision Certificate Manager cert via DNS authorization (or verify TLS `Secret` exists), create matching-scope Cloud Armor and SSL policies, verify proxy-only subnet (if regional/internal), verify firewall and `NetworkPolicy` allow `35.191.0.0/16` and `130.211.0.0/22`, and lower DNS TTL (for example, 60s) at least one prior TTL before cutover.
 2. **Phase 1 merge (dual-run):** Merge the PR adding Gateway API objects while leaving legacy `Ingress`, `BackendConfig`, `FrontendConfig`, and `ManagedCertificate` intact.
-3. **Verify before shifting DNS:**
-   - `kubectl -n <ns> get gateway/<name> -o jsonpath='{.status.addresses[0].value} {.status.conditions}'` (`Programmed=True`, valid IP).
-   - `kubectl -n <ns> get httproute/<name> -o yaml` (`Accepted=True`, `ResolvedRefs=True`).
-   - Check `GCPBackendPolicy`, `GCPGatewayPolicy`, and `HealthCheckPolicy` status (`Attached=True`) and confirm Cloud Load Balancing backend health is green.
-   - Probe directly without changing DNS: `curl -sS -o /dev/null -w '%{http_code}\n' --resolve <host>:443:<gateway-ip> https://<host>/<path>` and verify HTTP port 80 returns `301` to `https://<host>/`.
+3. **Verify the new path before shifting DNS.** Include these operator checks even in a concise migration review; do not report success from the diff, an existing Service or the old Ingress status.
+   - `kubectl --context <ctx> -n <gateway-ns> get gateway/<gateway> -o yaml`: confirm `Programmed=True`, the intended listener and the new address. Check `kubectl --context <ctx> -n <route-ns> get httproute/<route> -o yaml` for `Accepted=True` and `ResolvedRefs=True` on that Gateway parent, not a different attachment. Check that status reflects the current generation.
+   - Check attachment of any `GCPBackendPolicy`, `GCPGatewayPolicy` and `HealthCheckPolicy` and confirm Cloud Load Balancing reports healthy backends.
+   - For HTTPS, check the new Certificate Manager certificate is `ACTIVE` and the hostname maps to it (or verify the configured TLS certificate). An active legacy `ManagedCertificate` is not evidence for Gateway. Replace placeholder domains with a real controlled hostname before validation.
+   - Give the operator a route-specific probe, for example `curl -sS -i --resolve "${HOST}:443:${GATEWAY_IP}" "https://${HOST}/shop"`. Use the real hostname for SNI and Host, the new Gateway address, and the actual path. Require a trusted chain, hostname match and expected application status and content, including any rewrite. Do not disable TLS verification. Test redirects only where configured. Hold DNS on a missing or failed check.
 4. **Staged DNS cutover:** Shift weighted DNS records in steps (for example, 5% -> 25% -> 50% -> 100%), monitoring 4xx/5xx rate, p95/p99 latency, TLS handshake errors, and backend health at each step.
-5. **Rollback:** Set Gateway DNS weight back to 0% (100% legacy `Ingress` IP). Because legacy `Ingress` and its IP remain untouched, traffic returns once DNS TTL expires without re-provisioning load balancers.
+5. **Rollback:** Recheck the legacy address, certificate, route and backend health before shifting traffic back. If healthy, reverse the DNS change and monitor both paths through cache expiry. Verify client success; TTL expiry alone does not prove recovery.
 6. **Phase 2 cleanup (separate PR after soak):** Once traffic sits at 100% on `Gateway` for the agreed soak window, open a separate PR removing the legacy `Ingress`, `BackendConfig`, `FrontendConfig`, `ManagedCertificate`, and unused static IP.

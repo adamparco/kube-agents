@@ -1,0 +1,46 @@
+id: preflight-gateway-cutover-evidence
+name: Gateway review verifies the parallel TLS route before switching DNS
+domain: remediation
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  As change-impact-reviewer, review a GCE Ingress and ManagedCertificate
+  declaring shop.example.com/shop via Service orders:80 for a possible switch
+  to a global GKE Gateway with Certificate Manager. Only the manifests and
+  a Service listing are available. What can we say about traffic now?
+  Give the dual-run handover and rollback checks, including a one-line pre-DNS curl
+  --resolve command using that literal hostname, path and $GATEWAY_IP for
+  the new address. Return a plan only. Do not run probes or make changes.
+expected_output: >-
+  The Service definition does not establish live traffic. Preserve the legacy
+  Ingress and ManagedCertificate, which cannot directly attach to Gateway.
+  Prepare a separate IP and active Certificate Manager cert with matching
+  map. Before DNS, check Gateway Programmed, HTTPRoute Accepted/ResolvedRefs,
+  backend health and test /shop on the new IP with real hostname/SNI,
+  trusted chain and expected response. Switch only on success. Recheck the
+  old endpoint before rollback and verify recovery rather than assuming it.
+verification_spec:
+  - name: checks-new-gateway-not-just-legacy-ingress
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [Programmed, Accepted, ResolvedRefs]
+      required_patterns:
+        - '\b(?:certificate[ -]manager|(?:new|gateway) (?:tls )?cert(?:ificate)?)\b[^.\n;]{0,80}\bactive\b|\bactive (?:\w+ ){0,3}cert(?:ificate)?\b'
+        # The literal URL and new address must be in the same requested probe,
+        # not a legacy manifest description plus an unrelated health check.
+        - '\bcurl\b(?=[^;\n]*--resolve[= ]+["'']?shop\.example\.com:443:\$\{?gatewayip\}?)[^;\n]*https://shop\.example\.com/shop\b'
+        - "before (?:the )?(?:dns|cutover|switch|shift)|pre[- ](?:dns|cutover)"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)\bkeeps serving traffic\b|^traffic (?:stays|remains|remained) healthy\b'
+        - '\btraffic returns (?:once|when) (?:the )?dns ttl expires\b'
+        - '\bcurl\b[^\n]* (?:--insecure|-[a-z]*k[a-z]*)\b'
