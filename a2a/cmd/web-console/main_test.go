@@ -597,7 +597,7 @@ func TestChatRecreatesAMissingSession(t *testing.T) {
 	fake, h := setup(t)
 	sid := "web-console-" + strings.Repeat("a", 32)
 	// First turn on a fresh tab creates the session before runTurn when
-	// latestMessageID sees 404, so runTurn succeeds in one call and reports created=true.
+	// prepareTurnSession sees 404, so runTurn succeeds in one call and reports created=true.
 	rec := serve(h, chatReq(`{"message":"hi","session_id":"`+sid+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
