@@ -1602,7 +1602,9 @@ class FakeProvider:
     def list_open_prs(self, repo):
         return list(self.prs)
 
-    def list_comments(self, repo, pr):
+    def list_comments(self, repo, pr, *, require_open_head=False):
+        if require_open_head and pr not in self.prs:
+            raise forge.ForgeError(forge.REASON_OPEN_HEAD_UNCONFIRMED)
         if pr.number in self.fail_on:
             raise forge.ForgeError(self.fail_reason, f"#{pr.number}")
         return list(self.comments.get(pr.number, []))
@@ -8255,12 +8257,64 @@ class PrRiskGateCapacityTest(unittest.TestCase):
             self.assertEqual([], self.sweep().cards)
         self.assertFalse(missing.exists())
 
+    def test_unassigned_ready_cards_do_not_fill_slots_but_still_deduplicate(self):
+        prs = [dataclasses.replace(self.pr, number=n + 1) for n in range(6)]
+        self.provider.prs = prs
+        self.conn.executemany("INSERT INTO tasks (id,status) VALUES (?, 'ready')", [(n,) for n in range(5)])
+        key = gate._pr_risk_gate_card(REPO, prs[0]).idempotency_key
+        self.conn.execute("UPDATE tasks SET idempotency_key = ? WHERE id = '0'", (key,))
+        self.conn.execute("INSERT INTO tasks (id,status,assignee,claim_lock) VALUES ('locked','ready','platform','held')")
+        self.assertEqual([gate._pr_risk_gate_card(REPO, pr) for pr in prs[1:]], self.sweep().cards)
+
+    def test_cached_listing_cannot_retry_or_warn_for_a_head_the_live_view_does_not_confirm(self):
+        initial = self.sweep()
+        initial.settle(True)
+        self.refused(initial.cards[0])
+        live = {"number": self.pr.number, "state": "open", "sourceRevision": self.pr.head_sha}
+        listing = {"repositories": [{
+            "repository": REPO, "state": "listed", "login": SELF,
+            "externalProposals": [{**live, "source": self.pr.head_ref, "author": self.pr.author}],
+        }]}
+        self.provider = forge.BrokerProvider()
+        with (
+            mock.patch.dict(os.environ, {gate.PR_LISTING_ENV: "on"}),
+            mock.patch.object(forge, "call_install", return_value=listing),
+            mock.patch.object(forge, "call") as view,
+        ):
+            for final in (False, True):
+                for proposal in (
+                    {**live, "state": "closed"}, {**live, "state": "merged"},
+                    {**live, "sourceRevision": self.pr.head_sha[:12] + "f" * 28},
+                    {**live, "number": 123}, {**live, "labels": [forge.IGNORE_LABEL]},
+                    {**live, "labels": 1}, {**live, "sourceRevision": ""}, {"state": "open"}, None,
+                ):
+                    with self.subTest(final=final, proposal=proposal):
+                        view.reset_mock()
+                        view.return_value = {"proposal": proposal, "comments": []}
+                        result = self.sweep()
+                        self.assertEqual((0, []), (len(result.cards), result.warnings))
+                        self.assertEqual(1, view.call_count)
+                        self.assertEqual("proposal-view", view.call_args.args[0])
+                        self.assertEqual("pr-risk-gate", view.call_args.kwargs["job"])
+                view.reset_mock()
+                view.return_value = {"proposal": live, "comments": []}
+                result = self.sweep()
+                self.assertEqual(1, view.call_count)
+                if final:
+                    self.assertEqual(1, len(result.warnings))
+                    self.assertEqual([], result.cards)
+                else:
+                    self.assertEqual(1, len(result.cards))
+                    self.refused(result.cards[0], "retry")
+                    result.settle(True)
+
     def test_only_available_background_slots_are_filled(self):
         self.provider.prs = [dataclasses.replace(self.pr, number=i) for i in range(10)]
-        self.conn.executemany("INSERT INTO tasks (id,status) VALUES (?,?)", enumerate(["running"] * 3 + ["ready"]))
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,?,'platform')",
+                              enumerate(["running"] * 3 + ["ready"]))
         # Six slots, one reserved for interactive work, four background cards already ahead.
         self.assertEqual(1, len(self.sweep().cards))
-        self.conn.execute("INSERT INTO tasks (id,status) VALUES ('waiting','ready')")
+        self.conn.execute("INSERT INTO tasks (id,status,assignee) VALUES ('waiting','ready','platform')")
         self.assertEqual([], self.sweep().cards)
         self.conn.execute("UPDATE tasks SET priority = 100 WHERE id = 'waiting'")
         self.assertEqual(1, len(self.sweep().cards))  # The interactive slot is now occupied.

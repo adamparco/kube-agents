@@ -107,6 +107,7 @@ import kubeagents_switches
 import post_merge_check
 import post_merge_report
 import post_merge_stepdown
+import pr_review_attempts
 import pr_triggers
 import repo_ref
 import script_log
@@ -523,20 +524,19 @@ PR_RISK_GATE_JOB = "pr-risk-gate"
 PR_RISK_GATE_SHA_LEN = 12
 PR_RISK_GATE_PUSH_GRACE_SECONDS = 900
 PR_RISK_GATE_DISABLED_VALUES = frozenset({"0", "false", "no", "off"})
-PR_RISK_GATE_KEY_PREFIX = "pr-risk-gate-"
+PR_RISK_GATE_KEY_PREFIX = pr_review_attempts.KEY_PREFIX
 PR_RISK_GATE_KEY_GLOB = PR_RISK_GATE_KEY_PREFIX + "*"
 # Hermes deduplicates even against a blocked card. One distinct, stable key
 # buys one more admission attempt, including after a partial batch or a crash.
-PR_RISK_GATE_RETRY_SUFFIX = "-slot-retry"
+PR_RISK_GATE_RETRY_SUFFIX = pr_review_attempts.RETRY_SUFFIX
 PR_RISK_GATE_FINAL_REFUSAL = 2
-PR_RISK_GATE_INTRO = (
-    "An open non-agent pull request needs automated pre-merge disruption and risk review: "
+PR_RISK_GATE_INTRO = pr_review_attempts.INTRO_PREFIX + (
     "**{repo}#{number}** (head branch `{branch}`, head SHA `{sha}`).\n"
 )
 PR_RISK_GATE_EVENT_KIND = "kind"
 PR_RISK_GATE_EVENT_FROM = "source_status"
 PR_RISK_GATE_EVENT_REASON = "reason"
-PR_RISK_GATE_CAPACITY = "capacity"
+PR_RISK_GATE_CAPACITY = pr_review_attempts.CAPACITY
 PR_RISK_GATE_READY = "ready"
 # kanban_admission.refuse_overdue_ready, not the running worker's RSS cap.
 PR_RISK_GATE_SLOT_WAIT = re.compile(
@@ -554,7 +554,13 @@ PR_RISK_GATE_NO_SLOT = (
     "**{pr} ({sha}) still needs review.** No worker was available on either attempt. Please review the change manually."
 )
 PR_RISK_GATE_READ_ERROR = "github_scan_gate: deferring PR reviews; board unreadable: {error}\n"
-PR_RISK_GATE_OCCUPIED = "SELECT priority, idempotency_key FROM tasks WHERE status IN ('ready', 'running')"
+# An unassigned or claimed ready row is not in the dispatcher's runnable
+# queue, but still owns its idempotency key.
+PR_RISK_GATE_OCCUPIED = """
+    SELECT priority, idempotency_key,
+           status = 'running' OR (claim_lock IS NULL AND trim(coalesce(assignee, '')) <> '')
+      FROM tasks WHERE status IN ('ready', 'running')
+"""
 PR_RISK_GATE_ORIGINS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_task_origins'"
 PR_RISK_GATE_ORIGIN_BATCH = 128
 PR_RISK_GATE_ORIGIN_LOOKUP = "SELECT task_id FROM kanban_task_origins WHERE origin = ?"
@@ -5610,7 +5616,7 @@ def _scheduled_pr_refusals(conn: sqlite3.Connection) -> Iterator[tuple[str, str,
 def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
     """Bound this tick by background slots and find never-started reviews.
 
-    Treat ready work as ahead of us. This is a conservative snapshot, not a
+    Count assigned, unclaimed ready work ahead of us. This is a snapshot, not a
     reservation: the dispatcher still enforces its host-wide admission rules.
     Never open a write connection or hold a board read across a forge call.
     """
@@ -5633,10 +5639,10 @@ def _pr_risk_gate_window(budget: int) -> _PrReviewWindow:
 
     try:
         with closing(kanban_session_cards.open_board(str(board))) as conn:
-            for priority, key in conn.execute(PR_RISK_GATE_OCCUPIED):
+            for priority, key, occupies_slot in conn.execute(PR_RISK_GATE_OCCUPIED):
                 if isinstance(key, str) and key.startswith(PR_RISK_GATE_KEY_PREFIX):
                     window.active.add(key.removesuffix(PR_RISK_GATE_RETRY_SUFFIX))
-                if limit is not None:
+                if occupies_slot and limit is not None:
                     limit -= 1
                     if not is_user or not is_user(priority):
                         background -= 1
@@ -5900,7 +5906,14 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
             marker = f"<!-- kube-agents-pr-gate:{pr.head_sha[:PR_RISK_GATE_SHA_LEN]} -->"
             already_reviewed = False
             try:
-                for comment in provider.list_comments(repo, pr):  # type: ignore[union-attr]
+                # A cached listing can outlive the PR or its head. Require the
+                # live proposal from this same comments read before reopening
+                # or reporting a previously refused inspection.
+                if refusals:
+                    comments = provider.list_comments(repo, pr, require_open_head=True)  # type: ignore[union-attr]
+                else:
+                    comments = provider.list_comments(repo, pr)  # type: ignore[union-attr]
+                for comment in comments:
                     if viewer_key and forge.normalise_login(comment.author) == viewer_key and marker in (comment.body or ""):
                         already_reviewed = True
                         break
