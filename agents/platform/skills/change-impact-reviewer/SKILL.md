@@ -119,7 +119,9 @@ In maintenance rollups, use **Count targets before grouping** in the shared outp
 
 When running `maintenance-policy-precedence` (`advisory`) proactively on schedule or event with findings (such as unexpected auto-upgrades or maintenance exclusions expiring within 14 days), open or update one deduplicated fleet-level rollup forge issue in the primary `gitops` repository via the `version-control` skill (`issue list`, `label ensure`, `issue create`, `issue comment`, label `kube-agents:advisory`) carrying `<!-- kube-agents-finding:maintenance-policy-precedence:<fingerprint> -->` (never open a PR or duplicate an existing open issue; on scheduled clean runs with zero findings and zero errors, emit `[SILENT]` unless a clean receipt is requested).
 
-When the `record_outcome` MCP tool is available (or an explicit `outcome_ledger.db` SQLite database path is configured), record a `kube-agents.outcome/v1` entry with exact `command_receipts`, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary` (for incoming PR-gate reviews where `trigger_kind` is `pr`, keep `pr.state` as `none` and reference the reviewed PR in `trigger_id`/`evidence_refs` because non-`none` `pr.state` tracks agent-opened PRs; via `record_outcome` in-cluster, which writes to `outcome_ledger.db`, or locally via CLI):
+Keep each Fleet Query `receipt_bundle` and pass it unchanged in `receipt_bundles` per **Outcome receipts** in the shared output standard. Reserve `command_receipts` for other reads.
+
+When the `record_outcome` MCP tool is available (or an explicit `outcome_ledger.db` SQLite database path is configured), record a `kube-agents.outcome/v1` entry with receipts, `status` (`clean`, `findings`, `blocked`, or `error`), and `verdict_summary` (for incoming PR-gate reviews where `trigger_kind` is `pr`, keep `pr.state` as `none` and reference the reviewed PR in `trigger_id`/`evidence_refs` because non-`none` `pr.state` tracks agent-opened PRs; via `record_outcome` in-cluster, which writes to `outcome_ledger.db`, or locally via CLI):
 
 ```bash
 python3 -m agentic.ledger record --db <ledger-db> --input <outcome-path>

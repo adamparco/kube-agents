@@ -61,6 +61,31 @@ refinement proposals, and a bounded-concurrency HTTP server.
   in-pod. It emits structured proposals, PR markdown, and suggested unified
   diffs targeting `.kube-agents/criteria/<pack>.yaml`.
 
+## Fleet Query receipts
+
+Pass a list of intact `receipt_bundle` objects from this run as `receipt_bundles`
+in the outcome sent to `record_outcome` or `agentic.ledger record`. Keep
+`command_receipts` for other reads. For example, to join a saved K8s summary
+with an outcome locally without retyping any hashes:
+
+```bash
+jq --slurpfile query summary.json '.receipt_bundles = [$query[].receipt_bundle]' outcome.json |
+  PYTHONPATH=agents/platform/scripts python3 -m agentic.ledger record --db ledger.db --input -
+```
+
+Each bundle samples up to eight reads. A run accepts up to 32 bundles. Fleet
+Query records the UTC completion time and hashes complete stdout or the allowed
+HTTP response body per page, before filtering rows. GCP multi-project queries
+return a bundle per project. The handoff uses fixed operation labels, never
+arguments, URLs, excerpts or raw output. Failed, partial or refused reads have
+no output digest. Cached reads, local input files, overflow and invalid bundles
+leave gap counts in `evidence_refs`. Receipt coverage counts recorded rows only.
+
+The checksum catches copy errors, not fabricated or replayed evidence. Bundles
+are untrusted input. They neither verify execution nor promote an outcome.
+For commands without a collector, leave missing fields empty. Never substitute
+a command, summary, file, excerpt or packet hash for a stdout digest.
+
 ## CLI Usage
 
 Run with `PYTHONPATH=agents/platform/scripts python3 -m agentic.ledger <cmd>`:
