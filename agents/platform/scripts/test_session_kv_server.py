@@ -10823,6 +10823,127 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
         self.assertEqual(len(detail["comments"]), 1)
         self.assertEqual(self.client.get("/v1/tasks/no-such-task").status_code, 404)
 
+    def _slot_refused_incident(self):
+        """The routing turn succeeded, but Hermes blocked its ready card without spawning a worker."""
+        sid = "k8s-evt-1234abcd"
+        row_id = session_kv_server.record_intercepted_event(
+            cluster="gke-1", namespace="prod", workload="profile", object_uid="u1", object_kind="Pod",
+            reason="FailedMount", message="mount failed", severity="Critical", occurrences=1, notified=True,
+            session_id=sid, fold_key="profile",
+        )
+        session_kv_server.mark_triage_state(row_id, "started")
+        self._create_kanban_schema()
+        with sqlite3.connect(self.kanban_path) as conn:
+            conn.execute(session_kv_server.KANBAN_TASK_ORIGINS_SCHEMA)
+            conn.executescript("""
+                ALTER TABLE tasks ADD COLUMN block_kind TEXT;
+                ALTER TABLE task_runs ADD COLUMN worker_pid INTEGER;
+                ALTER TABLE task_runs ADD COLUMN claim_lock TEXT;
+                ALTER TABLE task_runs ADD COLUMN last_heartbeat_at INTEGER;
+                ALTER TABLE task_runs ADD COLUMN step_key TEXT;
+                INSERT INTO kanban_task_origins (task_id, origin) VALUES ('t_1', 'event');
+            """)
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, session_id, created_at, block_kind) "
+                "VALUES ('t_1', 'Triage prod/Pod/profile (FailedMount) on gke-1', 'cluster-a', 'blocked', ?, 100, 'capacity')",
+                (sid,),
+            )
+            # A ready refusal has a synthetic run, not an empty history.
+            reason = "capacity: the card waited 602 s for a worker slot against the 600 s bound; the install cannot take this now."
+            conn.execute(
+                "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at, summary) "
+                "VALUES ('t_1', 'blocked', 'blocked', 702, 702, ?)", (reason,),
+            )
+            conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES ('t_1', 1, 'blocked', ?, 702)",
+                (json.dumps({"kind": "capacity", "reason": reason, "source_status": "ready", "recurrences": 1}),),
+            )
+        return sid
+
+    def test_worker_slot_refusal_reports_unstarted_diagnosis_without_replaying_the_alert(self):
+        sid = self._slot_refused_incident()
+        event = self.client.get("/v1/intercepted-events").json()["events"][0]
+        self.assertEqual(event["status"], "triage_aborted")
+        self.assertIn("worker slot", event["triage_error"])
+        self.assertIn("retry", event["triage_error"])
+        self.assertEqual(event["message"], "mount failed")
+        task = self.client.get(f"/v1/sessions/{sid}/tasks").json()["tasks"][0]
+        self.assertEqual((task["status"], task["error"]), ("blocked", event["triage_error"]))
+        self.assertFalse(task["live_steps"])
+        # The read must leave the admission receipt, fold anchor and block intact.
+        with closing_db() as conn:
+            self.assertEqual([tuple(r) for r in conn.execute(
+                "SELECT notified, triage_state, fold_key FROM intercepted_events"
+            )], [(1, "started", "profile")])
+        with sqlite3.connect(self.kanban_path) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM tasks").fetchall(), [("blocked",)])
+            self.assertEqual(conn.execute("SELECT kind FROM task_events").fetchall(), [("blocked",)])
+            conn.execute("UPDATE tasks SET status = 'ready', block_kind = NULL")
+        # An operator's retry wins over the old capacity block immediately.
+        self.assertEqual(self.client.get("/v1/intercepted-events").json()["events"][0]["status"], "injected")
+        self.assertIsNone(self.client.get(f"/v1/sessions/{sid}/tasks").json()["tasks"][0]["error"])
+
+    def test_slot_refusal_needs_an_unambiguous_current_event_and_no_worker(self):
+        sid = self._slot_refused_incident()
+        changes = (
+            "UPDATE tasks SET status = 'archived'",
+            "UPDATE tasks SET block_kind = 'needs_input'",
+            "UPDATE tasks SET assignee = 'platform'",
+            "UPDATE kanban_task_origins SET origin = 'issue'",
+            "UPDATE task_events SET payload = json_set(payload, '$.source_status', 'running')",
+            "UPDATE task_events SET payload = json_set(payload, '$.kind', 'capability')",
+            "UPDATE task_events SET payload = 'malformed'",
+            "UPDATE task_events SET run_id = NULL",
+            "UPDATE task_runs SET worker_pid = 91",
+            "UPDATE task_runs SET ended_at = started_at + 1",
+            "INSERT INTO task_runs (task_id, status) VALUES ('t_1', 'completed')",
+            "INSERT INTO task_events (task_id, kind) VALUES ('t_1', 'unblocked')",
+            "INSERT INTO tasks (id, session_id, assignee, created_at) SELECT 't_2', session_id, 'platform', 101 FROM tasks",
+            "DROP TABLE kanban_task_origins",
+        )
+        for i, change in enumerate(changes):
+            board = shutil.copyfile(self.kanban_path, self.root / f"variant-{i}.db")
+            with self.subTest(change=change), patch.object(session_kv_server, "KANBAN_DB_PATH", str(board)):
+                with sqlite3.connect(board) as conn:
+                    conn.execute(change)
+                event = self.client.get("/v1/intercepted-events").json()["events"][0]
+                self.assertEqual(event["status"], "injected")
+                self.assertNotIn("triage_error", event)
+                task = self.client.get(f"/v1/sessions/{sid}/tasks?limit=1").json()["tasks"][0]
+                self.assertIsNone(task["error"])
+
+    def test_slot_refusal_only_updates_a_native_admitted_diagnosis(self):
+        sid = self._slot_refused_incident()
+        for update, status in (
+            ("notified = 0", "suppressed"),
+            ("notified = 0, delivery_error = 'unconfirmed'", "undelivered"),
+            ("duplicate_of = 9", "folded"),
+            ("excluded = 1", "excluded"),
+            ("triage_state = 'pending'", "injected"),
+            ("triage_route = 'watcher'", "injected"),
+            ("reason = 'ControllerStall'", "injected"),
+            ("reason = 'OutOfBandChange'", "injected"),
+            ("reason = 'signal:github'", "injected"),
+        ):
+            with self.subTest(update=update), closing_db() as conn:
+                conn.execute("UPDATE intercepted_events SET notified=1, delivery_error='', duplicate_of=NULL, excluded=0, "
+                             "triage_state='started', triage_route='', reason='FailedMount'")
+                conn.execute(f"UPDATE intercepted_events SET {update}")
+                conn.commit()
+                event = self.client.get("/v1/intercepted-events?since_id=0").json()["events"][0]
+                self.assertEqual(event["status"], status)
+                self.assertNotIn("triage_error", event)
+                self.assertIsNone(self.client.get(f"/v1/sessions/{sid}/tasks").json()["tasks"][0]["error"])
+
+    def test_slot_refusal_cannot_be_attributed_to_one_of_two_alerts_in_a_shared_session(self):
+        sid = self._slot_refused_incident()
+        self._ledger_row_aged(sid, 1)
+        # The second row is outside this page. The board still has just one blocked card.
+        event = self.client.get("/v1/intercepted-events?since_id=0&limit=1").json()["events"][0]
+        self.assertEqual(event["status"], "injected")
+        self.assertNotIn("triage_error", event)
+        self.assertIsNone(self.client.get(f"/v1/sessions/{sid}/tasks").json()["tasks"][0]["error"])
+
     def test_kanban_task_feeds_carry_the_cards_origin_stamp(self):
         import sqlite3
 

@@ -402,10 +402,44 @@ FEED_STATUS_BACKLOG = "backlog"
 # Checked first: its `notified` is 0, and it was never offered to chat, so it is
 # neither suppressed nor filtered.
 FEED_STATUS_EXCLUDED = "excluded"
-# The alert was admitted and its triage turn never started: the retries ran out,
-# or the start was queued past `TRIAGE_QUEUE_WAIT_LIMIT_S` and its one attempt
-# failed (`triage_state = aborted`).
+# The alert was admitted but its triage never ran. Either the routing turn
+# never started (`triage_state = aborted`), or the board confirms its sole
+# diagnosis stopped in the queue (`_slot_refusals`, read time only).
 FEED_STATUS_TRIAGE_ABORTED = "triage_aborted"
+TRIAGE_SLOT_ERROR = (
+    "Triage never started because no worker slot was available within the queue limit. "
+    "It won't retry automatically. If the problem persists after the queue clears, you can ask for a retry."
+)
+# Hermes records even a ready-lane refusal as a synthetic blocked run. Match
+# the current block to that run, not to the words of a summary or a title.
+# A running worker's memory refusal is also capacity, but not from ready.
+# A second card (e.g. a dependent proposal) or a prior run is ambiguous.
+_SLOT_REFUSALS_SQL = """
+    WITH sole AS (
+        SELECT session_id, MIN(id) AS id FROM tasks WHERE session_id IN ({marks})
+        GROUP BY session_id HAVING COUNT(*) = 1
+    )
+    SELECT t.session_id, t.id FROM sole
+    JOIN tasks t ON t.id = sole.id
+    JOIN task_events e ON e.id = (
+        SELECT MAX(id) FROM task_events WHERE task_id = t.id AND kind IN ('blocked', 'unblocked', 'gave_up')
+    )
+    JOIN task_runs r ON r.task_id = t.id AND r.id = e.run_id
+    WHERE t.status = 'blocked' AND t.block_kind = 'capacity' AND t.assignee GLOB 'cluster-?*'
+      AND e.kind = 'blocked' AND CASE WHEN json_valid(e.payload) THEN
+          json_extract(e.payload, '$.kind') = 'capacity' AND json_extract(e.payload, '$.source_status') = 'ready' END
+      AND r.status = 'blocked' AND r.outcome = 'blocked' AND r.started_at = r.ended_at
+      AND r.worker_pid IS NULL AND r.claim_lock IS NULL AND r.last_heartbeat_at IS NULL AND r.step_key IS NULL
+      AND r.error IS NULL AND COALESCE(t.result, '') = ''
+      AND NOT EXISTS (SELECT 1 FROM task_runs prior WHERE prior.task_id = t.id AND prior.id != r.id)
+"""
+_EVENT_ORIGINS_SQL = "SELECT task_id FROM kanban_task_origins WHERE origin = ? AND task_id IN ({marks})"
+# Shared sessions cannot attribute one card to one alert. Only a unique
+# receipt can establish that this was a native event sent to Hermes.
+_SLOT_RECEIPTS_SQL = """
+    SELECT session_id, reason, triage_route, triage_state, notified, duplicate_of, excluded
+    FROM intercepted_events WHERE session_id IN ({marks}) GROUP BY session_id HAVING COUNT(*) = 1
+"""
 # The severity the inject route filters out of chat (see `inject_message`).
 FEED_FILTERED_SEVERITY = "Info"
 # `notified` value stamped on a ledger row when the alert was admitted and
@@ -13063,6 +13097,36 @@ def _feed_status(
     return FEED_STATUS_SUPPRESSED
 
 
+def _slot_refusals(session_ids: Sequence[str], conn: Optional[sqlite3.Connection] = None) -> dict[str, str]:
+    """Session to stopped diagnosis, batched per page. Unknown is not a refusal."""
+    if not session_ids:
+        return {}
+    try:
+        with (nullcontext(conn) if conn is not None else closing(_read_only(_kanban_db_path()))) as board:
+            refused = dict(_ids_where_in(board, _SLOT_REFUSALS_SQL, session_ids))
+            if not refused:
+                return {}
+            # Keep the indexed stamp read separate from Hermes' own tables.
+            origins = _ids_where_in(board, _EVENT_ORIGINS_SQL, list(refused.values()), (ORIGIN_EVENT,))
+            event_cards = {row[0] for row in origins}
+        sessions = [sid for sid, task_id in refused.items() if task_id in event_cards]
+        if not sessions:
+            return {}
+        with closing(_read_only(SESSION_KV_DB_PATH)) as ledger:
+            receipts = _ids_where_in(ledger, _SLOT_RECEIPTS_SQL, sessions)
+        return {
+            row["session_id"]: refused[row["session_id"]] for row in receipts
+            if row["notified"] and not row["excluded"] and row["duplicate_of"] is None
+            and row["triage_state"] == TRIAGE_STATE_STARTED and row["triage_route"] in ("", TRIAGE_ROUTE_LEGACY)
+            and row["reason"] not in (DRIFT_LEDGER_REASON, STALL_LEDGER_REASON)
+            and not row["reason"].startswith(SIGNAL_LEDGER_REASON_PREFIX)
+        }
+    except sqlite3.Error as exc:
+        # A missing, busy or older board must not hide an otherwise readable ledger.
+        logger.debug("Cannot confirm triage slot refusals: %s", exc)
+        return {}
+
+
 @app.get("/v1/intercepted-events", dependencies=[Depends(verify_api_key)])
 def list_intercepted_events(
     since_id: Optional[int] = None,
@@ -13144,6 +13208,18 @@ def list_intercepted_events(
         }
         for row in rows[:limit]
     ]
+    # `started` acknowledges the routing turn, not a worker. Keep that receipt,
+    # quota and dedup anchor intact. A retry or drop clears this view on read.
+    candidates = [
+        event for row, event in zip(rows, events)
+        if row["triage_state"] == TRIAGE_STATE_STARTED and event["status"] == FEED_STATUS_INJECTED
+        and event["session_id"].startswith(WATCHER_SESSION_PREFIX)
+    ]
+    refused = _slot_refusals([event["session_id"] for event in candidates])
+    for event in candidates:
+        if event["session_id"] in refused:
+            event["status"] = FEED_STATUS_TRIAGE_ABORTED
+            event["triage_error"] = TRIAGE_SLOT_ERROR
     cursor_floor = since_id if since_id is not None else 0
     return {
         "events": events,
@@ -13334,6 +13410,12 @@ def _session_task_rows(conn: sqlite3.Connection, session_id: str, limit: int) ->
     feed = _task_rows(conn, "WHERE t.session_id = ?", (session_id,), "t.created_at, t.id", limit)
     if not feed["tasks"]:
         return feed
+    first = feed["tasks"][0]
+    if (
+        session_id.startswith(WATCHER_SESSION_PREFIX) and first["status"] == BOARD_ACTION_STUCK_STATUS
+        and not first["error"] and _slot_refusals([session_id], conn).get(session_id) == first["id"]
+    ):
+        first["error"] = _scrub_worker_step_text("reply", TRIAGE_SLOT_ERROR)
     run_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_runs)")}
     meta_select = ", metadata" if "metadata" in run_cols else ", NULL AS metadata"
     with _WorkerStepReader(_feed_data_root()) as reader:
