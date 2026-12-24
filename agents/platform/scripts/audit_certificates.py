@@ -4,11 +4,11 @@
 Discovers whether cert-manager.io CRDs exist (full, partial, or absent), audits
 Certificates, Issuers, ClusterIssuers and GKE ManagedCertificates, and counts
 CertificateRequests in parallel. Emits CLEAN_AUDIT_STOP: YES only when every queried kind
-was read and no Certificate is unready, expired, renewal-overdue or failing issuance, no
+was read and every Certificate is Ready, beyond the warning window and free of renewal errors, no
 Issuer is unready, and no ManagedCertificate is outside Active. Native kubernetes.io/tls
 Secrets are not read by this collector so private key material is not pulled across the
 credential proxy, and native TLS expiry is therefore not inspected.
-Part of kube-agents #3285.
+With --namespace, inspect only the requested Certificates and make no cluster-wide verdict.
 """
 
 from __future__ import annotations
@@ -16,15 +16,18 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 import unicodedata
 
+from agentic.capabilities import CapabilityError, get_pack, merge_criteria
 import collector_run
 from untrusted_text import sub_folded
 
@@ -34,8 +37,22 @@ JSON_OUTPUT = "json"
 KUBECTL_CHUNK_SIZE_FLAG = collector_run.KUBECTL_CHUNK_SIZE_FLAG
 KUBECTL_CHUNK_SIZE_ARG = collector_run.KUBECTL_CHUNK_SIZE_ARG
 
+EXPIRY_PACK = "cert-and-secret-expiry"
+CRITICAL_DAYS = "critical_days"
+WARN_DAYS = "warn_days"
+LIFETIME_FIELDS = ("duration", "renewBefore", "renewBeforePercentage")
+CRITICAL = "critical"
+WARNING = "warning"
+INFO = "info"
+UNEVALUATED = "unevaluated"
+UNKNOWN = "Unknown"
+UTC_SUFFIX = "+00:00"
+UTC_DESIGNATOR = "Z"
+CERT_NAME_RE = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
+NAMESPACE_FLAG = "-n"
 CERT_MANAGER_GROUP = "cert-manager.io"
 CERTIFICATES_CRD = "certificates.cert-manager.io"
+GET_CERTIFICATES = ("get", CERTIFICATES_CRD)
 ISSUERS_CRD = "issuers.cert-manager.io"
 CLUSTER_ISSUERS_CRD = "clusterissuers.cert-manager.io"
 CERTIFICATE_REQUESTS_CRD = "certificaterequests.cert-manager.io"
@@ -129,6 +146,51 @@ ONE_DAY = timedelta(days=1)
 UNREAD_COUNT_TEXT = "unread (listing failed; see the verdict below)"
 
 
+@dataclass(frozen=True)
+class ExpiryPolicy:
+    critical_days: int
+    warn_days: int
+    sources: tuple[str, ...]
+
+    def urgency(self, remaining: timedelta, healthy: bool) -> str:
+        # Compare the interval, not the integer days printed in the fleet summary.
+        if remaining <= self.critical_days * ONE_DAY:
+            return CRITICAL
+        if not healthy or remaining <= self.warn_days * ONE_DAY:
+            return WARNING
+        return INFO
+
+
+def load_expiry_policy(repo_dir: Path | None = None, runtime_overlay_dir: Path | None = None) -> ExpiryPolicy | None:
+    """Resolve the same validated defaults and overrides as a capability run."""
+    if any(path is not None and not path.is_dir() for path in (repo_dir, runtime_overlay_dir)):
+        return None
+    try:
+        pack = get_pack(EXPIRY_PACK, repo_dir=repo_dir)
+        criteria = merge_criteria(pack.data, repo_dir=repo_dir, runtime_overlay_dir=runtime_overlay_dir)
+        critical, warn = criteria.merged[CRITICAL_DAYS], criteria.merged[WARN_DAYS]
+        if type(critical) is int and type(warn) is int and min(critical, warn) > 0:
+            return ExpiryPolicy(critical, warn, criteria.sources)
+    except (CapabilityError, KeyError, OSError):
+        # Don't replace invalid policy with guesses or echo untrusted overlay contents.
+        return None
+    return None
+
+
+def _print_policy(policy: ExpiryPolicy | None, now: datetime) -> None:
+    if policy is None:
+        print(f"{EXPIRY_PACK}: criteria unavailable or invalid; urgency={UNEVALUATED}")
+    else:
+        print(f"{EXPIRY_PACK}: asOf={_utc(now)} source={','.join(policy.sources)} "
+              f"critical_days={policy.critical_days} warn_days={policy.warn_days}")
+
+
+def _utc(value: datetime | None) -> str:
+    if value is None:
+        return UNEVALUATED
+    return value.astimezone(timezone.utc).isoformat().removesuffix(UTC_SUFFIX) + UTC_DESIGNATOR
+
+
 def _is_printable_cell_char(ch: str) -> bool:
     code = ord(ch)
     if ch.isspace():
@@ -161,12 +223,12 @@ def _parse_rfc3339(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        dt = datetime.fromisoformat(value.replace(UTC_DESIGNATOR, UTC_SUFFIX))
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-        return None
-    return dt
 
 
 def run_cmd(
@@ -252,9 +314,133 @@ def discover_installed_crds(
     return installed, ""
 
 
+def _certificate_rows(cert_items: list[dict], now: datetime, policy: ExpiryPolicy | None) -> list[dict]:
+    cert_list = []
+
+    for item in cert_items:
+        ns = sanitize_cell(item.get("metadata", {}).get("namespace", "default"))
+        name = sanitize_cell(item.get("metadata", {}).get("name", ""))
+        spec = item.get("spec", {}) or {}
+        target_name = sanitize_cell(spec.get(CERT_SPEC_KEYS[TARGET_NAME_KEY], ""))
+        issuer_ref = spec.get(CERT_SPEC_KEYS[ISSUER_REF_KEY], {}) or {}
+        issuer_str = sanitize_cell(f"{issuer_ref.get('kind', 'Issuer')}/{issuer_ref.get('name', '')}")
+
+        status = item.get("status") or {}
+        conditions = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
+        ready_cond = next((c for c in conditions if c.get("type") == "Ready"), {})
+        observed_ready = sanitize_cell(ready_cond.get("status") or UNKNOWN)
+        is_ready = ready_cond.get("status") == "True"
+        reason = ready_cond.get("reason", "Ready" if is_ready else "NotReady")
+        message = ready_cond.get("message", "")
+        issuing_cond = next((c for c in conditions if c.get("type") == "Issuing"), {})
+        if issuing_cond.get("status") == "False" and issuing_cond.get("reason") == ISSUING_FAILED_REASON:
+            is_ready, reason, message = False, "IssuingFailed", issuing_cond.get("message", message)
+        renewal_raw = status.get("renewalTime")
+        issuing_since_dt = _parse_rfc3339(issuing_cond.get("lastTransitionTime"))
+        renewal_dt = _parse_rfc3339(renewal_raw)
+        # A renewal that went Issuing=True within the grace window is in progress, not yet overdue.
+        renewing = (
+            issuing_cond.get("status") == "True"
+            and issuing_since_dt is not None
+            and now - issuing_since_dt < RENEWAL_IN_PROGRESS_GRACE
+        )
+        if is_ready and not renewing and renewal_dt is not None and renewal_dt < now:
+            is_ready, reason = False, "RenewalOverdue"
+            message = f"renewalTime {sanitize_cell(renewal_raw)} has passed without a renewal"
+
+        not_after_raw = status.get("notAfter")
+        not_after_clean = sanitize_cell(not_after_raw)
+        days_remaining_str = "N/A"
+        is_expired = False
+        exp_dt = _parse_rfc3339(not_after_raw)
+        unreadable_fields: list[str] = []
+        if renewal_raw is not None and renewal_raw != "" and renewal_dt is None:
+            unreadable_fields.append(f"status.renewalTime ({sanitize_cell(renewal_raw) or 'unparseable'})")
+        if not_after_raw is not None and not_after_raw != "":
+            if exp_dt is None:
+                days_remaining_str = not_after_clean or "N/A"
+                unreadable_fields.append(f"status.notAfter ({not_after_clean or 'unparseable'})")
+            else:
+                delta = exp_dt - now
+                if delta <= timedelta(0):
+                    days_remaining_str = f"EXPIRED ({-delta // ONE_DAY}d ago)"
+                    is_expired = True
+                    prior_msg = sanitize_cell(message)
+                    if not is_ready and prior_msg and reason not in ("Ready", "RenewalOverdue"):
+                        message = f"notAfter {not_after_clean} has passed ({prior_msg})"
+                    else:
+                        message = f"notAfter {not_after_clean} has passed"
+                    reason = "Expired"
+                else:
+                    days_remaining_str = f"{delta // ONE_DAY}d"
+
+        if unreadable_fields and not is_expired:
+            unreadable_msg = f"could not parse RFC3339 timestamp in {', '.join(unreadable_fields)}"
+            prior_msg = sanitize_cell(message)
+            if not is_ready and prior_msg and reason != "Ready":
+                message = f"{unreadable_msg} ({prior_msg})"
+            else:
+                message = unreadable_msg
+            is_ready = False
+            reason = "UnreadableTimestamp"
+
+        remaining = exp_dt - now if exp_dt is not None else None
+        urgency = policy.urgency(remaining, is_ready) if policy and remaining is not None else UNEVALUATED
+        cert_info = {
+            "time_left": days_remaining_str if is_expired or remaining is None else str(remaining),
+            "lifetime": " ".join(f"{key}={sanitize_cell(spec[key])}" for key in LIFETIME_FIELDS if key in spec),
+            "urgency": urgency,
+            "receipt": (f"Ready={observed_ready} urgency={urgency} notAfter={_utc(exp_dt)} "
+                        f"renewalTime={_utc(renewal_dt)}"),
+            "namespace": ns,
+            "name": name,
+            "ready": is_ready and not is_expired,
+            TARGET_NAME_KEY: target_name,
+            "issuer": issuer_str,
+            "remaining": days_remaining_str,
+            "reason": sanitize_cell(reason),
+            "message": sanitize_cell(message),
+        }
+        cert_list.append(cert_info)
+    return cert_list
+
+
+def _scoped_expiry(namespace: str, certificate: str | None, env: dict[str, str], policy: ExpiryPolicy | None) -> int:
+    """One namespaced Certificate read, never discovery, events, requests or Secrets."""
+    args = [*GET_CERTIFICATES, *([certificate] if certificate else []), NAMESPACE_FLAG, namespace]
+    code, data = run_kubectl_json(args, env)
+    if code:
+        reason = sanitize_cell(data.get("error") or data.get("stderr"), UNREAD_REASON_MAX_CHARS)
+        print(f"Certificate expiry {UNEVALUATED}: {reason}")
+        return 1
+    items = [data] if certificate else data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("metadata"), dict)
+        or item["metadata"].get("namespace") != namespace
+        or not item["metadata"].get("name")
+        or (certificate and item["metadata"]["name"] != certificate)
+        for item in items
+    ):
+        print(f"Certificate expiry {UNEVALUATED}: unexpected response for this scope")
+        return 1
+    now = datetime.now(timezone.utc)
+    _print_policy(policy, now)
+    if not items:
+        print(f"No Certificates in {namespace}")
+    for row in _certificate_rows(items, now, policy):
+        print(f"{row['namespace']}/{row['name']} {row['receipt']} issuer={row['issuer']} "
+              f"remaining={row['time_left']} reason={row['reason']} {row['lifetime']}".rstrip())
+    return 0
+
+
 def audit_certificates(
     kubeconfig: str | None = None,
     *,
+    namespace: str | None = None,
+    certificate: str | None = None,
+    repo_dir: Path | None = None,
+    runtime_overlay_dir: Path | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> int:
     deadline = monotonic_fn() + COLLECTOR_BUDGET_SECONDS
@@ -264,6 +450,14 @@ def audit_certificates(
     env[SHIM_RETRY_DEADLINE_ENV] = str(SHIM_RETRY_DEADLINE_SECONDS)
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
+
+    if namespace is not None or certificate is not None:
+        if not namespace or not collector_run.NAMESPACE_SEGMENT_RE.fullmatch(namespace) or (
+            certificate is not None and not CERT_NAME_RE.fullmatch(certificate)
+        ):
+            print("A scoped lookup requires a valid namespace and, if supplied, Certificate name.", file=sys.stderr)
+            return 2
+        return _scoped_expiry(namespace, certificate, env, load_expiry_policy(repo_dir, runtime_overlay_dir))
 
     phase1_timeout = min(float(KUBECTL_TIMEOUT_SECONDS), deadline - monotonic_fn())
     installed_crds, crd_error = discover_installed_crds(env, timeout=phase1_timeout)
@@ -368,90 +562,10 @@ def audit_certificates(
     issuer_items = results.get("issuers", (1, {}))[1].get("items", [])
     ci_items = results.get("clusterissuers", (1, {}))[1].get("items", [])
 
-    # Parse Certificates
-    cert_list = []
-    unready_certs = []
     now = datetime.now(timezone.utc)
-
-    for item in cert_items:
-        ns = sanitize_cell(item.get("metadata", {}).get("namespace", "default"))
-        name = sanitize_cell(item.get("metadata", {}).get("name", ""))
-        spec = item.get("spec", {}) or {}
-        target_name = sanitize_cell(spec.get(CERT_SPEC_KEYS[TARGET_NAME_KEY], ""))
-        issuer_ref = spec.get(CERT_SPEC_KEYS[ISSUER_REF_KEY], {}) or {}
-        issuer_str = sanitize_cell(f"{issuer_ref.get('kind', 'Issuer')}/{issuer_ref.get('name', '')}")
-
-        status = item.get("status") or {}
-        conditions = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
-        ready_cond = next((c for c in conditions if c.get("type") == "Ready"), {})
-        is_ready = ready_cond.get("status") == "True"
-        reason = ready_cond.get("reason", "Ready" if is_ready else "NotReady")
-        message = ready_cond.get("message", "")
-        issuing_cond = next((c for c in conditions if c.get("type") == "Issuing"), {})
-        if issuing_cond.get("status") == "False" and issuing_cond.get("reason") == ISSUING_FAILED_REASON:
-            is_ready, reason, message = False, "IssuingFailed", issuing_cond.get("message", message)
-        renewal_raw = status.get("renewalTime")
-        issuing_since_dt = _parse_rfc3339(issuing_cond.get("lastTransitionTime"))
-        renewal_dt = _parse_rfc3339(renewal_raw)
-        # A renewal that went Issuing=True within the grace window is in progress, not yet overdue.
-        renewing = (
-            issuing_cond.get("status") == "True"
-            and issuing_since_dt is not None
-            and now - issuing_since_dt < RENEWAL_IN_PROGRESS_GRACE
-        )
-        if is_ready and not renewing and renewal_dt is not None and renewal_dt < now:
-            is_ready, reason = False, "RenewalOverdue"
-            message = f"renewalTime {sanitize_cell(renewal_raw)} has passed without a renewal"
-
-        not_after_raw = status.get("notAfter")
-        not_after_clean = sanitize_cell(not_after_raw)
-        days_remaining_str = "N/A"
-        is_expired = False
-        unreadable_fields: list[str] = []
-        if renewal_raw is not None and renewal_raw != "" and renewal_dt is None:
-            unreadable_fields.append(f"status.renewalTime ({sanitize_cell(renewal_raw) or 'unparseable'})")
-        if not_after_raw is not None and not_after_raw != "":
-            exp_dt = _parse_rfc3339(not_after_raw)
-            if exp_dt is None:
-                days_remaining_str = not_after_clean or "N/A"
-                unreadable_fields.append(f"status.notAfter ({not_after_clean or 'unparseable'})")
-            else:
-                delta = exp_dt - now
-                if delta < timedelta(0):
-                    days_remaining_str = f"EXPIRED ({-delta // ONE_DAY}d ago)"
-                    is_expired = True
-                    prior_msg = sanitize_cell(message)
-                    if not is_ready and prior_msg and reason not in ("Ready", "RenewalOverdue"):
-                        message = f"notAfter {not_after_clean} has passed ({prior_msg})"
-                    else:
-                        message = f"notAfter {not_after_clean} has passed"
-                    reason = "Expired"
-                else:
-                    days_remaining_str = f"{delta // ONE_DAY}d"
-
-        if unreadable_fields and not is_expired:
-            unreadable_msg = f"could not parse RFC3339 timestamp in {', '.join(unreadable_fields)}"
-            prior_msg = sanitize_cell(message)
-            if not is_ready and prior_msg and reason != "Ready":
-                message = f"{unreadable_msg} ({prior_msg})"
-            else:
-                message = unreadable_msg
-            is_ready = False
-            reason = "UnreadableTimestamp"
-
-        cert_info = {
-            "namespace": ns,
-            "name": name,
-            "ready": is_ready and not is_expired,
-            TARGET_NAME_KEY: target_name,
-            "issuer": issuer_str,
-            "remaining": days_remaining_str,
-            "reason": sanitize_cell(reason),
-            "message": sanitize_cell(message),
-        }
-        cert_list.append(cert_info)
-        if not cert_info["ready"]:
-            unready_certs.append(cert_info)
+    policy = load_expiry_policy(repo_dir, runtime_overlay_dir) if cert_items else None
+    cert_list = _certificate_rows(cert_items, now, policy)
+    unready_certs = [c for c in cert_list if not c["ready"]]
 
     # Parse Issuers & ClusterIssuers
     all_issuers = []
@@ -519,11 +633,18 @@ def audit_certificates(
     print("- **CertificateRequests (counted, status not checked):** " + counted(("certrequests",), f"{cr_count}") + " | **GKE ManagedCertificates:** " + counted(("managedcerts",), f"{len(mc_items)} ({len(unhealthy_mcs)} not Active)"))
     print(f"- **Native TLS Secrets (`kubernetes.io/tls`):** {tls_summary_str}\n")
 
-    is_clean = len(unready_certs) == 0 and len(unready_issuers) == 0
+    if cert_list:
+        _print_policy(policy, now)
+    expiry_review = any(c["urgency"] != INFO for c in cert_list)
+    is_clean = not unready_certs and not unready_issuers and not expiry_review
     blocked = print_incomplete_or_mc_failures()
     if is_clean and not blocked:
         print("**Certificate Audit Verdict: Clean & Fully Valid** (All Certificates & Issuers are Ready, 0 renewal errors).")
         print(f"CLEAN_AUDIT_STOP: YES — No failed, expired, or renewal-overdue certificates/issuers found; {tls_note}; call kanban_complete immediately.\n")
+    elif expiry_review and not unready_certs and not unready_issuers:
+        print("**Certificate Audit Verdict: Expiry review needed** (readiness does not establish remaining validity).")
+        if not blocked:
+            print("CLEAN_AUDIT_STOP: NO (expiry inside policy window or unevaluated).")
     elif not is_clean:
         print(f"**Certificate Audit Verdict: Degraded Certificates Detected** ({len(unready_certs)} unready certs, {len(unready_issuers)} unready issuers).")
         if not blocked:
@@ -531,11 +652,11 @@ def audit_certificates(
 
     if cert_list:
         print("### Certificates")
-        print(f"{'NAMESPACE':<20} {'NAME':<32} {'READY':<10} {'REMAINING':<15} {'ISSUER':<25} {'SECRET'}")
+        print(f"{'NAMESPACE':<20} {'NAME':<32} {'HEALTH':<10} {'REMAINING':<15} {'ISSUER':<25} SECRET EXPIRY")
         print("-" * 125)
         for c in cert_list:
             ready_str = "True" if c["ready"] else f"FALSE ({c['reason']})"
-            print(f"{c['namespace']:<20} {c['name']:<32} {ready_str:<10} {c['remaining']:<15} {c['issuer']:<25} {c[TARGET_NAME_KEY]}")
+            print(f"{c['namespace']:<20} {c['name']:<32} {ready_str:<10} {c['remaining']:<15} {c['issuer']:<25} {c[TARGET_NAME_KEY]} {c['receipt']}")
         print("")
     elif "certificates" not in unread:
         print("No Certificate resources declared in this cluster.\n")
@@ -564,8 +685,12 @@ def main():
         allow_abbrev=False,
     )
     parser.add_argument("--kubeconfig", default=None, help="Path to kubeconfig file")
+    parser.add_argument("--namespace", help="Check Certificate expiry only in this namespace")
+    parser.add_argument("--certificate", help="Read a single Certificate (requires --namespace)")
+    parser.add_argument("--repo-dir", type=Path, help="Capability repository with criteria overrides")
+    parser.add_argument("--runtime-overlay-dir", type=Path, help="Active capability runtime criteria directory")
     args = parser.parse_args()
-    sys.exit(audit_certificates(args.kubeconfig))
+    sys.exit(audit_certificates(**vars(args)))
 
 
 if __name__ == "__main__":

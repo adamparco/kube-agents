@@ -14,7 +14,11 @@ When shell access to the platform scripts directory is available, run the existi
 python3 /opt/data/scripts/audit_certificates.py --kubeconfig /path/to/kubeconfig
 ```
 
-What `audit_certificates.py` inspects (and never reads `Secret` objects):
+For expiry or renewal in one namespace, append `--namespace <ns>` and optionally `--certificate <name>`. This reads only the requested Certificate(s). Report the exact UTC `notAfter` and `renewalTime`, observed `Ready` and computed `urgency` separately. A future renewal is a plan, not proof it succeeded or a reason to reduce urgency.
+
+Use the same `--repo-dir` and `--runtime-overlay-dir` as the run, when applicable. Check the printed criteria source and thresholds. If the requested policy is not available, report the gap; never present built-in defaults as a customized policy.
+
+What the full `audit_certificates.py` audit inspects (never `Secret` objects):
 
 - Presence of `cert-manager.io` CRDs (`certificates`, `issuers`, `clusterissuers`, `certificaterequests`) and `managedcertificates.networking.gke.io`.
 - `Certificate` readiness (`Ready` condition), expiry (`notAfter`), renewal overdue (`renewalTime` + grace window), and `Issuing=False` failure reasons/messages.
@@ -56,7 +60,7 @@ python3 -m agentic.fleet_query k8s --resource managedcertificates --group networ
   --page-size 100 --max-workers 4
 ```
 
-For an unready, overdue or expiring `Certificate`, check its conditions, issuer and active revision, then the corresponding `CertificateRequest` conditions. Match the request by its certificate owner reference and revision; do not attribute an old failure to the current request. Check namespace events for the named certificate and request. Report the last observed reason and exact evidence gaps. Never suggest a `Secret` command, even as a manual follow-up.
+When in scope for an unready, overdue or expiring `Certificate`, check its conditions, issuer and active revision, then the corresponding `CertificateRequest` conditions. Match the request by its certificate owner reference and revision; do not attribute an old failure to the current request. Check namespace events for the named certificate and request. Report the last observed reason and exact evidence gaps. Never suggest a `Secret` command, even as a manual follow-up.
 
 For `CertificateRequest` failures when any `Certificate` is unready, failing issuance, or expiring inside `warn_days`:
 
@@ -111,7 +115,7 @@ python3 -m agentic.fleet_query k8s --resource mutatingwebhookconfigurations \
 
 ## 6. Thresholds and Classification
 
-Evaluate `days_remaining = (notAfter - now_utc)` against active criteria (`critical_days`, default `7`; `warn_days`, default `30`):
+Evaluate the exact interval `days_remaining = (notAfter - now_utc)` without rounding or using `spec.duration`, against active criteria (`critical_days`, default `7`; `warn_days`, default `30`):
 
 | Condition                                                                                                        | Status        | Severity                                                                       |
 | ---------------------------------------------------------------------------------------------------------------- | ------------- | ------------------------------------------------------------------------------ |
