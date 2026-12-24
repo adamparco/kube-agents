@@ -113,6 +113,7 @@ readonly DOWNGRADE_OPERATOR_CONTAINER="manager"
 readonly UPGRADE_WINDOW_DAYS=30
 readonly UPGRADE_RELEASE_DATES_FILE="scripts/release/release-dates.txt"
 readonly UPGRADE_DOC="https://kubeagents.dev/install/upgrade/"
+readonly GITOPS_UPGRADE_HINT="If Argo CD manages the chart, upgrade through GitOps. For a GitHub minter volume conflict, see ${UPGRADE_DOC}#minter-volume-migration"
 # The one stepping stone until the release job marks one each month (#10347),
 # when the check reads those tags instead: 0.63.0, the newest release when the
 # window was first enforced. An install older than it and outside the window
@@ -395,6 +396,8 @@ show_help() {
   print_banner
   cat << EOF
 Usage: ./upgrade.sh [OPTIONS]
+
+${GITOPS_UPGRADE_HINT}
 
 Options:
   --upgrade-mode, -m MODE  Upgrade mode: full, harness, operator (Default: full)
@@ -2665,7 +2668,8 @@ main() {
   # recovers from the live Secret).
   if ! helm status "$KUBE_AGENTS_HELM_RELEASE" -n "$target_namespace" >/dev/null 2>&1; then
     print_error "No Helm release '${KUBE_AGENTS_HELM_RELEASE}' in namespace '$target_namespace'."
-    print_info "This install predates the Terraform + Helm engine. Upgrade it with the release that installed it (curl the matching versioned upgrade.sh), or re-install with install.sh to adopt the new engine."
+    print_info "$GITOPS_UPGRADE_HINT"
+    print_info "If this install predates the Terraform + Helm engine, upgrade it with the release that installed it or re-install with install.sh to adopt the new engine."
     exit 1
   fi
   # Recover from zombie locks left behind by interrupted or timed-out Helm runs
