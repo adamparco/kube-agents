@@ -69,7 +69,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
        --facts <facts.json> \
        --intent <intent.yaml>
      ```
-     Pass `--now <iso-timestamp>` only when testing against a pinned clock; omit `--intent` if no `intent.yaml` exists. Record `summary`, `drifted`, `excepted`, `expired_exceptions`, `unevaluated`, and `warnings`.
+     Pass `--now <iso-timestamp>` only when testing against a pinned clock; omit `--intent` if no `intent.yaml` exists. Record `summary`, `drifted`, `excepted`, `expired_exceptions`, `unevaluated`, and `warnings`. Separate comparator output from live state: absent required fields are `unevaluated` across the fleet, even outside a cohort. A missing optional field may produce `drifted` with `actual: null`; confirm the effective value before recommending a repair. A policy-only diff cannot establish how a future infrastructure plan will apply.
    - **Counts, ratios, and timestamps**: Use `agentic.fleet_query analyze --code <py-or-@file> --input <json>` instead of mental math for percentages (quota or PVC utilization), RPO age deltas, and fleet rollups. Compute all needed numbers in a **single** `analyze` call using these sandbox rules:
      - `data` is already parsed from `--input <file>`; assign output to `result = ...` (or leave an expression as the final line).
      - Do **not** use `import`, `from ... import`, `open()`, `type()`, `dir()`, or `.format()` (the AST sandbox refuses them).
