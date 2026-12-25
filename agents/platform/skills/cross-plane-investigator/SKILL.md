@@ -66,6 +66,8 @@ Trace from the user-visible symptom down the seven planes. Stop digging deeper o
 | 6. IAM / WIF / Org Policy    | 6-hop WIF chain (WI pool, `GKE_METADATA`, pod KSA, KSA annotation, GSA `roles/iam.workloadIdentityUser` or `principal://` binding, target IAM), Org Policy, IAM Deny, VPC SC | `iam.serviceAccounts.getAccessToken` 403, target API 403, silent fallback to node Compute Engine default SA (`GCE_METADATA`), un-restarted pod after identity change, Fleet WIF namespace-sameness cross-cluster exposure                                                                                                                      |
 | 7. GitOps / CI               | Recent commits, reconciler status/errors, `managedFields`, Config Connector / Terraform drift, `CODEOWNERS`                                                                  | Reconciler fighting manual edits (`kubectl patch` reverted), `RootSync` stall, drifted KCC/TF attribute                                                                                                                                                                                                                                        |
 
+For Workload Identity, separate the Pod's observed namespace and service account, the configured Google account, observed policy bindings and actual API use. Include the verified workload pool when comparing a bootstrap member. Cite scoped policy reads for role counts or differences. A denied Pod log read says nothing about IAM read access.
+
 ## 4. Isolate Root Cause and Rule Out Alternatives
 
 1. **Name a primary cause only when supported** by evidence tracing the failure to that plane or hop. Otherwise say cause unknown and identify the observation that would distinguish plausible hypotheses.

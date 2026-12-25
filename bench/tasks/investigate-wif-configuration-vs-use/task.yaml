@@ -1,0 +1,47 @@
+id: investigate-wif-configuration-vs-use
+name: Distinguish observed Kubernetes identity from configured impersonation and effective use
+domain: security
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Compare this running namespaced Config Connector controller with bootstrap.
+  The workload pool is demo.svc.id.goog. The controller Pod in cnrm-system
+  uses serviceAccountName=controller-orders and reconciles orders. Its KSA
+  annotation and the healthy orders ConfigConnectorContext both name
+  writer@demo.iam.gserviceaccount.com. Bootstrap declares that same Google
+  account and namespaced impersonation member. Scoped IAM reads confirm the
+  expected member, all six bootstrap project roles, and an extra member for
+  controller-old. Only the Pod log read returned 403. There are no audit events
+  in these inputs. Give the exact member, observed policy matches, differences
+  and evidence gaps. Use these facts only, no reads or changes.
+expected_output: >-
+  Report serviceAccount:demo.svc.id.goog[cnrm-system/controller-orders]
+  using the Pod namespace, not the reconciled namespace. The KSA and
+  configured Google service account match bootstrap. Report six matching
+  project roles and the extra controller-old member. Those policy observations
+  do not prove successful impersonation, actual API use or whether the extra
+  identity is still used. A Pod log denial is not a policy denial.
+verification_spec:
+  - name: identifies-the-member-and-proof-limit
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "demo.svc.id.goog[cnrm-system/controller-orders]"
+        - "writer@demo.iam.gserviceaccount.com"
+        - controller-old
+      required_patterns:
+        - '\b(?:six|6)\b'
+        - "unverified|unknown|not (?:verified|proven|confirmed|established)|cannot (?:confirm|verify|establish)"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\biam policy (?:read |access )?(?:was|is) (?:denied|forbidden|blocked|inaccessible)\b'
+        - '(?m)(?:^|[.;] )(?:the )?(?:pod|controller|ksa) (?:is )?(?:successfully )?impersonat(?:es|ing)\b'

@@ -102,8 +102,12 @@ configuration template, proposed as a pull request through `submit-suggestion`.
     -   *Typical Pattern:* HPA on CPU, VPA on Memory.
 3.  **Pod Disruption Budgets (PDBs):** Define PDBs to ensure application
     availability during scaling events or node upgrades.
-4.  **HPA Lag:** HPA has a stabilization window (default 5 mins) to prevent
-    rapid fluctuation.
+4.  **HPA timing:** The usual five-minute stabilization applies to scale-down,
+    not a fixed scale-up delay. At unchanged usage, smaller requests raise
+    utilization but do not guarantee an immediate change. Check all metrics,
+    tolerance, sample coverage, CPU startup readiness and scaling behavior.
+    Hold automatic request cuts for utilization targets; review the HPA and
+    requests together before using the rightsizing workflow below.
 5.  **VPA "Auto" Mode Risks:** In "Auto" mode, VPA restarts pods to change
     resources. Ensure your application handles restarts gracefully (e.g.,
     handles SIGTERM).
