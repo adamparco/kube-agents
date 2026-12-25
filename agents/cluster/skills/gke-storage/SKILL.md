@@ -58,16 +58,11 @@ spec:
       storage: 1Ti
 ```
 
-### 3. Implement Volume Expansion
+### 3. Compare StatefulSet storage before considering growth
 
-If `allowVolumeExpansion` is true in the StorageClass, you can resize a volume by updating the PVC manifest.
-
-**Steps:**
-
-1. Edit the PVC manifest and increase the storage request.
-2. Apply the changes.
-
-Kubernetes will automatically resize the file system on the volume.
+- For each actual Pod claim, compare the matching `volumeClaimTemplates` request, PVC `spec.resources.requests.storage`, PVC `status.capacity.storage` and bound PV capacity. Report the phase, resize conditions and `status.allocatedResourceStatuses.storage`. If the request exceeds capacity or resize is in progress or failed, investigate the existing operation; do not ask for another increase. Say when no pending resize is observed. Capacity is not utilization.
+- Templates size new claims; changing one does not resize existing PVCs. A smaller existing claim may be intentional. A larger one does not justify shrinking it or changing the template without checking what new replicas need. Never suggest deleting a claim or StatefulSet to align sizes.
+- Keep a comparison read-only. Confirm the intended size with the owner and verify a restorable backup first. Only if growth is needed, not pending, and the StorageClass permits expansion (`allowVolumeExpansion: true`), review in-place growth with the owner after checking CSI and filesystem support. Do not assume it will complete online.
 
 ## Best Practices
 

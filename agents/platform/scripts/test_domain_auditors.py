@@ -874,6 +874,147 @@ class TestAuditStorage(unittest.TestCase):
         self.mock_run_kubectl_pods = pods_patcher.start()
         self.addCleanup(pods_patcher.stop)
 
+    def test_fleet_pvc_request_is_not_a_measurement_of_capacity(self):
+        pvc = {
+            "metadata": {"namespace": "db", "name": "cache"},
+            "spec": {"resources": {"requests": {"storage": "4Gi"}}},
+            "status": {"phase": "Bound", "capacity": {"storage": "1Gi"}},
+        }
+        buf = io.StringIO()
+        with (
+            mock.patch.object(audit_storage, "run_kubectl_json", side_effect=lambda args, env: (
+                0, {"items": [pvc] if args[1] == "pvc" else []}
+            )),
+            contextlib.redirect_stdout(buf),
+        ):
+            audit_storage.audit_storage()
+        self.assertRegex(buf.getvalue(), r"REQUEST\s+CAPACITY")
+        self.assertRegex(buf.getvalue(), r"cache[^\n]+4Gi\s+1Gi")
+
+    def _compare_pod(self, sizes, *, owner_uid="sts-uid", expand=True, unread=None, pv_size=None, rc=0):
+        pod = {"metadata": {"name": "store-3", "namespace": "shop", "ownerReferences": [
+            {"kind": "StatefulSet", "controller": True, "name": "store", "uid": owner_uid},
+        ]}, "spec": {"volumes": [{"name": "token", "projected": {}}]}}
+        sts = {"metadata": {"namespace": "shop", "name": "store", "uid": "sts-uid"},
+               "spec": {"volumeClaimTemplates": []}}
+        objects = {
+            "pod": {"store-3": pod}, "statefulset": {"store": sts}, "pvc": {}, "pv": {},
+            "sc": {"standard": {"metadata": {"name": "standard"}, "allowVolumeExpansion": expand}},
+        }
+        for key, (template, request, capacity, status) in sizes.items():
+            name = f"{key}-store-3"
+            pod["spec"]["volumes"].append({"name": key, "persistentVolumeClaim": {"claimName": name}})
+            sts["spec"]["volumeClaimTemplates"].insert(0, {
+                "metadata": {"name": key}, "spec": {"resources": {"requests": {"storage": template}}},
+            })
+            objects["pvc"][name] = {
+                "metadata": {"namespace": "shop", "name": name, "uid": name},
+                "spec": {"resources": {"requests": {"storage": request}}, "volumeName": f"pv-{key}",
+                         "storageClassName": "standard"},
+                "status": {"phase": "Bound", "capacity": {"storage": capacity}, **status},
+            }
+            objects["pv"][f"pv-{key}"] = {
+                "metadata": {"name": f"pv-{key}"},
+                "spec": {"capacity": {"storage": pv_size or capacity}, "claimRef": {"name": name, "namespace": "shop", "uid": name}},
+            }
+
+        def read(args, env):
+            kind = args[1]
+            names = args[2:]
+            if kind in ("pod", "statefulset", "pvc"):
+                self.assertEqual(names[-2:], ["-n", "shop"])
+                names = names[:-2]
+            self.assertEqual(args[0], "get")
+            self.assertTrue(names)
+            if kind == unread:
+                return 1, {"error": "Forbidden"}
+            items = [objects[kind][name] for name in names]
+            return 0, items[0] if len(items) == 1 else {"items": items}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(audit_storage, "run_kubectl_json", side_effect=read),
+            mock.patch.object(sys, "argv", ["audit_storage.py", "--namespace", "shop", "--pod", "store-3"]),
+            contextlib.redirect_stdout(buf),
+            self.assertRaises(SystemExit) as code,
+        ):
+            audit_storage.main()
+        self.assertEqual(code.exception.code, rc)
+        self.mock_run_kubectl_pods.assert_not_called()
+        out = buf.getvalue()
+        self.assertNotIn("CLEAN_AUDIT_STOP", out)
+        return out
+
+    def test_statefulset_comparison_reports_each_size_and_gates_advice(self):
+        out = self._compare_pod({
+            "data": ("50Gi", "51200Mi", "50Gi", {}),
+            "state": ("4Gi", "1Gi", "1Gi", {}),
+            "logs": ("8Gi", "16Gi", "16Gi", {}),
+        })
+        self.assertRegex(out, r"data-store-3 .*template=50Gi request=51200Mi capacity=50Gi.*matches template")
+        self.assertRegex(out, r"state-store-3 .*template=4Gi request=1Gi capacity=1Gi.*below template.*no pending resize observed")
+        self.assertRegex(out, r"logs-store-3 .*template=8Gi request=16Gi capacity=16Gi.*above template")
+        self.assertIn("pvCapacity=1Gi", out)
+        self.assertIn("allowVolumeExpansion=true", out)
+        self.assertIn("owner", out)
+        self.assertIn("backup", out)
+        self.assertIn("never shrink", out.lower())
+        self.assertNotIn("low urgency", out)
+        self.assertNotIn("kubectl patch", out)
+
+    def test_only_smaller_idle_claim_on_expandable_class_gets_conditional_growth_review(self):
+        sizes = {"small": ("4Gi", "1Gi", "1Gi", {}), "big": ("1Gi", "4Gi", "4Gi", {})}
+        enabled = self._compare_pod(sizes)
+        self.assertRegex(enabled, r"small-store-3: Only after owner confirmation and backup verification, review in-place expansion")
+        self.assertNotIn("big-store-3: Only after", enabled)
+        self.assertNotIn("review in-place expansion", self._compare_pod(sizes, expand=False))
+        self.assertNotIn("review in-place expansion", self._compare_pod(sizes, unread="sc", rc=1))
+
+    def test_resize_signals_and_missing_capacity_are_not_treated_as_idle(self):
+        out = self._compare_pod({
+            "requested": ("4Gi", "4Gi", "1Gi", {}),
+            "filesystem": ("4Gi", "4Gi", "4Gi", {"conditions": [{"type": "FileSystemResizePending", "status": "True"}]}),
+            "controller": ("4Gi", "1Gi", "1Gi", {"allocatedResourceStatuses": {"storage": "ControllerResizeInProgress"}}),
+            "unverified": ("4Gi", "1Gi", None, {}),
+            "roundup": ("1Gi", "1Gi", "2Gi", {}),
+        }, expand=False)
+        self.assertIn("request exceeds capacity", out)
+        self.assertIn("FileSystemResizePending", out)
+        self.assertIn("ControllerResizeInProgress", out)
+        self.assertIn("capacity=unknown", out)
+        self.assertIn("capacity exceeds request", out)
+        self.assertIn("allowVolumeExpansion=false", out)
+        self.assertNotIn("no pending resize observed", out)
+        self.assertNotIn("review in-place expansion", out)
+
+    def test_pv_ahead_of_claim_or_unread_is_not_a_clean_resize_check(self):
+        for options in ({"pv_size": "4Gi"}, {"unread": "pv", "rc": 1}):
+            with self.subTest(options=options):
+                out = self._compare_pod({"state": ("4Gi", "1Gi", "1Gi", {})}, **options)
+                self.assertIn("template=4Gi request=1Gi capacity=1Gi", out)
+                self.assertNotIn("no pending resize observed", out)
+                self.assertNotIn("review in-place expansion", out)
+
+    def test_comparison_never_infers_a_match_from_a_recreated_owner_or_denied_read(self):
+        for options in ({"owner_uid": "old"}, {"unread": "pvc"}):
+            with self.subTest(options=options):
+                out = self._compare_pod({"data": ("4Gi", "4Gi", "4Gi", {})}, rc=1, **options)
+                self.assertIn("unevaluated", out)
+                self.assertNotIn("matches template", out)
+
+    def test_storage_point_lookup_rejects_missing_scope_and_invalid_names(self):
+        for flags in (["--pod", "store-3"], ["--namespace", "shop"], ["--namespace", "shop", "--pod=--all-namespaces"]):
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(audit_storage, "run_kubectl_json") as read,
+                mock.patch.object(sys, "argv", ["audit_storage.py", *flags]),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as code,
+            ):
+                audit_storage.main()
+            self.assertEqual(code.exception.code, 2)
+            read.assert_not_called()
+
     def test_healthy_storage_emits_clean_stop(self):
         def fake_run_kubectl_json(args, env):
             if "pvc" in args:

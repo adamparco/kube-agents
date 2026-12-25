@@ -1,5 +1,5 @@
 1267aa61e3c14a4176c00bb3777dfe95950c081113cea2b5c7c1383c43d10c46  ./README.md
-3dd1f09654c3613accf78a28642d3fa532a5b920bc751281a619e5feb5cd7125  ./instructions.md
+685c19995b53395f5c63ed07c7c9bd245e4c509b480e0d08c0f5dcc3bc2958f4  ./instructions.md
 f54367e57dcf160497961eb2595ac4243af552f5e2446f4c150b8a092ceff634  ./mcp.yaml
 2ef945ed14c5b5287be9ed8a783460584d14c13ade4e6843f0254a3e1559602d  ./persona.yaml
 59c8d3f8f328afd5af95fd7706fd790062c0f5482bbddc15e379a28efe853f87  ./skills/gke-load-bearing-change/SKILL.md
@@ -8,7 +8,7 @@ f54367e57dcf160497961eb2595ac4243af552f5e2446f4c150b8a092ceff634  ./mcp.yaml
 b9f47dde93de1fc68f0311c9f3fb94b8cc3a4a7f79cc69aa529d070f47103293  ./skills/gke-stall-detection/SKILL.md
 952e2175b5aee367fc3f7855017ad9af478cb41c77e56771735216ae4bf1ab73  ./skills/gke-stall-detection/scripts/stall_report.py
 e698449f00f16f559a82bfca170886f96df9708e3d95fbe21e2fabaf402a75dc  ./skills/gke-stockout-investigator/SKILL.md
-597bbc7ed1a97e69f3b1d92fd264a5eb6f02a2bb337a414c94bb747a71322789  ./skills/gke-storage/SKILL.md
+186354f33da183bd3e379c83ce992c37c763acaf282b89a4e21ce83608069927  ./skills/gke-storage/SKILL.md
 b1a36df4a393186f157f340a5b52d3d5d1a082f49d0b31abc5de7b0114577720  ./skills/gke-workload-scaling/SKILL.md
 3d34287518a4fd9aa257fea48abd572b88462dbc3b324ee188877c81778618f4  ./skills/gke-workload-scaling/assets/hpa-example.yaml
 891d07769d497c25edf37af2bf8f675475df936501abb6840d8fc28e2af3a079  ./skills/gke-workload-scaling/assets/vpa-example.yaml
