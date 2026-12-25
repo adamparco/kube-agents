@@ -142,6 +142,69 @@ spec:
         self.assertEqual([], contract.validate_result(result.to_dict()))
         return result, markdown
 
+    def _check_yaml(self, after, before=None):
+        from agentic.verify import gate
+
+        result = gate.run_check(gate.default_preflight_contract(), rendered_data={
+            "raw_files": {"app.yaml": {"before": before, "after": after}},
+        })
+        return result, gate.format_preflight_markdown(result)
+
+    def test_added_sidecar_or_init_container_checks_its_own_bounds(self):
+        before = self.MANIFEST.replace("64Mi", "256Mi")
+        sidecar = """      - name: helper
+        image: example.com/helper:v1.2.3
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 64Mi}
+"""
+        for section in ("", "      initContainers:\n"):
+            with self.subTest(section=section):
+                result, md = self._check_yaml(before + section + sidecar, before)
+                self.assertEqual("fail", result.verdict)
+                self.assertIn("helper", md)
+                self.assertIn("128Mi > 64Mi", md)
+                self.assertNotEqual("drain", result.risk.disruption)
+                fixed, _ = self._check_yaml(before + section + sidecar.replace("64Mi", "128Mi"), before)
+                self.assertNotIn("RESOURCE_REQUEST_EXCEEDS_LIMIT", " ".join(fixed.risk.reasons))
+
+    def test_memory_m_is_millibytes_not_mebibytes(self):
+        result, md = self._check_yaml(self.MANIFEST.replace("64Mi", "400m"))
+        self.assertEqual("fail", result.verdict)
+        self.assertIn("128Mi > 400m", md)
+        self.assertNotIn("INVALID_RESOURCE_QUANTITY", md)
+        self.assertNotEqual("drain", result.risk.disruption)
+
+    def test_invalid_resource_quantity_cannot_pass_or_predict_a_drain(self):
+        for value in ("unparseable", "1MiB", "1e99999999999", "1e3Mi"):
+            with self.subTest(value=value):
+                result, _ = self._check_yaml(self.MANIFEST.replace("64Mi", value))
+                self.assertIn(result.verdict, ("unknown", "fail"))
+                self.assertFalse(result.automerge_eligible)
+                self.assertNotEqual("drain", result.risk.disruption)
+
+    def test_unsupported_quantity_magnitude_is_not_claimed_as_confirmed_rejection(self):
+        result, md = self._check_yaml(self.MANIFEST.replace("64Mi", '"1e400"'))
+        self.assertEqual("unknown", result.verdict)
+        self.assertFalse(result.risk.supported)
+        self.assertIn("INVALID_RESOURCE_QUANTITY", md)
+        self.assertNotIn("Kubernetes rejects", md)
+
+    def test_request_limit_comparison_is_exact_after_quantity_normalization(self):
+        for requested, limit, exceeds in (
+            ("1001m", "1.001", False), ("2010m", "2.01", False), ("1002m", "1.001", True),
+            ("1.0000000001", "1000000001n", False), ("1.0000000001", "1", True),
+            ("1e-12", "1n", False), ("1001m", "1000999999n", True),
+        ):
+            with self.subTest(requested=requested, limit=limit):
+                manifest = self.MANIFEST.replace("64Mi", "256Mi").replace("100m", f'"{requested}"').replace("500m", f'"{limit}"')
+                result, md = self._check_yaml(manifest)
+                self.assertEqual(exceeds, "RESOURCE_REQUEST_EXCEEDS_LIMIT" in md)
+                if exceeds:
+                    self.assertEqual("fail", result.verdict)
+                elif requested in ("1001m", "2010m"):
+                    self.assertEqual("pass", result.verdict)
+
     def test_invalid_native_bounds_block_before_rollout_even_with_parser_gaps(self):
         anchored = self.MANIFEST.replace("matchLabels: {", "matchLabels: &labels {").replace(
             "labels: {app: catalog}", "labels: *labels"

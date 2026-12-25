@@ -8,6 +8,7 @@ import math
 import posixpath
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 from .parser import FieldDiff, ParsedResource, diff_objects
@@ -22,6 +23,7 @@ from .types import (
     BLAST_UNKNOWN,
     DIM_BLAST_RADIUS,
     DIM_DISRUPTIVENESS,
+    DIM_INPUT_INTEGRITY,
     DIM_REVERTABILITY,
     DIM_SECURITY,
     DISRUPT_DESTRUCTIVE,
@@ -57,6 +59,19 @@ RESOURCE_MEMORY = "memory"
 RESOURCE_REQUEST_EXCEEDS_LIMIT = "RESOURCE_REQUEST_EXCEEDS_LIMIT"
 RESOURCE_BOUNDS_DETAIL = "container {container!r} {resource} request exceeds limit ({request} > {limit})"
 RESOURCE_BOUNDS_PATH = "{container_path}.resources"
+INVALID_RESOURCE_QUANTITY = "INVALID_RESOURCE_QUANTITY"
+INVALID_QUANTITY_DETAIL = "container {container!r} has an invalid {resource} request or limit"
+UNVERIFIED_QUANTITY_DETAIL = "cannot verify the {resource} request or limit on container {container!r}"
+# resource.Quantity compares base units, with positive fractions rounded up
+# to nano precision. Limit both the input and exponent before exact arithmetic.
+_ADMISSION_QUANTITY = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?")
+_ADMISSION_DECIMAL_EXP = {"n": -9, "u": -6, "m": -3, "": 0, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
+_ADMISSION_BINARY_EXP = {"Ki": 10, "Mi": 20, "Gi": 30, "Ti": 40, "Pi": 50, "Ei": 60}
+_MAX_QUANTITY_CHARS = 128
+_MAX_QUANTITY_EXPONENT = 128
+_MAX_QUANTITY_VALUE = 2**63 - 1
+_NANO_UNITS = 10**9
+_DECIMAL_BASE = 10
 
 SYSTEM_NAMESPACES = frozenset(
     {
@@ -702,6 +717,9 @@ _CPU_SUFFIX_MULT = {
 }
 _MEM_SUFFIX_MULT = {
     "": 1.0,
+    "m": 1e-3,
+    "u": 1e-6,
+    "n": 1e-9,
     "Ki": 1024.0,
     "Mi": 1024.0**2,
     "Gi": 1024.0**3,
@@ -2799,16 +2817,51 @@ def _is_aggressive_max_unavailable(max_unavail: Any, replicas_est: int = 1) -> b
     return False
 
 
+def _quantity_nanos(value: Any) -> int | None:
+    """Exact admission units; invalid values raise, unsupported magnitudes return None."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError
+    text = str(value).strip()
+    if len(text) > _MAX_QUANTITY_CHARS:
+        return None
+    match = _ADMISSION_QUANTITY.fullmatch(text)
+    if not match:
+        raise ValueError
+    number, suffix = match.groups(default="")
+    amount = Fraction(number)
+    if amount < 0:
+        raise ValueError
+    if suffix in _ADMISSION_BINARY_EXP:
+        amount *= 1 << _ADMISSION_BINARY_EXP[suffix]
+    else:
+        exponent = _ADMISSION_DECIMAL_EXP.get(suffix)
+        if exponent is None:
+            exponent = int(suffix[1:])  # Decimal exponent, mutually exclusive with a unit suffix.
+        if abs(exponent) > _MAX_QUANTITY_EXPONENT:
+            return None
+        amount *= Fraction(_DECIMAL_BASE) ** exponent
+    if amount > _MAX_QUANTITY_VALUE:
+        return None
+    return math.ceil(amount * _NANO_UNITS)
+
+
 def _check_request_bounds(
     ev: ResourceEval, name: str, path: str, requests: dict[str, Any], limits: dict[str, Any]
 ) -> tuple[float | None, float | None]:
-    """Compare like units and report the original, successfully parsed quantities."""
+    """Keep the risk model's floating deltas separate from API comparisons."""
     cpu = parse_cpu_millicores(requests.get(RESOURCE_CPU))
     memory = parse_memory_bytes(requests.get(RESOURCE_MEMORY))
-    for key, request, limit in (
-        (RESOURCE_CPU, cpu, parse_cpu_millicores(limits.get(RESOURCE_CPU))),
-        (RESOURCE_MEMORY, memory, parse_memory_bytes(limits.get(RESOURCE_MEMORY))),
-    ):
+    for key, parser in ((RESOURCE_CPU, parse_cpu_millicores), (RESOURCE_MEMORY, parse_memory_bytes)):
+        try:
+            request = _quantity_nanos(requests[key]) if key in requests else None
+            limit = _quantity_nanos(limits[key]) if key in limits else None
+        except ValueError:
+            ev.add(
+                INVALID_RESOURCE_QUANTITY, DIM_DISRUPTIVENESS, RISK_HIGH,
+                INVALID_QUANTITY_DETAIL.format(container=name, resource=key),
+                disrupt=DISRUPT_DISRUPTIVE, field_path=RESOURCE_BOUNDS_PATH.format(container_path=path),
+            )
+            continue
         if request is not None and limit is not None and request > limit:
             ev.add(
                 RESOURCE_REQUEST_EXCEEDS_LIMIT,
@@ -2819,6 +2872,14 @@ def _check_request_bounds(
                     request=str(requests[key]).strip(), limit=str(limits[key]).strip(),
                 ),
                 disrupt=DISRUPT_DISRUPTIVE,
+                field_path=RESOURCE_BOUNDS_PATH.format(container_path=path),
+            )
+        elif any(key in section and (exact is None or parser(section[key]) is None)
+                 for section, exact in ((requests, request), (limits, limit))):
+            ev.add(
+                INVALID_RESOURCE_QUANTITY, DIM_INPUT_INTEGRITY, RISK_HIGH,
+                UNVERIFIED_QUANTITY_DETAIL.format(container=name, resource=key),
+                disrupt=DISRUPT_UNKNOWN, supported=False,
                 field_path=RESOURCE_BOUNDS_PATH.format(container_path=path),
             )
     return cpu, memory
@@ -2987,15 +3048,8 @@ def _check_workload_add(ev: ResourceEval, obj: dict[str, Any]) -> None:
                     rv = parser_fn(rv_raw)
                     fp = f"{c_path}.resources.{section}.{rname}"
                     if rv is None:
-                        ev.add(
-                            "INVALID_RESOURCE_QUANTITY",
-                            DIM_DISRUPTIVENESS,
-                            RISK_HIGH,
-                            f"unparseable {rname} quantity {rv_raw!r} on container {cname!r}",
-                            disrupt=DISRUPT_DISRUPTIVE,
-                            field_path=fp,
-                        )
-                    elif rv < floor_val:
+                        continue  # Already reported by _check_request_bounds.
+                    if rv < floor_val:
                         ev.add(
                             "CONTAINER_RESOURCE_BELOW_FLOOR",
                             DIM_DISRUPTIVENESS,
@@ -3598,13 +3652,15 @@ def _check_workload_modify(
             a_by_name[c["name"]] = c
 
         for cname in sorted(set(b_by_name.keys()) | set(a_by_name.keys())):
+            c_path = f"{'.'.join(pod_prefix)}.{list_key}.{cname}"
             if cname not in b_by_name:
+                _check_container_resources(ev, cname, c_path, {}, a_by_name[cname], b_rep=0, a_rep=a_rep)
                 ev.add(
                     "CONTAINER_ADDED",
                     DIM_SECURITY,
                     RISK_HIGH,
                     f"adds {list_key} entry {cname!r}",
-                    field_path=f"{'.'.join(pod_prefix)}.{list_key}.{cname}",
+                    field_path=c_path,
                     security=True,
                 )
                 continue
@@ -3620,7 +3676,6 @@ def _check_workload_modify(
                 continue
 
             bc, ac = b_by_name[cname], a_by_name[cname]
-            c_path = f"{'.'.join(pod_prefix)}.{list_key}.{cname}"
 
             # Container securityContext hardening removal check (including whole block removal)
             b_csc = bc.get("securityContext") if isinstance(bc.get("securityContext"), dict) else {}
@@ -3992,15 +4047,8 @@ def _check_container_resources(
             av = parser_fn(av_raw) if av_raw is not None else None
             fp = f"{c_path}.resources.{section}.{rname}"
             if av_raw is not None and av is None:
-                ev.add(
-                    "INVALID_RESOURCE_QUANTITY",
-                    DIM_DISRUPTIVENESS,
-                    RISK_HIGH,
-                    f"unparseable {rname} quantity {av_raw!r} on container {cname!r}",
-                    disrupt=DISRUPT_DISRUPTIVE,
-                    field_path=fp,
-                )
-            elif bv is not None and av is None:
+                continue  # Already reported by _check_request_bounds.
+            if bv is not None and av is None:
                 ev.add(
                     "CONTAINER_RESOURCE_REMOVED",
                     DIM_DISRUPTIVENESS,
