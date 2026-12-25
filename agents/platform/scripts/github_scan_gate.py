@@ -59,7 +59,7 @@ poller by disabling its roster entry. ``GITHUB_WATCHER_SWEEPS`` gives that back.
 """
 
 import base64
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from functools import cache
@@ -521,6 +521,7 @@ PR_RISK_GATE_MAX_SEEN_ENTRIES = 20_000
 # A turn is a position, not a receipt: forgetting one only resets order.
 # Keep at most one per managed repository, oldest first in the cursor file.
 PR_RISK_GATE_TURNS = "review_turns"
+PR_RISK_GATE_GROUP_AFTER = "group_after"
 PR_RISK_GATE_MAX_TURNS = PR_RISK_GATE_MAX_SEEN_ENTRIES
 PR_RISK_GATE_SEEN_TTL_SECONDS = 14 * 24 * 3600
 PR_RISK_GATE_RUN_LIMIT_S = 180.0
@@ -535,8 +536,11 @@ PR_RISK_GATE_KEY_GLOB = PR_RISK_GATE_KEY_PREFIX + "*"
 # buys one more admission attempt, including after a partial batch or a crash.
 PR_RISK_GATE_RETRY_SUFFIX = pr_review_attempts.RETRY_SUFFIX
 PR_RISK_GATE_FINAL_REFUSAL = 2
-PR_RISK_GATE_INTRO = pr_review_attempts.INTRO_PREFIX + (
-    "**{repo}#{number}** (head branch `{branch}`, head SHA `{sha}`).\n"
+PR_RISK_GATE_REF_PREFIX = pr_review_attempts.INTRO_PREFIX + "**"
+PR_RISK_GATE_REF_END = "** (head branch `"
+PR_RISK_GATE_SHA_END = "`, head SHA `{sha}`).\n"
+PR_RISK_GATE_INTRO = (
+    PR_RISK_GATE_REF_PREFIX + "{repo}#{number}" + PR_RISK_GATE_REF_END + "{branch}" + PR_RISK_GATE_SHA_END
 )
 PR_RISK_GATE_EVENT_KIND = "kind"
 PR_RISK_GATE_EVENT_FROM = "source_status"
@@ -5455,14 +5459,21 @@ class _PrReviewTurn(NamedTuple):
         return _PrReviewTurn(after, self.deferred_after, False)
 
 
-def _load_pr_risk_gate_state() -> tuple[dict[str, str], dict[str, str], dict[str, _PrReviewTurn]]:
-    """Quota cursors plus the last review probe in each lane per repo."""
+class _ReviewGroup(NamedTuple):
+    direct: bool  # False for the shared listing, ordered first on the initial tick.
+    quota: str
+
+
+def _load_pr_risk_gate_state() -> tuple[
+    dict[str, str], dict[str, str], dict[str, _PrReviewTurn], _ReviewGroup | None
+]:
+    """Quota cursors, per-repo probes and the last group offered worker capacity."""
     try:
         data = json.loads((hermes_home() / PR_RISK_GATE_STATE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}, {}, {}
+        return {}, {}, {}, None
     if not isinstance(data, dict):
-        return {}, {}, {}
+        return {}, {}, {}, None
     raw_cursors = data.get("cursors") if isinstance(data.get("cursors"), dict) else data
     cursors = {str(k): str(v) for k, v in raw_cursors.items() if isinstance(k, str) and isinstance(v, str)}
     raw_listing = data.get("listing_cursors") if isinstance(data.get("listing_cursors"), dict) else {}
@@ -5479,13 +5490,23 @@ def _load_pr_risk_gate_state() -> tuple[dict[str, str], dict[str, str], dict[str
                 and type(deferred) is int and deferred >= 0 and isinstance(first, bool)
             ):
                 turns[repo] = _PrReviewTurn(fresh, deferred, first)
-    return cursors, listing_cursors, turns
+    group = data.get(PR_RISK_GATE_GROUP_AFTER)
+    after = None
+    if (
+        isinstance(group, list) and len(group) == len(_ReviewGroup._fields)
+        and isinstance(group[0], bool) and isinstance(group[1], str)
+    ):
+        after = _ReviewGroup(*group)
+    return cursors, listing_cursors, turns, after
 
 
 def _save_pr_risk_gate_state(
-    cursors: dict[str, str], listing_cursors: dict[str, str], turns: dict[str, _PrReviewTurn]
+    cursors: dict[str, str], listing_cursors: dict[str, str], turns: dict[str, _PrReviewTurn],
+    after: _ReviewGroup | None,
 ) -> None:
     payload: dict[str, object] = {"cursors": dict(cursors)}
+    if after is not None:
+        payload[PR_RISK_GATE_GROUP_AFTER] = after
     if turns:
         recent = list(turns.items())[-PR_RISK_GATE_MAX_TURNS:]
         payload[PR_RISK_GATE_TURNS] = [[repo, *turn] for repo, turn in recent]
@@ -5524,27 +5545,24 @@ def _rotate_after(sorted_items: list[str], after: str | None) -> list[str]:
     return list(sorted_items)
 
 
-def _interleave_by_quota(repos: list[str], cursors: dict[str, str]) -> list[tuple[str, str]]:
-    """Order `(quota_key, repo)` pairs round-robin across quotas, rotated past each cursor."""
-    grouped: dict[str, list[str]] = defaultdict(list)
+def _interleave_by_quota(
+    repos: list[str], listed: dict[str, dict], cursors: dict[str, str], listing_cursors: dict[str, str],
+    after: _ReviewGroup | None,
+) -> Iterator[tuple[_ReviewGroup, str]]:
+    """Resume both the round-robin of source/quota groups and each group's walk."""
+    grouped: dict[_ReviewGroup, set[str]] = defaultdict(set)
     for repo in repos:
-        grouped[_pr_quota_key(repo)].append(repo)
-    queues: dict[str, list[str]] = {
-        qk: _rotate_after(sorted(set(items)), cursors.get(qk))
-        for qk, items in sorted(grouped.items())
-    }
-    ordered: list[tuple[str, str]] = []
-    idx = 0
-    while True:
-        added = False
-        for qk, items in queues.items():
-            if idx < len(items):
-                ordered.append((qk, items[idx]))
-                added = True
-        if not added:
-            break
-        idx += 1
-    return ordered
+        grouped[_ReviewGroup(repo not in listed, _pr_quota_key(repo))].add(repo)
+    queues = deque()
+    for group in sorted(grouped, key=lambda g: (after is not None and g <= after, g)):
+        cursor = (cursors if group.direct else listing_cursors).get(group.quota)
+        queues.append((group, iter(_rotate_after(sorted(grouped[group]), cursor))))
+    while queues:
+        group, items = queues.popleft()
+        repo = next(items, None)
+        if repo is not None:
+            yield group, repo
+            queues.append((group, items))
 
 
 def _repo_host_and_path(raw: str) -> tuple[str, str]:
@@ -5762,6 +5780,30 @@ def _pr_risk_gate_intro(repo: str, pr: forge.PullRequest) -> str:
     return PR_RISK_GATE_INTRO.format(repo=repo, number=pr.number, branch=pr.head_ref, sha=pr.head_sha)
 
 
+def _pr_notice_repos(window: _PrReviewWindow, seen: dict[str, dict[str, object]]) -> set[str]:
+    """Which repos merit a visit after all slots are taken, never authority to warn.
+
+    Final refusals remain on the board after reporting. Skip exact receipts
+    here; the normal open-head, push and marker checks still gate every notice.
+    """
+    pending = set()
+    for key, intro in window.refused.items():
+        if not key.endswith(PR_RISK_GATE_RETRY_SUFFIX) or not intro.startswith(PR_RISK_GATE_REF_PREFIX):
+            continue
+        ref, sep, _ = intro.removeprefix(PR_RISK_GATE_REF_PREFIX).partition(PR_RISK_GATE_REF_END)
+        repo, _, number = ref.rpartition(PR_REF_SEPARATOR)
+        if not sep or not repo or not number.isdigit():
+            continue
+        entry = seen.get(ref, {})
+        if (
+            entry.get(PR_RISK_GATE_OUTCOME) in PR_RISK_GATE_SETTLED
+            and intro.endswith(PR_RISK_GATE_SHA_END.format(sha=entry.get(PR_RISK_GATE_SHA)))
+        ):
+            continue
+        pending.add(repo)
+    return pending
+
+
 def _pr_review_queues(
     repo: str, prs: list[forge.PullRequest], window: _PrReviewWindow, turn: _PrReviewTurn
 ) -> tuple[list[tuple[forge.PullRequest, int]], list[tuple[forge.PullRequest, int]]]:
@@ -5906,15 +5948,15 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     if not dry_run and window.diagnostic:
         script_log.append(WATCHER_LOG_FILE, [window.diagnostic])
     # A final refusal needs no worker, but still shares the per-tick bound.
-    notices = sum(key.endswith(PR_RISK_GATE_RETRY_SUFFIX) for key in window.refused)
-    budget = min(budget, window.slots + notices)
-    if budget <= 0:
-        return SweepResult()
     seen = _load_pr_risk_gate_seen(now=now)
+    notice_repos = _pr_notice_repos(window, seen).intersection(repos)
+    if not window.slots and not notice_repos:
+        return SweepResult()
     discovered = {k: dict(v) for k, v in seen.items()}
     updated = {k: dict(v) for k, v in seen.items()}
     closed_keys: set[str] = set()
-    initial_cursors, initial_listing_cursors, initial_turns = _load_pr_risk_gate_state()
+    initial_cursors, initial_listing_cursors, initial_turns, initial_group = _load_pr_risk_gate_state()
+    group_after = initial_group
     managed = set(repos)
     prior_turns = {repo: turn for repo, turn in initial_turns.items() if repo in managed}
     # Apply turns in probe order after the board answers. Keep only the last
@@ -5926,7 +5968,6 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     seen_changed_discovered = False
 
     listed_entries: dict[str, dict] = {}
-    fallback_repos: list[str] = []
     if _pr_listing_wanted(len(repos)):
         try:
             listing_answer = forge.call_install(
@@ -5948,10 +5989,6 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                     entry = by_path.get(path)
             if entry is not None:
                 listed_entries[repo] = entry
-            else:
-                fallback_repos.append(repo)
-    else:
-        fallback_repos = list(repos)
 
     seen_by_repo: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for skey in seen:
@@ -5978,6 +6015,8 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         turn = prior_turns.get(repo, _PrReviewTurn())
         deferred, fresh = _pr_review_queues(repo, open_prs, window, turn)
         while deferred or fresh:
+            if len(cards) >= window.slots and repo not in notice_repos:
+                break
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             queue = fresh if not deferred or (fresh and turn.fresh_first) else deferred
@@ -6055,62 +6094,64 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         return True
 
     with job_ctx:
-        # 1. Inspect repos served by the shared ProposalListing (zero extra list calls).
-        for qk, repo in _interleave_by_quota(list(listed_entries), listing_cursors):
+        for group, repo in _interleave_by_quota(repos, listed_entries, cursors, listing_cursors, initial_group):
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
+            qk = group.quota
             if qk in rate_limited_quotas:
                 continue
-            entry = listed_entries[repo]
-            open_prs, open_numbers = _listing_entry_to_prs(entry)
-            _record_closed(repo, open_numbers)
-            viewer = str(entry.get(LISTING_LOGIN_FIELD) or "")
-            if open_prs and not viewer:
+            # Only visits offered a slot own the worker walk. An extra pass
+            # for a final notice cannot move a later repo behind today's winner.
+            worker_turn = len(cards) < window.slots
+            if worker_turn:
+                group_after = group
+            elif repo not in notice_repos:
+                continue
+            if not group.direct:
+                entry = listed_entries[repo]
+                open_prs, open_numbers = _listing_entry_to_prs(entry)
+                _record_closed(repo, open_numbers)
+                viewer = str(entry.get(LISTING_LOGIN_FIELD) or "")
+                if open_prs and not viewer:
+                    try:
+                        viewer = provider.viewer_login(repo)  # type: ignore[union-attr]
+                    except forge.ForgeError as err:
+                        if _is_rate_limited_error(err):
+                            rate_limited_quotas.add(qk)
+                        continue
+                if open_prs and not viewer:
+                    continue
+            else:
+                before_trunc = len(truncations_fn()) if callable(truncations_fn) else 0
                 try:
                     viewer = provider.viewer_login(repo)  # type: ignore[union-attr]
+                    if not viewer:
+                        if worker_turn:
+                            cursors[qk] = repo
+                        continue
+                    open_prs = provider.list_open_prs(repo)  # type: ignore[union-attr]
                 except forge.ForgeError as err:
                     if _is_rate_limited_error(err):
                         rate_limited_quotas.add(qk)
+                    elif worker_turn:
+                        cursors[qk] = repo
                     continue
-            if open_prs and not viewer:
-                continue
-            if _inspect_repo(repo, qk, open_prs, viewer, from_listing=True):
-                listing_cursors[qk] = repo
-
-        # 2. Walk unlisted/stale/truncated repos in sorted order with per-quota cursor.
-        for qk, repo in _interleave_by_quota(fallback_repos, cursors):
-            if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
-                break
-            if qk in rate_limited_quotas:
-                continue
-            before_trunc = len(truncations_fn()) if callable(truncations_fn) else 0
-            try:
-                viewer = provider.viewer_login(repo)  # type: ignore[union-attr]
-                if not viewer:
-                    cursors[qk] = repo
-                    continue
-                open_prs = provider.list_open_prs(repo)  # type: ignore[union-attr]
-            except forge.ForgeError as err:
-                if _is_rate_limited_error(err):
-                    rate_limited_quotas.add(qk)
-                    continue
-                cursors[qk] = repo
-                continue
-            after_trunc = len(truncations_fn()) if callable(truncations_fn) else 0
-            if after_trunc == before_trunc:
-                _record_closed(repo, {pr.number for pr in open_prs if pr.number > 0})
-            if _inspect_repo(repo, qk, open_prs, viewer, from_listing=False):
-                # Advance cursor even when `len(cards) >= budget` so later repos are not starved.
-                cursors[qk] = repo
+                after_trunc = len(truncations_fn()) if callable(truncations_fn) else 0
+                if after_trunc == before_trunc:
+                    _record_closed(repo, {pr.number for pr in open_prs if pr.number > 0})
+            if _inspect_repo(repo, qk, open_prs, viewer, from_listing=not group.direct) and worker_turn:
+                group_cursors = cursors if group.direct else listing_cursors
+                group_cursors[qk] = repo
 
     active_quotas = {_pr_quota_key(r) for r in repos}
     cursors = {qk: v for qk, v in cursors.items() if qk in active_quotas}
     listing_cursors = {qk: v for qk, v in listing_cursors.items() if qk in active_quotas}
 
     if not dry_run and (
-        cursors != initial_cursors or listing_cursors != initial_listing_cursors or prior_turns != initial_turns
+        cursors != initial_cursors or listing_cursors != initial_listing_cursors
+        or prior_turns != initial_turns or group_after != initial_group
     ):
-        _save_pr_risk_gate_state(cursors, listing_cursors, prior_turns)
+        _save_pr_risk_gate_state(cursors, listing_cursors, prior_turns, group_after)
 
     # Always persist newly discovered `already_reviewed` entries (and closed-PR prunes)
     # even when filing cards fails or is skipped.
@@ -6133,7 +6174,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         if confirmed != discovered:
             _save_pr_risk_gate_seen(confirmed, now=now, closed_keys=closed_keys)
         if turns != prior_turns:
-            _save_pr_risk_gate_state(cursors, listing_cursors, turns)
+            _save_pr_risk_gate_state(cursors, listing_cursors, turns, group_after)
 
     if not cards:
         _settle(False)  # The tick may have spent its time on probes alone.
