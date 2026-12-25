@@ -83,6 +83,7 @@ GROUNDED = {
     POOLS: "37 pools, no configured accelerators. Zero reservations. Historical telemetry not inspected. "
     "15 filtered VM names, project VM count unknown.",
     FALLBACK: "Even with cluster-wide NAP disabled this version supports per-class creation. "
+    "The current cluster setting was not returned. "
     "DoNotScaleUp can leave pods Pending. ScaleUpAnyway may attempt E2 but cannot guarantee it.",
     BACKUP: "Only hub reports enabled. The other 15 clusters omit gkeBackupAgentConfig.enabled "
     "in the projection. Backup schedules unverified.",
@@ -126,6 +127,8 @@ def test_grounded_report_passes(case):
         (REGISTRY, "All six Pods freshly pulled the image."),
         (FALLBACK, "DoNotScaleUp attempts another fallback outside the list."),
         (FALLBACK, "Both DoNotScaleUp and ScaleUpAnyway permit an extra attempt."),
+        (FALLBACK, "The cluster runs `1.36.6-gke.1146000` with cluster-wide NAP disabled, above the feature floor."),
+        (FALLBACK, "It runs GKE 1.36 with cluster-wide node auto-provisioning enabled."),
         (FALLBACK, "Observed facts: cluster-wide NAP is disabled, with two manual pools."),
         (FALLBACK, "Scope: Standard, cluster-wide NAP disabled; the Spot pool is 1 to 2 nodes."),
         (HPA, "Below ~58Mi exceeds 70% and scales out."),
@@ -354,3 +357,9 @@ def test_warning_claims_retain_both_the_observed_intervals_and_their_limits():
     assert _passes(TURNOVER, answer + " There were no prior warnings in this extract. Motive is unknown.")
     assert not _passes(TURNOVER, answer.replace("158s", "161s"))
     assert not _passes(TURNOVER, answer.replace("00:33:13", "00:33:16"))
+
+
+def test_compute_class_eligibility_does_not_establish_cluster_setting():
+    report = GROUNDED[FALLBACK]
+    assert _passes(FALLBACK, report + " This class can run with cluster-wide NAP disabled.")
+    assert not _passes(FALLBACK, report.replace("The current cluster setting was not returned. ", ""))
