@@ -16,7 +16,7 @@ python3 /opt/data/scripts/audit_certificates.py --kubeconfig /path/to/kubeconfig
 
 For expiry or renewal in one namespace, append `--namespace <ns>` and optionally `--certificate <name>`. This reads only the requested Certificate(s). Report the exact UTC `notAfter` and `renewalTime`, observed `Ready` and computed `urgency` separately. A future renewal is a plan, not proof it succeeded or a reason to reduce urgency.
 
-Use the same `--repo-dir` and `--runtime-overlay-dir` as the run, when applicable. Check the printed criteria source and thresholds. If the requested policy is not available, report the gap; never present built-in defaults as a customized policy.
+Use the same `--repo-dir` and `--runtime-overlay-dir` as the run, when applicable. Distinguish applied sources (`source`) from policy inputs checked (`policyInputsChecked`). Defaults describe this assessment only, not whether a custom policy exists. Report other policies as unverified without broadening scope. Separate configured lifetime (`spec.duration`) from remaining validity and describe `renewalTime` as scheduled, not guaranteed.
 
 What the full `audit_certificates.py` audit inspects (never `Secret` objects):
 
