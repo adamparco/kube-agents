@@ -65,7 +65,6 @@ from contextlib import closing, nullcontext
 from functools import cache
 import hashlib
 import io
-from itertools import zip_longest
 import json
 import os
 import re
@@ -81,6 +80,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 # Siblings in `$HERMES_HOME/scripts`, which is this script's own directory and
@@ -518,6 +518,10 @@ PR_RISK_GATE_STATE = Path("github-repo-watcher") / "pr-risk-gate-state.json"
 PR_RISK_GATE_STATE_TMP_PREFIX = ".pr-risk-gate-state."
 PR_RISK_GATE_STATE_TMP_SUFFIX = ".tmp"
 PR_RISK_GATE_MAX_SEEN_ENTRIES = 20_000
+# A turn is a position, not a receipt: forgetting one only resets order.
+# Keep at most one per managed repository, oldest first in the cursor file.
+PR_RISK_GATE_TURNS = "review_turns"
+PR_RISK_GATE_MAX_TURNS = PR_RISK_GATE_MAX_SEEN_ENTRIES
 PR_RISK_GATE_SEEN_TTL_SECONDS = 14 * 24 * 3600
 PR_RISK_GATE_RUN_LIMIT_S = 180.0
 PR_RISK_GATE_LISTING_MAX_AGE_S = 1800.0
@@ -5438,23 +5442,46 @@ def _save_pr_risk_gate_seen(
     )
 
 
-def _load_pr_risk_gate_state() -> tuple[dict[str, str], dict[str, str]]:
-    """Load `(fallback_cursors, listing_cursors)` keyed by quota scope."""
+class _PrReviewTurn(NamedTuple):
+    fresh_after: int = 0
+    deferred_after: int = 0
+    fresh_first: bool = False
+
+
+def _load_pr_risk_gate_state() -> tuple[dict[str, str], dict[str, str], dict[str, _PrReviewTurn]]:
+    """Quota cursors plus the last filed PR number in each lane per repo."""
     try:
         data = json.loads((hermes_home() / PR_RISK_GATE_STATE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}, {}
+        return {}, {}, {}
     if not isinstance(data, dict):
-        return {}, {}
+        return {}, {}, {}
     raw_cursors = data.get("cursors") if isinstance(data.get("cursors"), dict) else data
     cursors = {str(k): str(v) for k, v in raw_cursors.items() if isinstance(k, str) and isinstance(v, str)}
     raw_listing = data.get("listing_cursors") if isinstance(data.get("listing_cursors"), dict) else {}
     listing_cursors = {str(k): str(v) for k, v in raw_listing.items() if isinstance(k, str) and isinstance(v, str)}
-    return cursors, listing_cursors
+    turns = {}
+    saved = data.get(PR_RISK_GATE_TURNS)
+    if isinstance(saved, list):
+        for row in saved[-PR_RISK_GATE_MAX_TURNS:]:
+            if not isinstance(row, list) or len(row) != 1 + len(_PrReviewTurn._fields):
+                continue
+            repo, fresh, deferred, first = row
+            if (
+                isinstance(repo, str) and type(fresh) is int and fresh >= 0
+                and type(deferred) is int and deferred >= 0 and isinstance(first, bool)
+            ):
+                turns[repo] = _PrReviewTurn(fresh, deferred, first)
+    return cursors, listing_cursors, turns
 
 
-def _save_pr_risk_gate_state(cursors: dict[str, str], listing_cursors: dict[str, str]) -> None:
+def _save_pr_risk_gate_state(
+    cursors: dict[str, str], listing_cursors: dict[str, str], turns: dict[str, _PrReviewTurn]
+) -> None:
     payload: dict[str, object] = {"cursors": dict(cursors)}
+    if turns:
+        recent = list(turns.items())[-PR_RISK_GATE_MAX_TURNS:]
+        payload[PR_RISK_GATE_TURNS] = [[repo, *turn] for repo, turn in recent]
     if listing_cursors:
         payload["listing_cursors"] = dict(listing_cursors)
     _write_json_atomic(
@@ -5462,6 +5489,7 @@ def _save_pr_risk_gate_state(cursors: dict[str, str], listing_cursors: dict[str,
         payload,
         PR_RISK_GATE_STATE_TMP_PREFIX,
         PR_RISK_GATE_STATE_TMP_SUFFIX,
+        compact=True,
     )
 
 
@@ -5727,17 +5755,16 @@ def _pr_risk_gate_intro(repo: str, pr: forge.PullRequest) -> str:
     return PR_RISK_GATE_INTRO.format(repo=repo, number=pr.number, branch=pr.head_ref, sha=pr.head_sha)
 
 
-def _pr_review_order(
-    repo: str, prs: list[forge.PullRequest], window: _PrReviewWindow
-) -> Iterator[tuple[forge.PullRequest, int]]:
-    """Alternate refused and new heads without changing quota or repo order."""
-    if not window.refused and not window.active:
-        for pr in prs:
-            yield pr, 0
-        return
+def _pr_review_queues(
+    repo: str, prs: list[forge.PullRequest], window: _PrReviewWindow, turn: _PrReviewTurn
+) -> tuple[list[tuple[forge.PullRequest, int]], list[tuple[forge.PullRequest, int]]]:
+    """Two stacks in rotating order. A skipped head never spends the other queue's turn."""
     deferred, fresh = [], []
     for pr in prs:
         if not pr.head_sha:
+            continue
+        if not window.refused and not window.active:
+            fresh.append((pr, 0))
             continue
         key = _pr_risk_gate_key(repo, pr)
         if key in window.active:
@@ -5751,8 +5778,14 @@ def _pr_review_order(
             deferred.append((pr, 1))
         else:
             fresh.append((pr, 0))
-    for pair in zip_longest(deferred, fresh):
-        yield from filter(None, pair)
+    for queue, after in ((deferred, turn.deferred_after), (fresh, turn.fresh_after)):
+        if after:
+            # Pop lower numbers first, descending, then wrap to the newest.
+            # Continuous new arrivals cannot jump ahead of the older backlog.
+            queue.sort(key=lambda item: (item[0].number < after, item[0].number))
+        else:
+            queue.reverse()  # On first visit preserve the provider's order.
+    return deferred, fresh
 
 
 def _pr_risk_gate_card(repo: str, pr: forge.PullRequest) -> Card:
@@ -5874,7 +5907,10 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     discovered = {k: dict(v) for k, v in seen.items()}
     updated = {k: dict(v) for k, v in seen.items()}
     closed_keys: set[str] = set()
-    initial_cursors, initial_listing_cursors = _load_pr_risk_gate_state()
+    initial_cursors, initial_listing_cursors, initial_turns = _load_pr_risk_gate_state()
+    managed = set(repos)
+    prior_turns = {repo: turn for repo, turn in initial_turns.items() if repo in managed}
+    turns = dict(prior_turns)
     cursors = dict(initial_cursors)
     listing_cursors = dict(initial_listing_cursors)
     seen_changed_discovered = False
@@ -5929,9 +5965,13 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         """Inspect PRs for `repo`. Returns True if completed (not rate-limited)."""
         nonlocal seen_changed_discovered
         viewer_key = forge.normalise_login(viewer)
-        for pr, refusals in _pr_review_order(repo, open_prs, window):
+        turn = turns.get(repo, _PrReviewTurn())
+        deferred, fresh = _pr_review_queues(repo, open_prs, window, turn)
+        while deferred or fresh:
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
+            queue = fresh if not deferred or (fresh and turn.fresh_first) else deferred
+            pr, refusals = queue.pop()
             if pr.is_ignored or not pr.head_sha:
                 continue
             if not from_listing and forge.is_agent_pull_request(pr, repo, viewer):
@@ -5990,6 +6030,17 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 entry[PR_RISK_GATE_OUTCOME] = PR_RISK_GATE_RETRIED
             cards.append(card)
             updated[key] = entry
+            # Alternate actual filings, not raw listing rows (seen, ignored,
+            # push-in-flight and already-reviewed heads use no worker slot).
+            # A drained lane has no backlog to protect. Keep the provider's
+            # original order when it next fills.
+            if refusals:
+                turn = _PrReviewTurn(turn.fresh_after, pr.number if deferred else 0, True)
+            else:
+                turn = _PrReviewTurn(pr.number if fresh else 0, turn.deferred_after, False)
+            turns.pop(repo, None)
+            if turn != _PrReviewTurn():
+                turns[repo] = turn
         return True
 
     with job_ctx:
@@ -6045,8 +6096,10 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     cursors = {qk: v for qk, v in cursors.items() if qk in active_quotas}
     listing_cursors = {qk: v for qk, v in listing_cursors.items() if qk in active_quotas}
 
-    if not dry_run and (cursors != initial_cursors or listing_cursors != initial_listing_cursors):
-        _save_pr_risk_gate_state(cursors, listing_cursors)
+    if not dry_run and (
+        cursors != initial_cursors or listing_cursors != initial_listing_cursors or prior_turns != initial_turns
+    ):
+        _save_pr_risk_gate_state(cursors, listing_cursors, prior_turns)
 
     # Always persist newly discovered `already_reviewed` entries (and closed-PR prunes)
     # even when filing cards fails or is skipped.
@@ -6061,6 +6114,8 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
             return
         if filed:
             _save_pr_risk_gate_seen(updated, now=now, closed_keys=closed_keys)
+            if turns != prior_turns:
+                _save_pr_risk_gate_state(cursors, listing_cursors, turns)
         elif seen_changed_discovered or (closed_keys and seen):
             _save_pr_risk_gate_seen(discovered, now=now, closed_keys=closed_keys)
 

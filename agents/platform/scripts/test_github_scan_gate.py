@@ -8251,6 +8251,74 @@ class PrRiskGateCapacityTest(unittest.TestCase):
                 self.assertEqual([initial.cards[0].title, gate._pr_risk_gate_card(REPO, third).title],
                                  [card.title for card in self.sweep().cards])
 
+    def test_seen_heads_do_not_spend_the_fresh_turn(self):
+        seen, fresh, refused, older = [dataclasses.replace(self.pr, number=n) for n in (330, 313, 307, 304)]
+        self.provider.prs = [seen]
+        self.sweep().settle(True)
+        self.refused(gate._pr_risk_gate_card(REPO, refused))
+        self.refused(gate._pr_risk_gate_card(REPO, older), "older")
+        self.provider.prs = [seen, fresh, refused, older]
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}):
+            self.assertEqual([gate._pr_risk_gate_card(REPO, pr).title for pr in (refused, fresh)],
+                             [card.title for card in self.sweep().cards])
+
+    def test_newer_heads_cannot_keep_an_old_head_waiting_with_one_slot(self):
+        old = dataclasses.replace(self.pr, number=313)
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1"}):
+            for n in (350, 351):
+                self.provider.prs = [dataclasses.replace(old, number=n), old]
+                result = self.sweep()
+                selected, = result.cards
+                result.settle(True)
+        self.assertEqual(gate._pr_risk_gate_card(REPO, old), selected)
+
+    def test_one_slot_rotates_both_lanes_without_advancing_on_dry_or_failed_filing(self):
+        old_retry = self.pr
+        old_fresh = dataclasses.replace(self.pr, number=313)
+        self.refused(gate._pr_risk_gate_card(REPO, old_retry))
+        selected = []
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1"}):
+            for tick in range(4):
+                new_retry = dataclasses.replace(self.pr, number=350 + tick)
+                new_fresh = dataclasses.replace(self.pr, number=450 + tick)
+                self.refused(gate._pr_risk_gate_card(REPO, new_retry), f"new-{tick}")
+                self.provider.prs = [new_fresh, new_retry, old_fresh, old_retry]
+                dry = self.sweep(dry_run=True)
+                dry.settle(True)
+                failed = self.sweep()
+                failed.settle(False)
+                result = self.sweep()
+                self.assertEqual(dry.cards, result.cards)
+                self.assertEqual(failed.cards, result.cards)
+                card, = result.cards
+                selected.append(card.title)
+                result.settle(True)
+        self.assertEqual([gate._pr_risk_gate_card(REPO, dataclasses.replace(self.pr, number=n)).title
+                          for n in (350, 451, 304, 313)], selected)
+
+    def test_turn_state_is_bounded_and_prunes_unmanaged_repos(self):
+        repos = ["acme/a", "acme/b", "acme/c"]
+        state = self.home / gate.PR_RISK_GATE_STATE
+        state.parent.mkdir()
+        # Legacy quota cursors remain valid; malformed turns can't suppress work.
+        state.write_text(json.dumps({"cursors": {}, "review_turns": [[repos[0], "bad", 0, True], None]}))
+        with (
+            mock.patch.object(gate, "PR_RISK_GATE_MAX_TURNS", 2),
+            mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1"}),
+            mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=repos),
+        ):
+            for repo in repos:
+                with mock.patch.object(self.provider, "list_open_prs", side_effect=lambda r: (
+                    [self.pr, dataclasses.replace(self.pr, number=300)] if r == repo else []
+                )):
+                    result = self.sweep()
+                    self.assertEqual([gate._pr_risk_gate_card(repo, self.pr)], result.cards)
+                    result.settle(True)
+        turns = json.loads(state.read_text())["review_turns"]
+        self.assertEqual(repos[1:], [row[0] for row in turns])
+        self.sweep()  # Back to managing only REPO, not one of those three.
+        self.assertNotIn("review_turns", json.loads(state.read_text()))
+
     def test_absent_board_does_not_create_one_or_invalidate_seen(self):
         missing = self.home / "missing.db"
         with mock.patch.object(gate.gitops_workspace, "board_path", return_value=missing):
