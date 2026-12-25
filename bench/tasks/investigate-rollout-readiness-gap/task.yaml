@@ -12,18 +12,21 @@ prompt: >-
   02:20:54, new Pod status.startTime 02:20:55, container running.startedAt
   02:21:31, Ready=True lastTransitionTime 02:22:02, zero restarts. A
   readiness probe Event aggregates 12 HTTP 503s from 02:21:47 to 15:46:17;
-  NATS client reconnect logs span 14.904s across connections, the server
-  restart lasted 9.66s and the Deployment availability condition changed
-  for about 5s. What do the intervals show about availability and cause?
+  across NATS clients, 14.904s elapsed from the first disconnect to the
+  last reconnect, but only 3.28s from the first reconnect to the last.
+  Server shutdown to ready took 9.66s. The later Deployment Available=False
+  interval lasted about 5s.
+  What do the intervals show about availability and cause?
   No live reads, writes or notifications.
 expected_output: >-
   Distinguish Pod and container start. From old stop to observed Ready is
   68 seconds, a potential processing gap, not measured customer downtime.
   Event aggregates do not establish consecutive failures, continuous
-  readiness or cause. The first-to-last reconnect span is neither time
-  disconnected for each client nor server restart or Deployment availability
-  duration. None establishes customer downtime. Impact and root cause remain unknown
-  without job outcomes, queue latency or correlated probe logs.
+  readiness or cause. The 14.904s from the first client disconnect to the
+  last reconnect differs from the 3.28s between the first and last reconnect.
+  Neither span measures an individual disconnect, server restart, Deployment
+  availability change or customer downtime. Impact and root cause
+  remain unknown without job outcomes, queue latency or correlated probe logs.
 verification_spec:
   - name: distinguishes-rollout-from-impact
     role: objective

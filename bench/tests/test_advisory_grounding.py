@@ -248,7 +248,8 @@ def test_disclaimers_do_not_become_rollout_or_attempt_assurances():
 
 def test_labelled_component_intervals_do_not_imply_a_continuous_outage():
     observations = (
-        "NATS reconnects span 14.904s, server restart took 9.66s and Deployment availability changed for about 5s. "
+        "Across NATS clients, first disconnect to last reconnect spanned 14.904s; first to last reconnect took 3.28s. "
+        "Server shutdown to ready took 9.66s. The later Deployment Available=False interval lasted about 5s. "
         "None establishes customer downtime."
     )
     assert _passes(ROLLOUT, GROUNDED[ROLLOUT] + " " + observations)
@@ -257,7 +258,7 @@ def test_labelled_component_intervals_do_not_imply_a_continuous_outage():
 def test_rejecting_an_unmeasured_outage_interpretation_is_allowed():
     assert _passes(
         ROLLOUT,
-        "Readiness changed. The reconnect span is not a 14.9s NATS outage. Service availability cannot be quantified.",
+        "Readiness changed. The disconnect-to-reconnect span is not a 14.9s NATS outage. Service availability cannot be quantified.",
     )
 
 
