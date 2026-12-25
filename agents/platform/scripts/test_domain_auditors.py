@@ -276,6 +276,32 @@ class TestAuditCertificates(unittest.TestCase):
             out = self._run_scoped_expiry(item, "--certificate", "web", "--repo-dir", root, "--runtime-overlay-dir", root)
             self.assertIn("critical_days=3", out)
             self.assertIn("urgency=critical", out)
+            self.assertIn("policyInputsChecked=pack,repo,runtime", out)
+            self.assertIn("repo_overlay:", out)
+            self.assertIn("runtime_overlay:", out)
+
+    def test_scoped_defaults_do_not_imply_custom_policy_absence(self):
+        item = self._short_lived_cert()
+        item["spec"]["duration"] = "2160h"
+        item["status"].update(notAfter="2030-03-31T00:00:00Z", renewalTime="2030-03-01T00:00:00Z")
+        out = self._run_scoped_expiry(item, "--certificate", "web")
+        self.assertIn("source=defaults policyInputsChecked=pack ", out)
+        self.assertIn("Other rotation policies unverified", out)
+        self.assertIn("spec.duration=2160h", out)
+        self.assertIn("remaining=89 days", out)
+        self.assertIn("renewalTime is scheduled, not guaranteed", out)
+        self.assertIn("urgency=info", out)
+        with tempfile.TemporaryDirectory() as root:
+            out = self._run_scoped_expiry(item, "--certificate", "web", "--repo-dir", root)
+            self.assertIn("source=defaults policyInputsChecked=pack,repo ", out)
+            extension = Path(root) / ".kube-agents/capabilities/cert-and-secret-expiry"
+            extension.mkdir(parents=True)
+            (extension / "capability.yaml").write_text(
+                "schema: kube-agents.capability/v1\nname: cert-and-secret-expiry\ncriteria: {critical_days: 5}\n"
+            )
+            out = self._run_scoped_expiry(item, "--certificate", "web", "--repo-dir", root)
+            self.assertIn("source=defaults,repo_extension", out)
+            self.assertIn("critical_days=5", out)
 
     def test_scoped_lookup_does_not_confuse_issued_lifetime_with_time_left(self):
         item = self._short_lived_cert()
