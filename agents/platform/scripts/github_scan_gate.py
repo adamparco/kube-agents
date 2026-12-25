@@ -863,6 +863,8 @@ class Card:
     idempotency_key: str
     # The board stamp this card files with, "" for none.
     origin: str = ""
+    # Preserve the result for sweeps that can settle part of a failed batch.
+    filed: bool = field(default=False, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -5447,9 +5449,14 @@ class _PrReviewTurn(NamedTuple):
     deferred_after: int = 0
     fresh_first: bool = False
 
+    def advance(self, deferred: bool, after: int) -> "_PrReviewTurn":
+        if deferred:
+            return _PrReviewTurn(self.fresh_after, after, True)
+        return _PrReviewTurn(after, self.deferred_after, False)
+
 
 def _load_pr_risk_gate_state() -> tuple[dict[str, str], dict[str, str], dict[str, _PrReviewTurn]]:
-    """Quota cursors plus the last filed PR number in each lane per repo."""
+    """Quota cursors plus the last review probe in each lane per repo."""
     try:
         data = json.loads((hermes_home() / PR_RISK_GATE_STATE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -5910,7 +5917,10 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     initial_cursors, initial_listing_cursors, initial_turns = _load_pr_risk_gate_state()
     managed = set(repos)
     prior_turns = {repo: turn for repo, turn in initial_turns.items() if repo in managed}
-    turns = dict(prior_turns)
+    # Apply turns in probe order after the board answers. Keep only the last
+    # non-card move per repo and lane, plus one move per budgeted filing.
+    moves: dict[tuple[str, bool, str | None], int] = {}
+    planned: dict[str, Card] = {}
     cursors = dict(initial_cursors)
     listing_cursors = dict(initial_listing_cursors)
     seen_changed_discovered = False
@@ -5965,7 +5975,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         """Inspect PRs for `repo`. Returns True if completed (not rate-limited)."""
         nonlocal seen_changed_discovered
         viewer_key = forge.normalise_login(viewer)
-        turn = turns.get(repo, _PrReviewTurn())
+        turn = prior_turns.get(repo, _PrReviewTurn())
         deferred, fresh = _pr_review_queues(repo, open_prs, window, turn)
         while deferred or fresh:
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
@@ -5998,6 +6008,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 continue
             marker = f"<!-- kube-agents-pr-gate:{pr.head_sha[:PR_RISK_GATE_SHA_LEN]} -->"
             already_reviewed = False
+            inconclusive = False
             try:
                 # A cached listing can outlive the PR or its head. Require the
                 # live proposal from this same comments read before reopening
@@ -6014,8 +6025,18 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 if _is_rate_limited_error(err):
                     rate_limited_quotas.add(qk)
                     return False
-                if refusals:
-                    continue  # No retry or final notice without checking for a review.
+                inconclusive = bool(refusals)
+            # Even an inconclusive live view can spend the rest of the clock.
+            # Advance its probe position, never its receipt. A final warning
+            # takes a turn too, since it shares the tick's bound with cards.
+            filing = not (inconclusive or already_reviewed or exhausted)
+            after = pr.number if queue else 0
+            turn = turn.advance(bool(refusals), after)
+            move = (repo, bool(refusals), key if filing else None)
+            moves.pop(move, None)
+            moves[move] = after
+            if inconclusive:
+                continue  # No retry or final notice without checking for a review.
             entry = {PR_RISK_GATE_SHA: pr.head_sha, PR_RISK_GATE_TIMESTAMP: now}
             if already_reviewed or exhausted:
                 entry[PR_RISK_GATE_OUTCOME] = PR_RISK_GATE_REVIEWED if already_reviewed else PR_RISK_GATE_REPORTED
@@ -6029,18 +6050,8 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
                 card.idempotency_key += PR_RISK_GATE_RETRY_SUFFIX
                 entry[PR_RISK_GATE_OUTCOME] = PR_RISK_GATE_RETRIED
             cards.append(card)
+            planned[key] = card
             updated[key] = entry
-            # Alternate actual filings, not raw listing rows (seen, ignored,
-            # push-in-flight and already-reviewed heads use no worker slot).
-            # A drained lane has no backlog to protect. Keep the provider's
-            # original order when it next fills.
-            if refusals:
-                turn = _PrReviewTurn(turn.fresh_after, pr.number if deferred else 0, True)
-            else:
-                turn = _PrReviewTurn(pr.number if fresh else 0, turn.deferred_after, False)
-            turns.pop(repo, None)
-            if turn != _PrReviewTurn():
-                turns[repo] = turn
         return True
 
     with job_ctx:
@@ -6106,19 +6117,27 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     if not dry_run and (seen_changed_discovered or (closed_keys and seen)):
         _save_pr_risk_gate_seen(discovered, now=now, closed_keys=closed_keys)
 
-    if not cards:
-        return SweepResult(warnings=warnings)
-
     def _settle(filed: bool) -> None:
         if dry_run:
             return
-        if filed:
-            _save_pr_risk_gate_seen(updated, now=now, closed_keys=closed_keys)
-            if turns != prior_turns:
-                _save_pr_risk_gate_state(cursors, listing_cursors, turns)
-        elif seen_changed_discovered or (closed_keys and seen):
-            _save_pr_risk_gate_seen(discovered, now=now, closed_keys=closed_keys)
+        confirmed = dict(discovered)
+        turns = dict(prior_turns)
+        for (repo, deferred, card_key), after in moves.items():
+            if card_key is not None:
+                if not filed and not planned[card_key].filed:
+                    continue
+                confirmed[card_key] = updated[card_key]
+            turn = turns.pop(repo, _PrReviewTurn()).advance(deferred, after)
+            if turn != _PrReviewTurn():
+                turns[repo] = turn
+        if confirmed != discovered:
+            _save_pr_risk_gate_seen(confirmed, now=now, closed_keys=closed_keys)
+        if turns != prior_turns:
+            _save_pr_risk_gate_state(cursors, listing_cursors, turns)
 
+    if not cards:
+        _settle(False)  # The tick may have spent its time on probes alone.
+        return SweepResult(warnings=warnings)
     return SweepResult(cards=cards, warnings=warnings, settle=_settle)
 
 
@@ -6250,8 +6269,9 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(
                     f"github_scan_gate: would file {card.idempotency_key}: {card.title}\n"
                 )
-            elif file_card(card) is None:
-                filed = False
+            else:
+                card.filed = file_card(card) is not None
+                filed = filed and card.filed
         if result.settle is not None:
             result.settle(filed)
 
