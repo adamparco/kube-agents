@@ -315,12 +315,10 @@ func forgeCondition(agent *agentv1alpha1.PlatformAgent, reading *usageForgeReadi
 	return cond
 }
 
-// projectForgeConnection writes the condition when its status, its reason or
-// its message changed, as the kanban dispatcher's is written, and removes it
-// when the broker reports no provider. The message holds counts of
-// repositories and no time, so a forge that stays in one state is written
-// once. The patch carries the resource version, because it replaces the
-// conditions list whole; a conflict is left for the next poll.
+// projectForgeConnection writes a steady reading once per generation and
+// removes the condition when the broker reports no provider. The patch carries
+// the resource version because it replaces the conditions list whole; a
+// conflict is left for the next poll.
 func (p *UsageCounterPoller) projectForgeConnection(ctx context.Context, agent *agentv1alpha1.PlatformAgent, reading *usageForgeReading) error {
 	if reading == nil {
 		return nil
@@ -331,7 +329,8 @@ func (p *UsageCounterPoller) projectForgeConnection(ctx context.Context, agent *
 		return nil
 	}
 	if want != nil && existing != nil &&
-		existing.Status == want.Status && existing.Reason == want.Reason && existing.Message == want.Message {
+		existing.ObservedGeneration == want.ObservedGeneration && existing.Status == want.Status &&
+		existing.Reason == want.Reason && existing.Message == want.Message {
 		return nil
 	}
 	base := agent.DeepCopy()

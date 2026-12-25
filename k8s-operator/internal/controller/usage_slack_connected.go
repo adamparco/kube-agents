@@ -179,7 +179,8 @@ func (p *UsageCounterPoller) projectSlackConnected(ctx context.Context, agent *a
 		if !meta.RemoveStatusCondition(&agent.Status.Conditions, slackConnectedConditionType) {
 			return nil
 		}
-	case existing == nil || existing.Status != want.Status || existing.Reason != want.Reason || existing.Message != want.Message:
+	case existing == nil || existing.ObservedGeneration != want.ObservedGeneration || existing.Status != want.Status ||
+		existing.Reason != want.Reason || existing.Message != want.Message:
 		meta.SetStatusCondition(&agent.Status.Conditions, *want)
 	default:
 		return nil
