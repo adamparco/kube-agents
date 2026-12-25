@@ -54,6 +54,7 @@ from .types import (
 # Canonical Kubernetes / Platform / Cloud Registries
 # ---------------------------------------------------------------------------
 
+DEPLOYMENT_KIND = "Deployment"
 RESOURCE_CPU = "cpu"
 RESOURCE_MEMORY = "memory"
 RESOURCE_REQUEST_EXCEEDS_LIMIT = "RESOURCE_REQUEST_EXCEEDS_LIMIT"
@@ -3687,6 +3688,10 @@ def _check_workload_modify(
             b_img = str(bc.get("image") or "")
             a_img = str(ac.get("image") or "")
             if b_img != a_img:
+                # Pinning determines revertability, not whether the Deployment
+                # template changed. A repository or mutable-tag swap rolls too.
+                if kind == DEPLOYMENT_KIND:
+                    ev.disruptiveness = combine_disruptiveness(ev.disruptiveness, DISRUPT_DISRUPTIVE)
                 b_repo, _, b_digest = split_image_ref(b_img)
                 a_repo, _, a_digest = split_image_ref(a_img)
                 if b_repo != a_repo:

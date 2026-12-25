@@ -122,6 +122,9 @@ class RiskSummary:
     supported: bool = False
     disruption: str = DISRUPTION_UNKNOWN
     reasons: tuple[str, ...] = ()
+    # For Markdown only. The same explanation travels in v1's reasons; keep a
+    # typed copy so untrusted render errors cannot impersonate the diagnosis.
+    runtime_detail: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.level not in VALID_RISK_LEVELS:
