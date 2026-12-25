@@ -55,6 +55,8 @@ from .types import (
 # ---------------------------------------------------------------------------
 
 DEPLOYMENT_KIND = "Deployment"
+IMAGE_CHANGED_AT_ZERO = "IMAGE_CHANGED_AT_ZERO"
+ZERO_IMAGE_DETAIL = "The Deployment image changes at zero replicas. No Pods roll while the desired count remains zero."
 RESOURCE_CPU = "cpu"
 RESOURCE_MEMORY = "memory"
 RESOURCE_REQUEST_EXCEEDS_LIMIT = "RESOURCE_REQUEST_EXCEEDS_LIMIT"
@@ -63,15 +65,15 @@ RESOURCE_BOUNDS_PATH = "{container_path}.resources"
 INVALID_RESOURCE_QUANTITY = "INVALID_RESOURCE_QUANTITY"
 INVALID_QUANTITY_DETAIL = "container {container!r} has an invalid {resource} request or limit"
 UNVERIFIED_QUANTITY_DETAIL = "cannot verify the {resource} request or limit on container {container!r}"
-# resource.Quantity compares base units, with positive fractions rounded up
-# to nano precision. Limit both the input and exponent before exact arithmetic.
+# Native API ResourceList defaulting rounds each decoded quantity up to
+# milli precision. Bound the input and exponent before exact arithmetic.
 _ADMISSION_QUANTITY = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?")
 _ADMISSION_DECIMAL_EXP = {"n": -9, "u": -6, "m": -3, "": 0, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
 _ADMISSION_BINARY_EXP = {"Ki": 10, "Mi": 20, "Gi": 30, "Ti": 40, "Pi": 50, "Ei": 60}
 _MAX_QUANTITY_CHARS = 128
 _MAX_QUANTITY_EXPONENT = 128
 _MAX_QUANTITY_VALUE = 2**63 - 1
-_NANO_UNITS = 10**9
+_MILLI_UNITS = 10**3
 _DECIMAL_BASE = 10
 
 SYSTEM_NAMESPACES = frozenset(
@@ -2818,8 +2820,10 @@ def _is_aggressive_max_unavailable(max_unavail: Any, replicas_est: int = 1) -> b
     return False
 
 
-def _quantity_nanos(value: Any) -> int | None:
+def _quantity_millis(value: Any) -> int | None:
     """Exact admission units; invalid values raise, unsupported magnitudes return None."""
+    if value is None:
+        return 0  # Explicit JSON null decodes to zero; callers distinguish an absent key.
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ValueError
     text = str(value).strip()
@@ -2843,7 +2847,7 @@ def _quantity_nanos(value: Any) -> int | None:
         amount *= Fraction(_DECIMAL_BASE) ** exponent
     if amount > _MAX_QUANTITY_VALUE:
         return None
-    return math.ceil(amount * _NANO_UNITS)
+    return math.ceil(amount * _MILLI_UNITS)
 
 
 def _check_request_bounds(
@@ -2854,8 +2858,8 @@ def _check_request_bounds(
     memory = parse_memory_bytes(requests.get(RESOURCE_MEMORY))
     for key, parser in ((RESOURCE_CPU, parse_cpu_millicores), (RESOURCE_MEMORY, parse_memory_bytes)):
         try:
-            request = _quantity_nanos(requests[key]) if key in requests else None
-            limit = _quantity_nanos(limits[key]) if key in limits else None
+            request = _quantity_millis(requests[key]) if key in requests else None
+            limit = _quantity_millis(limits[key]) if key in limits else None
         except ValueError:
             ev.add(
                 INVALID_RESOURCE_QUANTITY, DIM_DISRUPTIVENESS, RISK_HIGH,
@@ -2870,13 +2874,15 @@ def _check_request_bounds(
                 RISK_HIGH,
                 RESOURCE_BOUNDS_DETAIL.format(
                     container=name, resource=key.upper() if key == RESOURCE_CPU else key,
-                    request=str(requests[key]).strip(), limit=str(limits[key]).strip(),
+                    request=str(requests[key]).strip(), limit=str(limits[key] if limits[key] is not None else 0).strip(),
                 ),
                 disrupt=DISRUPT_DISRUPTIVE,
                 field_path=RESOURCE_BOUNDS_PATH.format(container_path=path),
             )
-        elif any(key in section and (exact is None or parser(section[key]) is None)
-                 for section, exact in ((requests, request), (limits, limit))):
+        elif any(
+            section.get(key) is not None and (exact is None or parser(section[key]) is None)
+            for section, exact in ((requests, request), (limits, limit))
+        ):
             ev.add(
                 INVALID_RESOURCE_QUANTITY, DIM_INPUT_INTEGRITY, RISK_HIGH,
                 UNVERIFIED_QUANTITY_DETAIL.format(container=name, resource=key),
@@ -3692,6 +3698,9 @@ def _check_workload_modify(
                 # template changed. A repository or mutable-tag swap rolls too.
                 if kind == DEPLOYMENT_KIND:
                     ev.disruptiveness = combine_disruptiveness(ev.disruptiveness, DISRUPT_DISRUPTIVE)
+                    if b_rep == a_rep == 0:
+                        # Qualify the runtime effect without relaxing the image-change risk gate.
+                        ev.add(IMAGE_CHANGED_AT_ZERO, DIM_BLAST_RADIUS, RISK_LOW, ZERO_IMAGE_DETAIL)
                 b_repo, _, b_digest = split_image_ref(b_img)
                 a_repo, _, a_digest = split_image_ref(a_img)
                 if b_repo != a_repo:

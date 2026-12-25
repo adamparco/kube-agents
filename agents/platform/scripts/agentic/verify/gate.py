@@ -77,7 +77,7 @@ NEW_ZERO_REPLICAS = "A new workload with zero replicas starts no Pods."
 INDEPENDENT_DRAIN = "An independent infrastructure change can drain nodes."
 OTHER_DISRUPTION = "Other changes may independently disrupt workloads."
 QUANTITY_CHECK = "resource_quantity_verifiable"
-QUANTITY_GAP = "Resource bounds could not be validated. Check the target schema and server-side dry run."
+QUANTITY_GAP = "Resource sizing could not be fully assessed. Check the target schema and server-side dry run."
 IMPACT_SEPARATOR = " "
 PRESSURE_IMPACT = "Low resource settings could cause pressure after deployment. Check actual demand and available capacity."
 NATIVE_WORKLOAD_GROUPS = frozenset({"", "apps", "batch"})
@@ -119,7 +119,8 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
     reasons before truncation, not raw error text or a PR-wide string match.
     """
     from risk_classifier.k8s_rules import (
-        DEPLOYMENT_KIND, INVALID_RESOURCE_QUANTITY, RESOURCE_REQUEST_EXCEEDS_LIMIT, WORKLOAD_KINDS,
+        DEPLOYMENT_KIND, IMAGE_CHANGED_AT_ZERO, INVALID_RESOURCE_QUANTITY,
+        RESOURCE_REQUEST_EXCEEDS_LIMIT, WORKLOAD_KINDS, ZERO_IMAGE_DETAIL,
     )
     from risk_classifier.types import (
         ACTION_ADD, ACTION_MODIFY, DIM_INPUT_INTEGRITY, DISRUPT_DESTRUCTIVE, DISRUPT_NONE, combine_disruptiveness,
@@ -130,6 +131,7 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
     unverified = set()
     low = set()
     zero = set()
+    idle_images = set()
     images = set()
     for reason in classified.reasons:
         ref = reason.resource
@@ -154,6 +156,8 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
         elif native:
             if reason.code == SCALED_TO_ZERO:
                 zero.add(key)
+            elif reason.code == IMAGE_CHANGED_AT_ZERO:
+                idle_images.add(key)
             elif reason.code in DEPLOYMENT_IMAGE_CODES and ref.kind == DEPLOYMENT_KIND:
                 images.add(key)
             elif reason.code == BELOW_FLOOR:
@@ -168,7 +172,7 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
     } - rejected - unverified
     if pressure:
         checks.append(AssertionResult(PRESSURE_CHECK, VERDICT_UNKNOWN, PRESSURE_IMPACT))
-    if not (checks or zero or images):
+    if not (checks or zero or images or idle_images):
         return [], classified.disruptiveness, []
 
     # File grades already include their resources. Recombine at object scope
@@ -187,7 +191,11 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
             continue
         if key in zero:
             effects.append(NEW_ZERO_REPLICAS if item.action == ACTION_ADD else ZERO_REPLICAS)
-        elif key in images and item.action == ACTION_MODIFY and key not in unverified:
+        elif key in idle_images:
+            effects.append(ZERO_IMAGE_DETAIL)
+        elif key in images and item.action == ACTION_MODIFY:
+            # Uncertain sizing is a hold, not a rejection. The independent
+            # template change can still roll Pods if admitted.
             effects.append(IMAGE_ROLLOUT)
         elif key not in pressure and key not in unverified:
             remaining = combine_disruptiveness(remaining, item.disruptiveness)
@@ -327,7 +335,7 @@ def _assess_risk(
         if IMAGE_ROLLOUT in effects:
             disruption = combine_disruption(disruption, DISRUPTION_DRAIN)
         elif (resource_checks or effects) and disruption == DISRUPTION_IN_PLACE:
-            # v1 has no rollout type for rejection or replica removal.
+            # v1 has no rollout type for rejection or zero replicas.
             disruption = DISRUPTION_UNKNOWN
             if not resource_checks:
                 supported = False

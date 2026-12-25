@@ -194,7 +194,9 @@ spec:
         for requested, limit, exceeds in (
             ("1001m", "1.001", False), ("2010m", "2.01", False), ("1002m", "1.001", True),
             ("1.0000000001", "1000000001n", False), ("1.0000000001", "1", True),
-            ("1e-12", "1n", False), ("1001m", "1000999999n", True),
+            # Native ResourceList defaults round each operand up to milli precision.
+            ("1e-12", "1n", False), ("1001m", "1000999999n", False), ("1001m", "1000000000n", True),
+            ("100.2m", "100.1m", False), ("101.2m", "100.1m", True),
         ):
             with self.subTest(requested=requested, limit=limit):
                 manifest = self.MANIFEST.replace("64Mi", "256Mi").replace("100m", f'"{requested}"').replace("500m", f'"{limit}"')
@@ -204,6 +206,57 @@ spec:
                     self.assertEqual("fail", result.verdict)
                 elif requested in ("1001m", "2010m"):
                     self.assertEqual("pass", result.verdict)
+
+    def test_fractional_memory_and_explicit_null_follow_resource_list_defaulting(self):
+        import yaml
+
+        for resource, request, limit, rejected in (
+            ("memory", "2u", "1u", False), ("cpu", None, "1", False), ("memory", None, "128Mi", False),
+            ("cpu", "100m", None, True), ("memory", "64Mi", None, True),
+        ):
+            with self.subTest(resource=resource, request=request, limit=limit):
+                obj = yaml.safe_load(self.MANIFEST.replace("64Mi", "128Mi"))
+                resources = obj["spec"]["template"]["spec"]["containers"][0]["resources"]
+                resources["requests"][resource] = request
+                resources["limits"][resource] = limit
+                result, md = self._check_yaml(json.dumps(obj))
+                self.assertEqual(rejected, result.verdict == "fail")
+                self.assertNotIn("INVALID_RESOURCE_QUANTITY", md)
+                if rejected:
+                    self.assertIn(f"{request} > 0", md)
+                    del resources["limits"][resource]
+                    result, _ = self._check_yaml(json.dumps(obj))
+                    self.assertEqual("pass", result.verdict)
+
+    def test_image_edit_at_unchanged_zero_replicas_does_not_roll_pods(self):
+        zero = self.MANIFEST.replace("64Mi", "128Mi").replace("replicas: 3", "replicas: 0")
+        for image in ("v1.2.4", "latest"):
+            with self.subTest(image=image):
+                result, md = self._check_yaml(zero.replace("v1.2.3", image), zero)
+                runtime = next(line for line in md.splitlines() if "Runtime disruption" in line)
+                self.assertNotEqual("drain", result.risk.disruption)
+                self.assertIn("zero replicas", runtime)
+                self.assertNotIn("Pod rollout", runtime)
+                self.assertNotIn("removes existing", runtime)
+
+    def test_zero_replica_explanation_does_not_grant_auto_merge(self):
+        from agentic.verify import gate
+
+        before = self.MANIFEST.replace("64Mi", "128Mi").replace("replicas: 3", "replicas: 0")
+        after = before.replace("v1.2.3", "v1.2.4")
+        result = gate.run_check(
+            {**gate.default_preflight_contract(), "automerge_eligible": True},
+            rendered_data={"raw_files": {"app.yaml": {"before": before, "after": after}}},
+        )
+        self.assertFalse(result.automerge_eligible)
+
+    def test_unverified_sizing_does_not_hide_an_image_update_at_positive_replicas(self):
+        before = self.MANIFEST.replace("64Mi", "128Mi").replace("100m", "0.001Ki").replace("500m", "2")
+        result, md = self._check_yaml(before.replace("v1.2.3", "latest"), before)
+        self.assertEqual(("unknown", "drain"), (result.verdict, result.risk.disruption))
+        self.assertFalse(result.automerge_eligible)
+        self.assertIn("Pod rollout", md)
+        self.assertNotIn("Kubernetes rejects", md)
 
     def test_invalid_native_bounds_block_before_rollout_even_with_parser_gaps(self):
         anchored = self.MANIFEST.replace("matchLabels: {", "matchLabels: &labels {").replace(
