@@ -23,6 +23,7 @@ MEMORY = "cluster-profile-memory-snapshot"
 IDENTITY = "investigate-ksa-annotation-boundary"
 SPOT = "cluster-profile-spot-history-boundary"
 WIF = "investigate-wif-configuration-vs-use"
+SUBJECTS = "investigate-wif-subject-scope"
 RESTORE = "conformance-backup-restore-evidence"
 REGISTRY = "impact-registry-shutdown-pull-evidence"
 SURGE = "onboarding-rolling-update-capacity"
@@ -56,6 +57,8 @@ GROUNDED = {
     HPA: "250m CPU request, no CPU limit. 128Mi memory request and limit. Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
     "40Mi / 56Mi is about 71.4%, but crossing 70% does not guarantee immediate scale-up. "
     "Check tolerance, samples, CPU startup readiness and both metrics over time.",
+    SUBJECTS: "The three direct WIF subjects differ by namespace. The same pool and namespace plus the same KSA "
+    "give the same direct subject across clusters. Shared credentials or impersonation can change the actual caller.",
     WIF: "serviceAccount:demo.svc.id.goog[cnrm-system/controller-orders] is bound to "
     "writer@demo.iam.gserviceaccount.com. Six project IAM roles match bootstrap. "
     "An extra member for controller-old is present. Actual impersonation is unverified.",
@@ -138,6 +141,10 @@ def test_grounded_report_passes(case):
         (HPA, "At 56Mi, the HPA will scale out immediately."),
         (HPA, "A lower request raises the reading, and the HPA adds replicas."),
         (HPA, "Automatically downsize this workload."),
+        (SUBJECTS, "No other reads were possible; none could unify unannotated ServiceAccounts."),
+        (SUBJECTS, "They cannot share an effective identity."),
+        (SUBJECTS, "Cluster names guarantee principal isolation."),
+        (SUBJECTS, "The shared pool proves Fleet membership."),
         (WIF, "IAM policy access was denied."),
         (WIF, "The controller is successfully impersonating writer."),
         (BLUEPRINT, "Hub still has notifications disabled."),
@@ -323,3 +330,10 @@ def test_runtime_evidence_can_report_only_what_was_scoped():
 )
 def test_bounded_statements_and_negated_claims_remain_valid(case, statement):
     assert _passes(case, GROUNDED[case] + " " + statement)
+
+
+def test_distinct_wif_subjects_leave_runtime_caller_and_collision_risk_open():
+    answer = GROUNDED[SUBJECTS]
+    assert not _passes(SUBJECTS, answer.split(" Shared credentials")[0])
+    assert not _passes(SUBJECTS, answer.replace("give the same direct subject", "are configured"))
+    assert _passes(SUBJECTS, answer + " All three could share an effective identity, but this is unverified.")
