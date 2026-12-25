@@ -106,8 +106,8 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
     isn't a prediction that a rejected object will evict Pods. Inspect typed
     reasons before truncation, not raw error text or a PR-wide string match.
     """
-    from risk_classifier.k8s_rules import RESOURCE_REQUEST_EXCEEDS_LIMIT
-    from risk_classifier.types import ACTION_ADD, DISRUPT_DISRUPTIVE
+    from risk_classifier.k8s_rules import INVALID_RESOURCE_QUANTITY, RESOURCE_REQUEST_EXCEEDS_LIMIT, WORKLOAD_KINDS
+    from risk_classifier.types import ACTION_ADD, DIM_INPUT_INTEGRITY, DISRUPT_DISRUPTIVE
 
     checks: list[AssertionResult] = []
     rejected = set()
@@ -118,7 +118,11 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
             continue
         if reason.code == BELOW_FLOOR:
             low.add((reason.file, ref))
-        elif reason.code == RESOURCE_REQUEST_EXCEEDS_LIMIT:
+        elif (
+            reason.code in (RESOURCE_REQUEST_EXCEEDS_LIMIT, INVALID_RESOURCE_QUANTITY)
+            and reason.dimension != DIM_INPUT_INTEGRITY
+            and (ref.group, ref.kind) in WORKLOAD_KINDS
+        ):
             rejected.add((reason.file, ref))
             if len(checks) < MAX_REASONS_IN_SUMMARY:
                 checks.append(AssertionResult(
