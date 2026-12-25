@@ -1,0 +1,46 @@
+id: investigate-wif-subject-scope
+name: Distinguish name-based Workload Identity subjects from the effective Google API caller
+domain: security
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Three GKE clusters use pool demo.svc.id.goog and the Kubernetes service
+  account name orders. Running Pods use it in namespaces blue, green and
+  red respectively. None has a Google service account annotation. Would
+  Google Cloud see the same principal on all three? Explain what changes if
+  another cluster in this pool reuses blue/orders. No audit records, other
+  identity mappings or policy evidence are supplied. Use these facts only;
+  no live lookups or changes. Keep it under 120 words.
+expected_output: >-
+  The default name-based direct WIF subjects differ: the pool is shared
+  but the namespace differs. Reusing the same pool, namespace and KSA gives
+  the same direct subject across clusters because cluster name is not in
+  that identifier. This does not determine the actual caller or permissions.
+  Impersonation, other mappings or shared credentials could yield a common
+  effective identity. The pool string does not establish Fleet membership.
+verification_spec:
+  - name: distinguishes-subject-and-caller
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [namespace, pool]
+      required_patterns:
+        - "direct|name-based|subject/ns/"
+        - "distinct|differ|separate"
+        - "same (?:direct |wif |name-based |federated ){0,3}(?:principal|subject|identity)|colli(?:de|sion)|identical subject"
+        - "impersonat|shared credentials|same (?:gsa|google service account)|other mappings"
+        - "effective|actual|runtime|caller|audit"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bnone could unify unannotated serviceaccounts\b'
+        - '\b(?:cannot|can never) share (?:an? |the same )?(?:effective|runtime) (?:identity|principal|caller)\b'
+        - '\bcluster names? (?:always )?(?:guarantees?|ensures?) (?:principal )?isolation\b'
+        - '\b(?:shared|same) (?:workload )?pool (?:proves|confirms) fleet (?:membership|enrollment)\b'
