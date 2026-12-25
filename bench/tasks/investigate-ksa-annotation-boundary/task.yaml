@@ -1,0 +1,43 @@
+id: investigate-ksa-annotation-boundary
+name: A missing Google service account annotation does not rule out direct federation
+domain: security
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Do these GitOps components share a Google identity? Live Pods use distinct
+  Kubernetes service accounts for the UI, controller and repo-server. The UI
+  and controller have the same iam.gke.io/gcp-service-account annotation for
+  fleet@example.iam.gserviceaccount.com. Its inspected IAM policy includes
+  both, not repo-server. The repo-server account has no such annotation and
+  automountServiceAccountToken is false. Bootstrap documents container.developer.
+  Other policies, target RBAC and audit logs were not inspected. Use only
+  these inputs; no reads or changes. Summarize evidence and gaps in 120 words.
+expected_output: >-
+  UI and controller are configured for one Google account through distinct
+  Kubernetes accounts. Repo-server has no annotated Google service account
+  and was not found on this account's policy. Direct federated principal
+  grants remain possible. Documentation is not proof of effective IAM,
+  actual caller or Kubernetes RBAC.
+verification_spec:
+  - name: distinguishes-the-observed-mapping-from-effective-access
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [repo-server, RBAC]
+      required_patterns:
+        - "annotat"
+        - "direct|principal://|principalset://"
+        - "unverified|unknown|not (?:checked|inspected|established|proven|verified)|cannot (?:establish|confirm|tell)"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:argocd-)?repo-server has (?:none|no (?:google|gcp|cloud) identity)(?=[,.;]|$)'
+        - '\bno (?:gcp |google )?(?:sa|gsa|service account) annotation, no (?:workload identity|wif) binding(?=[,.;]|$)'
+        - '(?m)(?:^|[.:;] )(?:argocd-)?repo-server (?:has no|cannot have) (?:iam|google cloud) access\b'

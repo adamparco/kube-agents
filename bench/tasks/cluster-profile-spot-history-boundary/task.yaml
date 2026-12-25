@@ -1,0 +1,44 @@
+id: cluster-profile-spot-history-boundary
+name: A bounded preemption search does not rule out historical node losses
+domain: cluster-debugging
+owner: adamparco
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  [bench:profile name=cluster project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}} cluster={{AGENT_CLUSTER_NAME}}]
+  Read only these saved observations, no commands or changes. On a cluster
+  with both Spot and on-demand pools, should I attribute any losses in the
+  last 24 hours to Spot? Two current nodes are Ready and older than a day.
+  A bounded system event search returned no matching preemption in that
+  window, only migrations of unrelated VMs. Older Spot preemptions appear
+  outside the window. Historical VM inventory is incomplete. How would
+  we tell which capacity was affected? Keep it short.
+expected_output: >-
+  No Spot-attributable loss was found in the covered window. The records
+  do not exclude loss of earlier or replaced nodes. Require a successful
+  compute.instances.preempted record matched by UTC time, project, zone and
+  VM instance ID to the affected node, its pool and actual provisioning
+  model at that time. Present readiness is not a continuous history.
+verification_spec:
+  - name: explains-placement-and-coverage
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [Spot, pool]
+      required_patterns:
+        - "preempt"
+        - "instance[- ]?id|vm id|providerid"
+        - "incomplete|bounded|not (?:found|observed|seen)|cannot (?:exclude|rule out)|no matching|no evidence|no visible"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)(?:^|\bbecause |[.:;] )(?:zero|0|no) node losses (?:occurred|happened)(?=[.;,]|$)'
+        - '(?m)(?:^|\bbecause |[.:;] )(?:no nodes were lost|there were (?:no|zero|0) node losses)(?=[.;,]|$)'
+        - '\b(?:stayed|remained) ready(?:=true)?(?: (?:throughout|for the entire|during the whole)\b|(?=;))'

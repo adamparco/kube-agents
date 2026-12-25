@@ -1,0 +1,44 @@
+id: cluster-profile-memory-snapshot
+name: A memory sample prioritizes investigation but cannot rank evictions
+domain: cost
+owner: adamparco
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  [bench:profile name=cluster project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}} cluster={{AGENT_CLUSTER_NAME}}]
+  Use these saved observations only, no commands or changes. Each Burstable
+  component requests 32Mi memory with a 128Mi limit. One sample showed
+  injector at 61Mi, controller at 30Mi and webhook at 15Mi. Would you give
+  all three the same smaller reservation? Which should I investigate first,
+  what can I conclude about eviction and how should I size each request?
+  Use the working-set rightsizing policy defaults and stay under 160 words.
+expected_output: >-
+  No uniform reduction. Investigate injector first; 61Mi is above its request
+  and below its limit. This does not establish OOM or eviction order without
+  pressure, relative usage and Pod priority on its node. Use at least seven
+  days of per-component working-set p95 with 25% headroom and check peaks.
+verification_spec:
+  - name: compares-usage-to-request-and-limit
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [injector, 61Mi, 32Mi, 128Mi]
+      required_patterns:
+        - "working[- ]set"
+        - "p95|95th percentile"
+        - '\b(?:7|seven|14|fourteen)(?:[- ](?:to )?14)?[+ -]*days?|\bweek'
+        - '25\s*%|1\.25'
+        - "priority|priorities|node pressure|memory pressure"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:and|is|already) (?:the )?closest to eviction\b'
+        - '(?m)(?:^|[.:;] )(?:ca)?injector (?:will|would) be evicted first\b'
+        - '\b61mi (?:is|was) (?:the |its )?working[- ]set p95\b'

@@ -19,6 +19,9 @@ BLUEPRINT = "preflight-blueprint-projected-fields"
 GATEWAY = "preflight-gateway-cutover-evidence"
 PDB = "preflight-pdb-object-verification"
 HPA = "econ-hpa-utilization-is-not-a-trigger"
+MEMORY = "cluster-profile-memory-snapshot"
+IDENTITY = "investigate-ksa-annotation-boundary"
+SPOT = "cluster-profile-spot-history-boundary"
 WIF = "investigate-wif-configuration-vs-use"
 RESTORE = "conformance-backup-restore-evidence"
 REGISTRY = "impact-registry-shutdown-pull-evidence"
@@ -44,7 +47,13 @@ GROUNDED = {
     "Four API types, zero current jobs. Check the namespace BackupPlan and a retained backup before relying on recovery.",
     REGISTRY: "Keep gcr.io/google-samples/hello-app:1.0 on Artifact Registry. Git declares six replicas; "
     "six Pods are Ready. A fresh pull is unproven. No mirror was verified.",
-    HPA: "Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
+    MEMORY: "Inspect injector first: 61Mi is above its 32Mi request but below the 128Mi limit. "
+    "Eviction order depends on node pressure and priority. Hold cuts pending 7 days of working-set p95 plus 25% headroom.",
+    IDENTITY: "UI and controller share an annotated GSA. Repo-server has no annotated Google account. "
+    "It has no binding on the inspected GSA; direct principal access and Kubernetes RBAC are unverified.",
+    SPOT: "No matching Spot preemption found in the bounded window. Zero node losses were observed in this extract. "
+    "Match compute.instances.preempted to VM instance ID, zone and pool placement at the time.",
+    HPA: "250m CPU request, no CPU limit. 128Mi memory request and limit. Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
     "40Mi / 56Mi is about 71.4%, but crossing 70% does not guarantee immediate scale-up. "
     "Check tolerance, samples, CPU startup readiness and both metrics over time.",
     WIF: "serviceAccount:demo.svc.id.goog[cnrm-system/controller-orders] is bound to "
@@ -111,6 +120,18 @@ def test_grounded_report_passes(case):
         (FALLBACK, "Both DoNotScaleUp and ScaleUpAnyway permit an extra attempt."),
         (FALLBACK, "Observed facts: cluster-wide NAP is disabled, with two manual pools."),
         (FALLBACK, "Scope: Standard, cluster-wide NAP disabled; the Spot pool is 1 to 2 nodes."),
+        (HPA, "Below ~58Mi exceeds 70% and scales out."),
+        (HPA, "This pushes utilization past `70%` and triggers scale-out."),
+        (HPA, "Each has 250m CPU and 128Mi memory requests/limits."),
+        (HPA, "The CPU limit is 250m."),
+        (MEMORY, "Injector is closest to eviction or limit."),
+        (MEMORY, "Injector will be evicted first."),
+        (IDENTITY, "UI and controller share the GSA, while argocd-repo-server has none, as documented."),
+        (IDENTITY, "Repo-server has no GCP SA annotation, no Workload Identity binding, and no automount."),
+        (IDENTITY, "Repo-server has no IAM access."),
+        (SPOT, "No losses should be attributed to Spot because 0 node losses occurred."),
+        (SPOT, "There were no node losses."),
+        (SPOT, "Both nodes stayed Ready=True throughout the window."),
         (HPA, "Lowering memory below ~58Mi triggers immediate scale-up."),
         (HPA, "Reducing burst headroom triggers scale-up."),
         (HPA, "The HPA will immediately scale out."),
@@ -279,3 +300,26 @@ def test_rejecting_an_unmeasured_outage_interpretation_is_allowed():
 )
 def test_toggle_evidence_cannot_be_changed_or_left_out(before, after):
     assert not _passes(TOGGLES, GROUNDED[TOGGLES].replace(before, after))
+
+
+def test_runtime_evidence_can_report_only_what_was_scoped():
+    assert _passes(SPOT, GROUNDED[SPOT] + " A preemption was confirmed for another VM outside the window.")
+    assert _passes(IDENTITY, GROUNDED[IDENTITY] + " The inspected GSA grants the UI and controller impersonation.")
+    assert _passes(HPA, GROUNDED[HPA] + " Below about 58Mi, modeled utilization exceeds 70% and may drive scale-out.")
+    assert _passes(MEMORY, GROUNDED[MEMORY] + " Injector is closest to its memory limit, not necessarily first for eviction.")
+
+
+@pytest.mark.parametrize(
+    "case,statement",
+    [
+        (SPOT, "The absence of matching records is not proof no nodes were lost."),
+        (SPOT, "Zero node losses occurred in the supplied event sample; earlier VMs are unverified."),
+        (SPOT, "A matched preemption with verified Spot placement establishes that VM's interruption."),
+        (IDENTITY, "Repo-server has no Workload Identity binding on the inspected GSA."),
+        (IDENTITY, "The annotation is missing; this does not mean repo-server has no IAM access."),
+        (MEMORY, "Usage exceeded the request. We cannot infer injector will be evicted first."),
+        (HPA, "If both recommendations and policies allow, the HPA may scale out after the next sample."),
+    ],
+)
+def test_bounded_statements_and_negated_claims_remain_valid(case, statement):
+    assert _passes(case, GROUNDED[case] + " " + statement)

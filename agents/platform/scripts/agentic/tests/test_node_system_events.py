@@ -23,6 +23,7 @@ INSTANCE = "1234567890123456789"
 START = "2026-12-22T11:00:00Z"
 END = "2026-12-22T13:00:00Z"
 MIGRATE = "compute.instances.migrateOnHostMaintenance"
+PREEMPT = "compute.instances.preempted"
 NODE_DATA = {
     "metadata": {
         "name": NODE,
@@ -102,6 +103,30 @@ class NodeHistoryTest(unittest.TestCase):
         self.assertIn(MIGRATE, report["live_migration"])
         self.assertEqual(report["instance_id"], INSTANCE)
         self.assertEqual(report["window_utc"], [START, END])
+
+    def test_vm_preemption_is_observed_only_for_a_matching_successful_record(self):
+        refused = entry(PREEMPT)
+        refused["protoPayload"]["status"] = {"code": 7}
+        cases = {
+            "no matches": [],
+            "migration": [entry()],
+            "failed preemption": [refused],
+            "out of window": [entry(PREEMPT, timestamp=END)],
+            "other VM": [entry(PREEMPT, instance="42")],
+            "other zone": [entry(PREEMPT, zone="us-central1-c")],
+            "full page": [entry("compute.instances.automaticRestart")] * 25,
+        }
+        for case, rows in cases.items():
+            with self.subTest(case=case):
+                report, count = self.collect(rows)
+                self.assertEqual(count, 2)
+                self.assertEqual(report.get("vm_preemption"), "unverified")
+                self.assertIn("node losses", report.get("history_scope", ""))
+        report, count = self.collect([entry(PREEMPT, timestamp=START)])
+        self.assertEqual(count, 2)
+        self.assertEqual(report.get("vm_preemption"), "observed")
+        self.assertEqual(report["events"], [{"timestamp": START, "method": PREEMPT}])
+        self.assertIn("placement", report.get("history_scope", ""))
 
     def test_ready_since_and_pressure_are_independent_of_the_history_gap(self):
         stamp = "2026-12-14T05:06:59Z"
