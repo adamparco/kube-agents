@@ -28,7 +28,13 @@ kubectl get hpa -n <namespace> -o jsonpath='{range .items[*]}{.metadata.name} {.
 kubectl get scaledobjects.keda.sh -n <namespace> 2>&1 | head -5
 ```
 
-A KEDA error that the resource type does not exist means KEDA is not installed; say so. If an HPA targets the workload on CPU or memory **utilization**, that utilization is usage divided by the request. A lower request raises the reading, and the HPA adds replicas. Show it with the HPA's own numbers: `desired = ceil(current_replicas × (usage / new_request) / target)`. For example, 4 replicas using 300m each against a 70% target: at a 500m request, `ceil(4 × 0.60 / 0.70) = 4`; at 350m, `ceil(4 × 0.86 / 0.70) = 5`. More replicas reserve more in total, so the cut can free nothing. Where the pods also cannot be placed (Pending replicas, a capped pool), the cut makes the backlog larger. The lever is usually the HPA target or `minReplicas`, not the request.
+A missing KEDA resource type is a discovery result, not proof no autoscaler exists. Claim an object is absent only after a successful, complete lookup in scope; a truncated list or denied read is not enough.
+
+For an HPA targeting CPU or memory `Utilization`, reducing that request raises the ratio at unchanged usage. An absolute `AverageValue` target does not use the request. Hold automatic downsizing and review the request and target together. Extra replicas could offset savings or remain Pending if capacity is tight.
+
+Model each utilization metric separately: with equal requests and complete samples, the raw estimate is `ceil(current_replicas × (average_usage / new_request) / target_fraction)`. For 4 replicas averaging 300m against 70%, this gives 4 at 500m and 5 at 350m, **not** a prediction that another Pod will start. With multiple metrics the HPA normally takes the largest recommendation, subject to replica bounds and scaling policies.
+
+A target crossing is not an immediate trigger. Check `spec.behavior`, `status.currentMetrics`, `status.desiredReplicas` and conditions. Tolerance, sample age, missing metrics, startup readiness (especially CPU) and reconciliation delay can change or defer a decision. Report the measured window; one `kubectl top` sample cannot establish a trigger, timing or safe cut. Check historical working set and CPU bursts first.
 
 ## 2. QoS class, and requests against limits
 
@@ -84,7 +90,7 @@ Pass `rightsizing` to `kanban_complete`, one entry per workload or pool:
 
 - `workload`: its name.
 - `dependency_kind`: `hpa`, `guaranteed_qos`, `pdb_or_pvc`, `shared_file` or `none`, from checks 1 to 4; `not_on_cluster` when your cluster does not run it. If several apply, pick the first in that order and name the others in `dependency`.
-- `dependency`: one sentence on what the dependency means for a cut, for example "a lower request adds replicas" or "a lower request is also a lower limit".
+- `dependency`: one sentence on what the dependency means for a cut, for example "a lower request can increase replicas" or "a lower request is also a lower limit".
 - `checks`: one finding each for `hpa`, `qos`, `sharing`, `source` and `packing`, with the command or reading behind it. "No HPA targets it" is a finding. Not needed for `not_on_cluster`.
 
 Pass at most 8 entries. Each field is one line of at most 200 characters, with no code fence. The tool renders these entries in your `result`, and the Platform Agent's summary gets the same lines, so the person sees each dependency whatever the summary says. `kanban_complete` refuses, once, a completion without them on a card that names this skill.
