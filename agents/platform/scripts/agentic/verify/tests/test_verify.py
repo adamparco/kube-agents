@@ -111,6 +111,133 @@ class ContractAndVerdictTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class WorkloadAdmissionTest(unittest.TestCase):
+    MANIFEST = """apiVersion: apps/v1
+kind: Deployment
+metadata: {name: catalog, namespace: shop}
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: catalog}
+  template:
+    metadata:
+      labels: {app: catalog}
+    spec:
+      containers:
+      - name: api
+        image: example.com/catalog:v1.2.3
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: 500m, memory: 64Mi}
+"""
+
+    def _preflight(self, files, before=None):
+        from agentic.verify import gate
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            base = _init_repo(repo, before or {"README.md": "catalog"})
+            head = _commit_files(repo, files)
+            result, markdown = gate.run_preflight(repo_dir=repo, base_ref=base, head_ref=head)
+        self.assertEqual([], contract.validate_result(result.to_dict()))
+        return result, markdown
+
+    def test_invalid_native_bounds_block_before_rollout_even_with_parser_gaps(self):
+        anchored = self.MANIFEST.replace("matchLabels: {", "matchLabels: &labels {").replace(
+            "labels: {app: catalog}", "labels: *labels"
+        )
+        for data in (self.MANIFEST, anchored, self.MANIFEST.replace("64Mi", "128Mi").replace("500m", "50m")):
+            with self.subTest(data=data):
+                result, markdown = self._preflight({"catalog.yaml": data, "notes.md": "review notes"})
+                self.assertEqual("high", result.risk.level)
+                self.assertNotEqual("drain", result.risk.disruption)
+                self.assertEqual("fail", result.verdict)
+                self.assertFalse(result.automerge_eligible)
+                self.assertTrue(any("catalog" in blocker and "exceeds limit" in blocker for blocker in result.blockers))
+                runtime = next(line for line in markdown.splitlines() if "Runtime disruption" in line)
+                self.assertIn("reject", runtime.lower())
+                self.assertIn("rollout", runtime)
+                self.assertNotIn("drain", runtime)
+                self.assertIn("--dry-run=server", markdown)
+                for quantity in (("128Mi", "64Mi") if "64Mi" in data else ("100m", "50m")):
+                    self.assertIn(quantity, markdown)
+                if data == anchored:
+                    self.assertFalse(result.risk.supported)
+                    self.assertIn("YAML_ANCHOR_OR_ALIAS", markdown)
+
+    def test_equal_bounds_clear_admission_block_not_the_static_parser_gap(self):
+        good = self.MANIFEST.replace("64Mi", "128Mi")
+        for data, verdict in ((good, "pass"), (good.replace("matchLabels: {", "matchLabels: &labels {"), "unknown")):
+            with self.subTest(verdict=verdict):
+                result, markdown = self._preflight({"app.yaml": data})
+                self.assertEqual(verdict, result.verdict)
+                self.assertNotIn("RESOURCE_REQUEST_EXCEEDS_LIMIT", markdown)
+                self.assertNotIn("rejects", markdown)
+
+    def test_low_but_valid_new_workload_is_a_pressure_risk_not_a_drain_or_admission_failure(self):
+        small = self.MANIFEST.replace("128Mi", "8Mi").replace("64Mi", "8Mi")
+        result, markdown = self._preflight({"app.yaml": small})
+        self.assertEqual(("unknown", "high", "unknown"), (result.verdict, result.risk.level, result.risk.disruption))
+        self.assertFalse(result.automerge_eligible)
+        runtime = next(line for line in markdown.splitlines() if "Runtime disruption" in line)
+        self.assertIn("pressure", runtime.lower())
+        self.assertNotIn("drain", runtime)
+        self.assertNotIn("reject", runtime.lower())
+
+    def test_rejected_update_keeps_existing_pods_and_reports_new_quantities(self):
+        before = self.MANIFEST.replace("64Mi", "256Mi")
+        result, markdown = self._preflight({"app.yaml": self.MANIFEST}, {"app.yaml": before})
+        self.assertEqual("fail", result.verdict)
+        self.assertNotEqual("drain", result.risk.disruption)
+        self.assertIn("128Mi", markdown)
+        self.assertIn("64Mi", markdown)
+
+    def test_error_text_cannot_invent_a_resource_bound_failure(self):
+        from agentic.verify import gate
+
+        result = gate.run_check(gate.default_preflight_contract(), rendered_data={
+            "errors": ["RESOURCE_REQUEST_EXCEEDS_LIMIT: a string in an invalid input"],
+        })
+        self.assertEqual("unknown", result.verdict)
+        self.assertNotIn("Kubernetes rejects", gate.format_preflight_markdown(result))
+
+    def test_reason_summary_truncation_does_not_clear_an_admission_failure(self):
+        from agentic.verify import gate
+
+        rendered = {
+            "errors": [f"unrelated parse error {n}" for n in range(gate.MAX_REASONS_IN_SUMMARY)],
+            "raw_files": {"catalog.yaml": {"before": None, "after": self.MANIFEST}},
+        }
+        result = gate.run_check(gate.default_preflight_contract(), rendered_data=rendered)
+        self.assertEqual("fail", result.verdict)
+        self.assertTrue(any("128Mi > 64Mi" in blocker for blocker in result.blockers))
+
+    def test_valid_update_with_equivalent_units_is_not_a_rejection(self):
+        original = self.MANIFEST.replace("64Mi", "128Mi")
+        updated = original.replace("memory: 128Mi", "memory: 0.125Gi", 1).replace("500m", "0.1")
+        result, markdown = self._preflight({"app.yaml": updated}, {"app.yaml": original})
+        self.assertEqual("pass", result.verdict)
+        self.assertNotIn("Kubernetes rejects", markdown)
+
+    def test_independent_pool_drain_survives_invalid_workload_in_same_pr(self):
+        pool = 'resource "google_container_node_pool" "pool" {\n  version = "1.32.1"\n}\n'
+        result, markdown = self._preflight(
+            {"app.yaml": self.MANIFEST, "pool.tf": pool.replace("1.32.1", "1.33.1")}, {"pool.tf": pool}
+        )
+        self.assertEqual("fail", result.verdict)
+        self.assertEqual("drain", result.risk.disruption)
+        self.assertIn("TERRAFORM_GKE_DRAIN", markdown)
+        runtime = next(line for line in markdown.splitlines() if "Runtime disruption" in line)
+        self.assertIn("reject", runtime.lower())
+        self.assertIn("drain", runtime)
+
+    def test_other_resource_rollout_in_same_file_is_not_suppressed(self):
+        valid = self.MANIFEST.replace("catalog", "other").replace("64Mi", "128Mi")
+        mixed = valid.replace("v1.2.3", "v1.2.4") + "---\n" + self.MANIFEST
+        result, _ = self._preflight({"bundle.yaml": mixed}, {"bundle.yaml": valid})
+        self.assertEqual(("fail", "drain"), (result.verdict, result.risk.disruption))
+
+
 class RenderTest(unittest.TestCase):
     def test_terraform_hcl_plan_schema_and_kcc(self) -> None:
         base_tf = (
