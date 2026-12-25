@@ -8296,6 +8296,75 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         self.assertEqual([gate._pr_risk_gate_card(REPO, dataclasses.replace(self.pr, number=n)).title
                           for n in (350, 451, 304, 313)], selected)
 
+    def test_expensive_unreadable_refusals_yield_to_a_fresh_head_and_rotate(self):
+        first, second, fresh = [dataclasses.replace(self.pr, number=n) for n in (307, 306, 313)]
+        self.provider.prs = [first, second, fresh]
+        for pr in (first, second):
+            self.refused(gate._pr_risk_gate_card(REPO, pr), str(pr.number))
+        clock = [0]
+        probed = []
+
+        def comments(repo, pr, *, require_open_head=False):
+            probed.append(pr.number)
+            if pr != fresh:
+                self.assertTrue(require_open_head)
+                clock[0] += gate.PR_RISK_GATE_RUN_LIMIT_S
+                raise forge.ForgeError("REPO_UNREACHABLE")
+            return []
+
+        with (
+            mock.patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(self.provider, "list_comments", side_effect=comments),
+        ):
+            self.assertEqual([], self.sweep(dry_run=True).cards)
+            self.assertEqual([], self.sweep().cards)
+            self.assertFalse((self.home / gate.PR_RISK_GATE_RECORD).exists())
+            result = self.sweep()
+            self.assertEqual([307, 307, 313, 306], probed)
+            self.assertEqual([gate._pr_risk_gate_card(REPO, fresh)], result.cards)
+            self.assertEqual([], result.warnings)
+            result.settle(True)
+        self.assertEqual({f"{REPO}#313"}, set(gate._load_pr_risk_gate_seen()))
+
+    def _exhausted(self, repo, pr):
+        original = gate._pr_risk_gate_card(repo, pr)
+        self.refused(original, str(pr.number))
+        retry = dataclasses.replace(original, idempotency_key=original.idempotency_key + gate.PR_RISK_GATE_RETRY_SUFFIX)
+        self.refused(retry, f"retry-{pr.number}")
+
+    def test_final_notices_share_the_bound_with_fresh_heads(self):
+        first, second, fresh = [dataclasses.replace(self.pr, number=n) for n in (307, 306, 313)]
+        self.provider.prs = [first, second, fresh]
+        self._exhausted(REPO, first)
+        self._exhausted(REPO, second)
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}):
+            result = self.sweep()
+            self.assertEqual(1, len(result.warnings))
+            self.assertIn("#307", result.warnings[0])
+            self.assertEqual([gate._pr_risk_gate_card(REPO, fresh)], result.cards)
+            result.settle(True)
+            remaining = self.sweep()
+            self.assertEqual(1, len(remaining.warnings))
+            self.assertIn("#306", remaining.warnings[0])
+            self.assertEqual([], self.sweep().warnings)
+
+    def test_main_commits_only_the_successful_head_and_its_turn_in_a_partial_batch(self):
+        first, second, fresh = [dataclasses.replace(self.pr, number=n) for n in (307, 306, 313)]
+        self.provider.prs = [first, second, fresh]
+        for pr in (first, second):
+            self.refused(gate._pr_risk_gate_card(REPO, pr), str(pr.number))
+        with (
+            mock.patch.dict(os.environ, {gate.SWEEPS_ENV: "pr_risk_gate", gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}),
+            mock.patch.object(forge, "provider_for", return_value=self.provider),
+            mock.patch.object(gate, "file_card", side_effect=["t_filed", None]),
+        ):
+            self.assertEqual(0, gate.main([]))
+        seen = gate._load_pr_risk_gate_seen()
+        self.assertEqual({f"{REPO}#307"}, set(seen))
+        self.assertEqual("retry_filed", seen[f"{REPO}#307"]["review"])
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1"}):
+            self.assertEqual([gate._pr_risk_gate_card(REPO, fresh)], self.sweep().cards)
+
     def test_turn_state_is_bounded_and_prunes_unmanaged_repos(self):
         repos = ["acme/a", "acme/b", "acme/c"]
         state = self.home / gate.PR_RISK_GATE_STATE
