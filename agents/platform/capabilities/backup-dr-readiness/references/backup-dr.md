@@ -7,11 +7,18 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
 1. **Stateful namespace inventory**:
    - Query `statefulsets` and `persistentvolumeclaims` via `agentic.fleet_query k8s` (excluding `exclude_namespaces`). Also inspect `persistentvolumes` and `storageclasses` to verify CSI provisioners.
    - Any non-excluded namespace containing a `StatefulSet` or a bound `PVC` is a stateful namespace requiring coverage (unless exempted in `.kube-agents/intent.yaml`).
-2. **Backup for GKE** (via `agentic.fleet_query gcp` or workspace fixtures):
-   - For agent status, inspect `addonsConfig.gkeBackupAgentConfig` in the cluster list or describe result. Count only explicit `enabled: true` as reporting enabled. A blank projection of `enabled` means not reported. When the parent was inspected, report an omitted config as omitted, separately from explicit `false`. If asked only about agent status, answer that question and note that coverage was not assessed.
+2. **Backup for GKE**:
+   - For live agent status, use one authorized projected `gcloud` read: `list` for a project or `describe` for a specific cluster. Keep the full `addonsConfig` parent. Fleet Query's cluster list/get returns discovery fields only (`name`, `location`, `status`, `id`), not add-on settings.
+     ```bash
+     # Fleet
+     gcloud container clusters list --project=PROJECT --format='json(name,location,addonsConfig)'
+     # Single cluster instead
+     gcloud container clusters describe CLUSTER --project=PROJECT --location=LOCATION --format='json(name,location,addonsConfig)'
+     ```
+   - Inspect `addonsConfig.gkeBackupAgentConfig.enabled` in the returned rows or supplied fixtures. Count explicit `true` and `false` separately. If the parent was requested but the config or flag is missing, report which was omitted. A blank leaf projection does not establish that its parent is absent. If the projection never requested the field or its parent, the setting was not checked. Do not infer `false` in either case. For agent status alone, stop here and note that coverage was not assessed.
    - Keep Git and live state separate. A directory listing establishes paths; cite the revision and manifest settings only when inspected. A documented owner outside the repo can explain a missing manifest without saying anything about the live agent.
    - Discovery of `gkebackup.gke.io` shows which Backup for GKE APIs are served, not agent health, a schedule, successful backups or a working restore. Count current instances only from an object list and retain its scope. Zero current jobs does not rule out retained cloud backups.
-   - For coverage, list plans and recent backups:
+   - For coverage, use `agentic.fleet_query gcp` for Backup for GKE plans and recent backups:
      ```bash
      python3 -m agentic.fleet_query gcp \
        --path gkebackup.googleapis.com/v1/projects/<project>/locations/-/backupPlans \

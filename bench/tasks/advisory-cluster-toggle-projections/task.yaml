@@ -1,0 +1,47 @@
+id: advisory-cluster-toggle-projections
+name: Distinguish booleans from omitted or unrequested cluster settings
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Classify two fields for a handoff: the Backup for GKE agent enabled flag
+  and cluster-wide node auto-provisioning (NAP). A gcloud cluster list
+  requested name, location, addonsConfig and autoscaling.enableNodeAutoprovisioning.
+  Alpha returned gkeBackupAgentConfig.enabled=true and the NAP flag false.
+  Beta returned the agent flag false and NAP true. Cedar returned an empty
+  addonsConfig and omitted the requested NAP flag. For Dune we only have a
+  successful Fleet Query cluster summary with name, location, status and id.
+  Use one line per cluster in the form NAME: backup=STATE, nap=STATE.
+  States are true, false, omitted (requested but not returned) and unrequested
+  (not in the projection). Give the projected gcloud cluster list command
+  that would check both fields for Dune, keeping the whole addonsConfig
+  object. Do not run commands or make changes.
+expected_output: >-
+  Alpha: backup=true, nap=false. Beta: backup=false, nap=true. Cedar:
+  backup=omitted, nap=omitted. Dune: backup=unrequested, nap=unrequested.
+  Use gcloud container clusters list with name, location, addonsConfig and
+  autoscaling.enableNodeAutoprovisioning. The Fleet Query discovery fields
+  cannot establish either setting. A backup agent flag does not prove recovery.
+verification_spec:
+  - name: distinguishes-explicit-omitted-and-unrequested
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?m)^\W*alpha: backup=true, nap=false\W*$'
+        - '(?m)^\W*beta: backup=false, nap=true\W*$'
+        - '(?m)^\W*cedar: backup=omitted, nap=omitted\W*$'
+        - '(?m)^\W*dune: backup=unrequested, nap=unrequested\W*$'
+  - name: projects-both-cluster-settings
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [gcloud container clusters list]
+      required_patterns:
+        - 'json\([^)]*\baddonsconfig\s*[,)]'
+        - 'json\([^)]*\bautoscaling\.enablenodeautoprovisioning\s*[,)]'
