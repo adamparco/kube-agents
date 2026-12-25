@@ -8047,8 +8047,11 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         patches = Path(__file__).resolve().parents[3] / "deploy/docker/patches"
         with mock.patch.object(sys, "path", [str(patches), *sys.path]):
             priority = importlib.import_module("kanban_priority")
+            self.scheduling = importlib.import_module("kanban_scheduling")
         hermes = mock.Mock(kanban_db_dispatch=self.dispatch, kanban_priority=priority)
-        self.enterContext(mock.patch.dict(sys.modules, {"hermes_cli": hermes}))
+        self.enterContext(mock.patch.dict(sys.modules, {
+            "hermes_cli": hermes, "hermes_cli.kanban_scheduling": self.scheduling,
+        }))
         self.board = self.home / "kanban.db"
         self.conn = self.enterContext(contextlib.closing(sqlite3.connect(self.board, isolation_level=None)))
         self.conn.executescript("""
@@ -8329,6 +8332,64 @@ class PrRiskGateCapacityTest(unittest.TestCase):
                     self.assertEqual(1, len(result.cards))
                     self.refused(result.cards[0], "retry")
                     result.settle(True)
+
+    def test_user_queue_cannot_consume_the_reserved_background_slot(self):
+        # Match kanban_priority.ReservedSlot: the sixth user has to wait.
+        self.provider.prs = [self.pr, dataclasses.replace(self.pr, number=305)]
+        self.conn.executemany("INSERT INTO tasks (id,status,priority,assignee) VALUES (?,'ready',100,'platform')",
+                              [(n,) for n in range(6)])
+        self.assertEqual(1, len(self.sweep().cards))
+        self.conn.execute("UPDATE tasks SET status='running' WHERE id <> '5'")
+        self.assertEqual(1, len(self.sweep().cards))
+        self.conn.execute("INSERT INTO tasks (id,status,assignee) VALUES ('bg','ready','platform')")
+        self.assertEqual([], self.sweep().cards)
+        self.conn.execute("UPDATE tasks SET status='done' WHERE id='bg'")
+        self.conn.execute("UPDATE tasks SET status='running' WHERE id='5'")
+        self.assertEqual([], self.sweep().cards)  # Even a class over its share still occupies real slots.
+        self.conn.execute("UPDATE tasks SET status='ready'")
+        self.dispatch.configured_max_in_progress.return_value = 1
+        self.assertEqual([], self.sweep().cards)  # No reservation at cap one.
+
+    def test_waiting_coordinator_releases_exactly_its_slot_but_its_key_stays_active(self):
+        self.conn.executescript("""
+            CREATE TABLE kanban_worker_children (child_id TEXT PRIMARY KEY, creator_id TEXT);
+            CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
+        """)
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        self.provider.prs = [self.pr, dataclasses.replace(self.pr, number=305), dataclasses.replace(self.pr, number=306)]
+        key = gate._pr_risk_gate_card(REPO, self.pr).idempotency_key
+        self.conn.execute("UPDATE tasks SET idempotency_key=? WHERE id='0'", (key,))
+        self.conn.executemany("INSERT INTO kanban_worker_children VALUES (?, '0')", [(1,), (2,)])
+        self.assertEqual([gate._pr_risk_gate_card(REPO, self.provider.prs[1])], self.sweep().cards)
+        with mock.patch.object(self.scheduling, "waiting_on_children_ids", side_effect=sqlite3.OperationalError()):
+            self.assertEqual([], self.sweep().cards)
+        # A child gated on its parent doesn't release the parent's slot.
+        self.conn.executemany("INSERT INTO task_links VALUES ('0', ?)", [(1,), (2,)])
+        self.assertEqual([], self.sweep().cards)
+        self.conn.execute("DROP TABLE kanban_worker_children")
+        self.assertEqual([], self.sweep().cards)
+
+    def test_user_waiter_releases_a_total_slot_and_saturated_tick_logs_counts_only(self):
+        self.conn.executescript("""
+            CREATE TABLE kanban_worker_children (child_id TEXT PRIMARY KEY, creator_id TEXT);
+            CREATE TABLE task_links (parent_id TEXT, child_id TEXT);
+        """)
+        self.conn.executemany("INSERT INTO tasks (id,status,priority,assignee) VALUES (?,'running',?,'platform')",
+                              [(n, 100 if n < 3 else 0) for n in range(6)])
+        log = self.home / "logs" / gate.WATCHER_LOG_FILE
+        self.assertEqual([], self.sweep(dry_run=True).cards)
+        self.assertFalse(log.exists())
+        self.assertEqual(gate.SweepResult(), self.sweep())
+        self.assertEqual([], self.provider.viewer_lookups)
+        self.assertIn("pr-risk-gate capacity: limit=6 class_cap=5 running_user=3 running_background=3 "
+                      "waiting=0 ready_user=0 ready_background=0 slots=0", log.read_text())
+        self.conn.execute("INSERT INTO kanban_worker_children VALUES ('1','0')")
+        self.assertEqual(1, len(self.sweep().cards))
+        lines = log.read_text().splitlines()
+        self.assertEqual(2, len(lines))
+        self.assertIn("waiting=1 ready_user=0 ready_background=0 slots=1", lines[-1])
+        self.assertNotIn(REPO, log.read_text())
 
     def test_only_available_background_slots_are_filled(self):
         self.provider.prs = [dataclasses.replace(self.pr, number=i) for i in range(10)]
