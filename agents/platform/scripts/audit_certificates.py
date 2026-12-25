@@ -93,6 +93,9 @@ CERT_REQUESTS_COUNT_CMD: tuple[str, ...] = (
 # literals does not classify the printed Kubernetes object name as a logged credential.
 TARGET_NAME_KEY = "target_name"
 ISSUER_REF_KEY = "issuer_ref"
+NAMESPACED_ISSUER = "Issuer"
+CLUSTER_ISSUER = "ClusterIssuer"
+CLUSTER_SCOPE = "cluster"
 CERT_SPEC_KEYS: dict[str, str] = {
     TARGET_NAME_KEY: "secretName",
     ISSUER_REF_KEY: "issuerRef",
@@ -344,7 +347,14 @@ def _certificate_rows(cert_items: list[dict], now: datetime, policy: ExpiryPolic
         spec = item.get("spec", {}) or {}
         target_name = sanitize_cell(spec.get(CERT_SPEC_KEYS[TARGET_NAME_KEY], ""))
         issuer_ref = spec.get(CERT_SPEC_KEYS[ISSUER_REF_KEY], {}) or {}
-        issuer_str = sanitize_cell(f"{issuer_ref.get('kind', 'Issuer')}/{issuer_ref.get('name', '')}")
+        issuer_kind = issuer_ref.get("kind") or NAMESPACED_ISSUER
+        issuer_str = sanitize_cell(f"{issuer_kind}/{issuer_ref.get('name', '')}")
+        issuer_scope = UNKNOWN
+        if issuer_ref.get("group", CERT_MANAGER_GROUP) == CERT_MANAGER_GROUP:
+            if issuer_kind == NAMESPACED_ISSUER:
+                issuer_scope = ns
+            elif issuer_kind == CLUSTER_ISSUER:
+                issuer_scope = CLUSTER_SCOPE
 
         status = item.get("status") or {}
         conditions = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
@@ -418,6 +428,8 @@ def _certificate_rows(cert_items: list[dict], now: datetime, policy: ExpiryPolic
             "ready": is_ready and not is_expired,
             TARGET_NAME_KEY: target_name,
             "issuer": issuer_str,
+            "issuer_scope": issuer_scope,
+            "issuing": sanitize_cell(issuing_cond.get("status") or UNKNOWN),
             "remaining": days_remaining_str,
             "reason": sanitize_cell(reason),
             "message": sanitize_cell(message),
@@ -451,7 +463,8 @@ def _scoped_expiry(namespace: str, certificate: str | None, env: dict[str, str],
         print(f"No Certificates in {namespace}")
     for row in _certificate_rows(items, now, policy):
         print(f"{row['namespace']}/{row['name']} {row['receipt']} issuer={row['issuer']} "
-              f"remaining={row['time_left']} reason={row['reason']} {row['lifetime']}".rstrip())
+              f"issuerScope={row['issuer_scope']} issuerLookup=notPerformed Issuing={row['issuing']} "
+              f"clientTrust=unverified remaining={row['time_left']} reason={row['reason']} {row['lifetime']}".rstrip())
     return 0
 
 

@@ -280,6 +280,23 @@ class TestAuditCertificates(unittest.TestCase):
             self.assertIn("repo_overlay:", out)
             self.assertIn("runtime_overlay:", out)
 
+    def test_pending_issuer_reference_does_not_widen_reads_or_predict_client_trust(self):
+        item = self._short_lived_cert()
+        item["status"] = {"conditions": [
+            {"type": "Ready", "status": "False", "reason": "DoesNotExist"},
+            {"type": "Issuing", "status": "True"},
+        ]}
+        for kind, expected in ((None, "shop"), ("Issuer", "shop"), ("ClusterIssuer", "cluster")):
+            with self.subTest(kind=kind):
+                if kind:
+                    item["spec"]["issuerRef"]["kind"] = kind
+                out = self._run_scoped_expiry(item, "--certificate", "web")
+                self.assertIn(f"issuer={kind or 'Issuer'}/local issuerScope={expected}", out)
+                self.assertIn("Issuing=True", out)
+                self.assertIn("clientTrust=unverified", out)
+                self.assertIn("notAfter=unevaluated renewalTime=unevaluated", out)
+                self.assertNotIn("NotFound", out)
+
     def test_scoped_defaults_do_not_imply_custom_policy_absence(self):
         item = self._short_lived_cert()
         item["spec"]["duration"] = "2160h"

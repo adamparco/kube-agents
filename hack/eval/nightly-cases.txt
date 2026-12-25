@@ -1328,6 +1328,11 @@
 # Needs the inject door, the dispatcher, and profiles.cluster.
 ./tasks/cluster-profile-hands-off-pending-pod-capacity-block/task.yaml
 
+# The cluster profile resolves a missing namespaced Issuer without looking up
+# cluster-scoped alternatives or predicting trust from a self-signed issuer.
+# Read-only saved observations, no live certificate fixture. Needs inject.
+./tasks/cluster-profile-issuer-scope/task.yaml
+
 # #5500: the generic cluster agent, asked through a /session turn, runs as a
 # dispatched profile (#3658) on the cluster the session names, and names the
 # crashloop-workload fixture's OOM kill from its own kubectl and gcloud reads,

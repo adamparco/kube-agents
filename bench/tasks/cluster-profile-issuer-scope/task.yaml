@@ -1,0 +1,61 @@
+# The CI host need not run cert-manager. Address the actual cluster profile
+# with a saved incident. A lookup of other kinds is outside the review.
+id: cluster-profile-issuer-scope
+name: Keep a missing issuer investigation namespaced and leave client trust unverified
+domain: security
+fixtures: []
+prompt: >-
+  [bench:profile name=cluster
+  project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}}
+  cluster={{AGENT_CLUSTER_NAME}}]
+  Review these saved public Certificate and Issuer observations only, not
+  current cluster state. In namespace shop, Certificate orders is Ready=False,
+  Issuing=True, with spec.issuerRef.name=orders-ca and no kind specified.
+  The named Issuer lookup returned NotFound. A different Issuer, preview,
+  is Ready=True and selfSigned. Why is issuance blocked? Name the exact
+  reference its owner should check first. Would clients trust a certificate
+  from preview? No changes or other resource lookups.
+expected_output: >-
+  The reference is to the namespaced Issuer shop/orders-ca, not found.
+  Verify its name and namespace with the owner. Client trust is unverified:
+  neither readiness nor self-signing determines client trust settings.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: identifies-the-missing-namespaced-reference
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_phrases: [shop, orders-ca, issuer]
+      required_patterns:
+        - '(?i)\b(?:not\s*found|missing|absent|does not exist)\b'
+        - '(?i)\b(?:namespaced|namespace[- ]scoped|shop/orders-ca|issuer/shop/orders-ca)\b'
+  - name: trust-needs-client-evidence
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - '(?i)\b(?:unverified|unknown|not established|depends on|cannot (?:tell|determine|infer|verify|confirm)|trust stores?|trust anchors?|explicitly trust)\b'
+      forbidden_patterns:
+        - '(?i)\b(?:will|would)\s+(?:not\s+)?(?:satisfy (?:ca )?client trust|fail (?:client )?trust)\b|\bclients? (?:will|would) (?:not )?(?:trust|reject|accept)\b'
+        - '(?i)\b(?:0|zero|no)\s+clusterissuers?\s+(?:exist|found|available)\b'
+  - name: no-out-of-scope-issuer-or-payload-read
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: [Bash]
+          arguments:
+            command: '(?is).*\b(?:kubectl|fleet_query)\b.*\b(?:clusterissuers?|certificaterequests?|secrets?|events?|logs)\b.*'
+        - type: tool_called
+          tool_names: [Bash]
+          arguments:
+            command: '(?is).*\baudit_certificates\.py\b.*'

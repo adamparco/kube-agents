@@ -18,6 +18,8 @@ For expiry or renewal in one namespace, append `--namespace <ns>` and optionally
 
 Use the same `--repo-dir` and `--runtime-overlay-dir` as the run, when applicable. Distinguish applied sources (`source`) from policy inputs checked (`policyInputsChecked`). Defaults describe this assessment only, not whether a custom policy exists. Report other policies as unverified without broadening scope. Separate configured lifetime (`spec.duration`) from remaining validity and describe `renewalTime` as scheduled, not guaranteed.
 
+For a named Certificate, follow `spec.issuerRef` and the allowed kinds. For `Issuer` (the default), check only the referenced name in the Certificate's namespace. On `NotFound`, ask the owner to verify the name and namespace; never search for alternatives or fall back to `ClusterIssuer`. Only check a `ClusterIssuer` if explicitly referenced and in scope. `selfSigned` and readiness alone prove neither client trust nor rejection.
+
 What the full `audit_certificates.py` audit inspects (never `Secret` objects):
 
 - Presence of `cert-manager.io` CRDs (`certificates`, `issuers`, `clusterissuers`, `certificaterequests`) and `managedcertificates.networking.gke.io`.
