@@ -130,8 +130,14 @@ spec:
 
 ## Volume Expansion
 
-If `allowVolumeExpansion: true` is set on the StorageClass, resize by raising the
-request in the PVC's manifest, proposed as a pull request through `submit-suggestion`:
+A size comparison is not authorization to resize. Compare the StatefulSet template,
+PVC request and bound capacity separately. Check for a pending or failed resize;
+never shrink or delete a claim to match a template. Confirm the intended size with
+the owner and verify a restorable backup. Check `allowVolumeExpansion: true`, CSI
+and filesystem support, and `FileSystemResizePending`. Some configurations need
+a remount. Only for approved growth, propose raising the PVC request through
+`submit-suggestion`. This example assumes verified support for automatic online
+expansion from both the driver and the filesystem:
 
 ```yaml
 spec:

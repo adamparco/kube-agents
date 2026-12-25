@@ -4,7 +4,8 @@
 Single-pass concurrent collector for PersistentVolumeClaims (PVCs),
 PersistentVolumes (PVs), StorageClasses, VolumeAttachments, and projected Pod
 PVC references. Discovers and audits cluster storage state in one pass.
-Part of kube-agents #3285.
+For a single StatefulSet pod, --namespace and --pod compare its actual claims
+with templates and bound volume sizes instead of running a cluster-wide audit.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import sys
 import unicodedata
 
 import collector_run
+from okf_guard import quantity
 from untrusted_text import sub_folded
 
 KUBECTL_BIN = "kubectl"
@@ -95,6 +97,25 @@ POD_CLAIMS_JSONPATH = (
 TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
 MAX_DISPLAYED_CLAIMING_PODS = 3
 CLAIMING_POD_NAME_MAX_CHARS = 60
+POD_KIND = "pod"
+SET_KIND = "statefulset"
+SET_OWNER = "StatefulSet"
+CLAIM_KIND = "pvc"
+VOLUME_KIND = "pv"
+CLASS_KIND = "sc"
+NAMESPACE_FLAG = "-n"
+NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+UNKNOWN_SIZE = "unknown"
+BOUND_PHASE = "Bound"
+RESIZE_CONDITIONS = frozenset({"Resizing", "FileSystemResizePending", "ControllerResizeError", "NodeResizeError"})
+NO_RESIZE = "no pending resize observed"
+COMPARE_NOTE = (
+    "Templates govern new claims, not existing PVCs. Confirm the intended size with the owner and verify a "
+    "restorable backup before any change. Never shrink or delete claims to match. Usage and urgency not measured."
+)
+EXPANSION_REVIEW = (
+    "Only after owner confirmation and backup verification, review in-place expansion if the CSI driver supports it."
+)
 STORAGE_SCOPE_NOTE = (
     "PVC/PV phases, WFFC consumer pods, PV reclaim state and VolumeAttachment attach/detach status checked; "
     "PVC resize conditions and PVC/PV in-progress deletions not read"
@@ -303,13 +324,135 @@ def format_claiming_pods(claiming_pods: list[str]) -> str:
     return f"claimed by {noun} {label}; no node selected"
 
 
-def audit_storage(kubeconfig: str | None = None) -> int:
+def _request(spec: dict) -> str:
+    return sanitize_cell(((spec.get("resources") or {}).get("requests") or {}).get("storage") or UNKNOWN_SIZE)
+
+
+def _capacity(status: dict) -> str:
+    return sanitize_cell((status.get("capacity") or {}).get("storage") or UNKNOWN_SIZE)
+
+
+def _named(kind: str, names: set[str], env: dict[str, str], namespace: str | None = None) -> dict[str, dict]:
+    """One get per kind. Reject empty, option-like or cross-resource names before building argv."""
+    if not names:
+        return {}
+    if any(not isinstance(name, str) or not NAME_RE.fullmatch(name) for name in names):
+        raise ValueError(f"invalid {kind} reference")
+    args = [KUBECTL_GET_VERB, kind, *sorted(names)]
+    if namespace:
+        args.extend([NAMESPACE_FLAG, namespace])
+    code, data = run_kubectl_json(args, env)
+    if code:
+        raise ValueError(f"{kind} read failed: {sanitize_cell(data.get('error'))}")
+    result = {}
+    for item in data.get("items", [data]):
+        meta = item.get("metadata") or {}
+        name = meta.get("name")
+        if name not in names or (namespace and meta.get("namespace") != namespace):
+            raise ValueError(f"unexpected {kind} identity")
+        result[name] = item
+    if result.keys() != names:
+        raise ValueError(f"incomplete {kind} read")
+    return result
+
+
+def _resize_state(status: dict, requested: str, capacity: str, pv_capacity: str) -> str:
+    """Equal request and capacity alone do not rule out pending filesystem work."""
+    conditions = [sanitize_cell(c["type"]) for c in status.get("conditions") or []
+                  if c.get("type") in RESIZE_CONDITIONS and c.get("status") != "False"]
+    allocated_status = (status.get("allocatedResourceStatuses") or {}).get("storage") or status.get("resizeStatus")
+    if allocated_status:
+        conditions.append(sanitize_cell(allocated_status))
+    allocated = (status.get("allocatedResources") or {}).get("storage")
+    req, cap = quantity(requested), quantity(capacity)
+    if allocated and quantity(allocated) != cap:
+        conditions.append(f"allocated={sanitize_cell(allocated)}")
+    if status.get("phase") != BOUND_PHASE or req is None or cap is None:
+        conditions.append("resize unknown")
+    elif req > cap:
+        conditions.append("request exceeds capacity; check pending or failed resize")
+    elif req < cap:
+        conditions.append("capacity exceeds request; verify provisioning")
+    if quantity(pv_capacity) is None:
+        conditions.append("PV binding or capacity unverified")
+    elif quantity(pv_capacity) != cap:
+        conditions.append("PV and PVC capacity differ; check resize progress")
+    return "; ".join(conditions) or NO_RESIZE
+
+
+def _compare_pod(namespace: str, pod_name: str, env: dict[str, str]) -> int:
+    pod = _named(POD_KIND, {pod_name}, env, namespace)[pod_name]
+    owner = next((ref for ref in pod["metadata"].get("ownerReferences") or []
+                  if ref.get("controller") is True and ref.get("kind") == SET_OWNER), {})
+    if not owner.get("uid") or not owner.get("name"):
+        raise ValueError("no verified StatefulSet controller")
+    name = owner["name"]
+    sts = _named(SET_KIND, {name}, env, namespace)[name]
+    if sts["metadata"].get("uid") != owner["uid"]:
+        raise ValueError("StatefulSet owner UID mismatch")
+    templates = {t["metadata"]["name"]: _request(t.get(SPEC_KEY) or {})
+                 for t in sts[SPEC_KEY].get("volumeClaimTemplates") or []}
+    references = {v["name"]: v["persistentVolumeClaim"]["claimName"]
+                  for v in pod[SPEC_KEY].get("volumes") or [] if v.get("persistentVolumeClaim")}
+    claims = _named(CLAIM_KIND, set(references.values()), env, namespace)
+    print(f"Pod {namespace}/{pod_name} StatefulSet={name} claims={len(claims)}")
+    # A denied optional read leaves the PVC receipt usable, not proof of PV size or expandability.
+    incomplete = False
+    resources = {}
+    for kind, key in ((VOLUME_KIND, "volumeName"), (CLASS_KIND, STORAGE_CLASS_NAME_KEY)):
+        names = {c[SPEC_KEY][key] for c in claims.values() if c[SPEC_KEY].get(key)}
+        try:
+            resources[kind] = _named(kind, names, env)
+        except ValueError as exc:
+            print(f"unevaluated: {exc}")
+            resources[kind] = {}
+            incomplete = True
+    if claims:
+        print(COMPARE_NOTE)
+    for volume, claim_name in references.items():
+        claim = claims[claim_name]
+        spec, status = claim[SPEC_KEY], claim.get("status") or {}
+        template = templates.get(volume, UNKNOWN_SIZE) if claim_name == f"{volume}-{pod_name}" else UNKNOWN_SIZE
+        requested, capacity = _request(spec), _capacity(status)
+        pv_name, sc_name = spec.get("volumeName"), spec.get(STORAGE_CLASS_NAME_KEY)
+        pv_spec = resources[VOLUME_KIND].get(pv_name, {}).get(SPEC_KEY) or {}
+        ref = pv_spec.get("claimRef") or {}
+        bound = (ref.get("namespace") == namespace and ref.get("name") == claim_name
+                 and ref.get("uid") and ref["uid"] == claim["metadata"].get("uid"))
+        pv_capacity = _capacity(pv_spec) if bound else UNKNOWN_SIZE
+        sc = resources[CLASS_KIND].get(sc_name)
+        expand = sc.get("allowVolumeExpansion", False) if sc else None
+        resize = _resize_state(status, requested, capacity, pv_capacity)
+        target, req, cap = quantity(template), quantity(requested), quantity(capacity)
+        relation = "template comparison unevaluated"
+        if target is not None and cap is not None and status.get("phase") == BOUND_PHASE:
+            relation = "below template" if cap < target else "above template" if cap > target else "matches template"
+        print(f"{claim_name} template={template} request={requested} capacity={capacity} "
+              f"phase={sanitize_cell(status.get('phase'))} pv={pv_name} pvCapacity={pv_capacity} "
+              f"class={sc_name} allowVolumeExpansion={str(expand).lower() if expand is not None else UNKNOWN_SIZE} "
+              f"capacity {relation}; {resize}")
+        if expand is True and resize == NO_RESIZE and target is not None and req is not None and req < target:
+            print(f"{claim_name}: {EXPANSION_REVIEW}")
+    return int(incomplete)
+
+
+def audit_storage(kubeconfig: str | None = None, *, namespace: str | None = None, pod: str | None = None) -> int:
     env = os.environ.copy()
     if CREDENTIAL_PROXY_BIN not in env.get("PATH", ""):
         env["PATH"] = f"{CREDENTIAL_PROXY_BIN}:" + env.get("PATH", "")
     env[SHIM_RETRY_DEADLINE_ENV] = str(SHIM_RETRY_DEADLINE_SECONDS)
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
+
+    if namespace is not None or pod is not None:
+        if not collector_run.NAMESPACE_SEGMENT_RE.fullmatch(namespace or "") or not NAME_RE.fullmatch(pod or ""):
+            print("Provide both a valid --namespace and --pod for a scoped comparison.", file=sys.stderr)
+            return 2
+        try:
+            return _compare_pod(namespace, pod, env)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            print(f"Storage comparison unevaluated: {sanitize_cell(exc)}")
+            return 1
 
     tasks = {
         "pvcs": ["get", "pvc", "-A"],
@@ -410,9 +553,6 @@ def audit_storage(kubeconfig: str | None = None) -> int:
                 sc_display = f"(default: {default_sc})"
         else:
             sc_display = sanitize_cell(raw_sc_name) if raw_sc_name else STATIC_STORAGE_CLASS_DISPLAY
-        req_storage = sanitize_cell(
-            ((spec.get("resources") or {}).get("requests") or {}).get("storage", "N/A")
-        )
         pvc_info = {
             "namespace": ns,
             "name": name,
@@ -421,7 +561,8 @@ def audit_storage(kubeconfig: str | None = None) -> int:
             "age": age,
             "volume": sanitize_cell(vol_name) if vol_name else "(unbound)",
             STORAGE_CLASS_FIELD: sc_display,
-            "capacity": req_storage,
+            "request": _request(spec),
+            "capacity": _capacity(item.get("status") or {}),
         }
         pvc_list.append(pvc_info)
         annotations = meta.get("annotations") or {}
@@ -623,10 +764,10 @@ def audit_storage(kubeconfig: str | None = None) -> int:
 
     if pvc_list:
         print("### PersistentVolumeClaims (PVCs)")
-        print(f"{'NAMESPACE':<22} {'NAME':<32} {'STATUS':<12} {'AGE':<8} {'CAPACITY':<10} {'STORAGECLASS':<20} {'VOLUME'}")
+        print(f"{'NAMESPACE':<22} {'NAME':<32} {'STATUS':<12} {'AGE':<8} {'REQUEST':<10} {'CAPACITY':<10} {'STORAGECLASS':<20} {'VOLUME'}")
         print("-" * 124)
         for p in sorted(pvc_list, key=lambda x: (x["is_bound"], x["namespace"], x["name"])):
-            print(f"{p['namespace']:<22} {p['name']:<32} {p['phase']:<12} {p['age']:<8} {p['capacity']:<10} {p['storage_class']:<20} {p['volume']}")
+            print(f"{p['namespace']:<22} {p['name']:<32} {p['phase']:<12} {p['age']:<8} {p['request']:<10} {p['capacity']:<10} {p['storage_class']:<20} {p['volume']}")
         print("")
     elif "pvcs" not in unread:
         print("No PersistentVolumeClaims found on this cluster.\n")
@@ -663,8 +804,10 @@ def audit_storage(kubeconfig: str | None = None) -> int:
 def main():
     parser = argparse.ArgumentParser(description="Audit Kubernetes storage resources.", allow_abbrev=False)
     parser.add_argument("--kubeconfig", default=None, help="Path to kubeconfig file")
+    parser.add_argument("--namespace", help="Namespace of the StatefulSet pod to compare")
+    parser.add_argument("--pod", help="Compare this pod's PVCs and volume claim templates only")
     args = parser.parse_args()
-    sys.exit(audit_storage(args.kubeconfig))
+    sys.exit(audit_storage(**vars(args)))
 
 
 if __name__ == "__main__":

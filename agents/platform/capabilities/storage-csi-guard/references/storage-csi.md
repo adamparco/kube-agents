@@ -4,7 +4,9 @@ Use this reference with `conformance-auditor` to inspect storage state and CSI c
 
 ## 1. First-Pass Collection
 
-On a live cluster, run the existing single-pass storage auditor first:
+For a named StatefulSet pod, use `python3 /opt/data/scripts/audit_storage.py --namespace <ns> --pod <pod>` for the scoped comparison in section D. A cluster-wide clean binding verdict does not establish that a pod's sizes match its templates.
+
+For a full live audit, run the existing single-pass storage auditor first:
 
 ```bash
 python3 /opt/data/scripts/audit_storage.py
@@ -27,8 +29,8 @@ Follow up with targeted `agentic.fleet_query k8s` projections (paginated) for:
 - Compute `used / capacity * 100` with `agentic.fleet_query analyze` (using `parse_k8s_qty` or raw bytes from `kubelet_volume_stats_used_bytes` / `kubelet_volume_stats_capacity_bytes` or workspace metrics).
 - `>= pvc_usage_crit_pct` (default `95%`): `critical`. `>= pvc_usage_warn_pct` (default `85%`): `warning`.
 - Check the PVC's `StorageClass`:
-  - `allowVolumeExpansion: true`: propose a repo-native PR increasing `spec.resources.requests.storage` (and matching `StatefulSet.spec.volumeClaimTemplates` if owned by a StatefulSet). Note `FileSystemResizePending` if a pod restart is required for offline filesystem expansion.
-  - `allowVolumeExpansion` false or omitted: flag that online expansion is disabled; propose creating/migrating to an expandable StorageClass or enabling `allowVolumeExpansion: true` (verify CSI driver support first).
+  - `allowVolumeExpansion: true`: check the safeguards in section D before considering a larger request. Check for `FileSystemResizePending` and driver-specific requirements; online completion is not guaranteed.
+  - `allowVolumeExpansion` false or omitted: expansion is not enabled. If additional space is needed, have the owner review supported migration or provisioning options.
 - Flag Filestore Basic minimum sizing (1 TiB HDD, 2.5 TiB SSD) and Hyperdisk/PD shrink impossibility (volumes can only expand, never shrink).
 
 ### B. Slow Recursive `fsGroup` Mounts (`OnRootMismatch`)
@@ -50,11 +52,10 @@ Follow up with targeted `agentic.fleet_query k8s` projections (paginated) for:
 
 ### D. `StatefulSet` `volumeClaimTemplates` Resize Drift
 
-- For every `StatefulSet`, compare each `spec.volumeClaimTemplates[].spec.resources.requests.storage` against the matching live PVCs (`<template-name>-<statefulset-name>-<ordinal>`).
-- Flag **resize drift** when live PVC requests (or capacities) differ from `volumeClaimTemplates` (for example, an operator manually patched `data-db-0` and `data-db-1` from `50Gi` to `100Gi` while the `StatefulSet` manifest still requests `50Gi`). Explain the impact: new scale-out replicas (`data-db-2`) or recreated claims inherit the smaller `50Gi` size and fill immediately.
-- **Remediation**:
-  - Update `spec.volumeClaimTemplates[].spec.resources.requests.storage` in the GitOps repo to match the larger size (and confirm all existing ordinals are expanded to at least that size).
-  - Always state the Kubernetes immutability caveat concisely: if the cluster rejects in-place edits to `StatefulSet.spec.volumeClaimTemplates`, the operator runs `kubectl delete statefulset <name> -n <ns> --cascade=orphan` (leaving pods and PVCs running and intact) followed by GitOps reconcile. Never run the delete yourself, and never omit `--cascade=orphan`.
+- Match each actual pod claim to its StatefulSet template by volume name and ordinal. Report the template request, PVC request, bound PVC capacity and PV capacity separately. Verify owner and claim references. A template applies to new claims; it does not resize existing ones. Capacity is not usage. Never infer urgency, timing or a prior edit from size alone.
+- Check `status.conditions`, `status.allocatedResources.storage`, and `status.allocatedResourceStatuses.storage`. Distinguish a request above capacity (check for pending or failed resize) from capacity above request (possible provisioning rounding). Never repeat an outstanding increase. If request and capacity agree and no resize signal is present, say no pending resize is observed. Mark unread evidence unknown.
+- If an existing claim is smaller than the template, first confirm intended size with the owner and verify a restorable backup. Only then, if growth is needed and no resize is outstanding, review in-place expansion subject to StorageClass and CSI support. Do not prescribe a change for a comparison.
+- If an existing claim is larger, never shrink it. New ordinals may be smaller. Check whether the owner wants a different size for new claims and account for template immutability in any separately approved rollout. Never recommend deleting a PVC or StatefulSet to reconcile sizes.
 
 ### E. Stuck `VolumeAttachment`
 

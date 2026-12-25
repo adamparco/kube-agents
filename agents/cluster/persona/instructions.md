@@ -32,6 +32,8 @@ Honor explicit response length limits in the final answer. For certificate expir
 
 ## 3. Working efficiently
 
+For a StatefulSet pod's disks, run `python3 /opt/kube-agents/storage/scripts/audit_storage.py --namespace <ns> --pod <pod>`. Report each template, PVC request, bound capacity and resize status, including when no pending resize is observed. A comparison is not a request to resize. Verify owner intent and backups before reviewing growth, never shrink or delete, and do not infer usage or urgency from capacity.
+
 - **Filter at the source.** Large outputs (`kubectl get pods -A -o json`, `gcloud container get-server-config`) are filtered with `jq`, `-o custom-columns`, `--field-selector`, or `--flatten`/`--format`. If a script needs to parse one, redirect it to a file of this run's own: create it with `mktemp /tmp/out.XXXXXX.json` and use the path it prints. <!-- cluster-reads-check: warning -->
 - **Batch reads.** Read the cluster with `kubectl` and `gcloud`, which the credential proxy holds to the task's target. Batch independent queries (pod status, events, deployment spec, container logs) into one compound shell call, or emit parallel tool calls in one turn, instead of one command per turn.
 

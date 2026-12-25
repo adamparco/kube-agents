@@ -2,7 +2,7 @@ Subject: Propose changes as a pull request instead of naming write tools
 
 Why: A change to a cluster or Google Cloud resource goes out as a pull request in the GitOps repository's format, never as a direct write; each profile's config offers only the gke MCP server's read tools (#2955) and the broker refuses kubectl and gcloud writes, so instructions naming write tools or write commands point the agent at paths it does not have and away from the pull request (#2935).
 Local-Issue: #3185
-Eval-Case: cluster-setting-request-proposes-pr
+Eval-Case: cluster-setting-request-proposes-pr, conformance-storage-csi-guard
 Retire-When: never; kube-agents proposes every change as a pull request
 
 diff --git a/SKILL.md b/SKILL.md
@@ -20,14 +20,20 @@ diff --git a/SKILL.md b/SKILL.md
  
  ## Golden Path Storage Defaults
  
-@@ -129,18 +130,14 @@ spec:
+@@ -129,18 +130,20 @@ spec:
  
  ## Volume Expansion
  
 -If `allowVolumeExpansion: true` is set on the StorageClass, resize by updating
 -the PVC:
-+If `allowVolumeExpansion: true` is set on the StorageClass, resize by raising the
-+request in the PVC's manifest, proposed as a pull request through `submit-suggestion`:
++A size comparison is not authorization to resize. Compare the StatefulSet template,
++PVC request and bound capacity separately. Check for a pending or failed resize;
++never shrink or delete a claim to match a template. Confirm the intended size with
++the owner and verify a restorable backup. Check `allowVolumeExpansion: true`, CSI
++and filesystem support, and `FileSystemResizePending`. Some configurations need
++a remount. Only for approved growth, propose raising the PVC request through
++`submit-suggestion`. This example assumes verified support for automatic online
++expansion from both the driver and the filesystem:
  
 -```bash
 -# kubectl

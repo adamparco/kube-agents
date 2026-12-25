@@ -38,7 +38,7 @@ Evaluate fleet or repository state against a declared contract (never blind peer
 
 2. **Collect bounded evidence**.
    - Run existing single-pass domain auditors when auditing a live cluster (set `PYTHONPATH=/opt/data/scripts` if running outside the default sandbox):
-     - Storage: `python3 /opt/data/scripts/audit_storage.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
+     - Storage: `python3 /opt/data/scripts/audit_storage.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig). For a StatefulSet pod comparison, add `--namespace <ns> --pod <pod>` instead of sweeping the cluster. Report request, capacity, template and resize status separately. Follow the pack's owner and backup checks before discussing expansion.
      - Networking: `python3 /opt/data/scripts/audit_networking.py` (pass `--kubeconfig <path>` when targeting a non-default kubeconfig).
    - Run `agentic.fleet_query k8s` for targeted, paginated resource projections across one or more clusters:
      ```bash

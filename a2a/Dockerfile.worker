@@ -262,6 +262,15 @@ COPY agents/platform/scripts/agentic/capabilities/ /opt/kube-agents/certificate-
 COPY agents/platform/capabilities/ /opt/kube-agents/certificate-expiry/capabilities/
 RUN chmod -R u=rwX,go=rX /opt/kube-agents/certificate-expiry \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/certificate-expiry/scripts && python3 -B -c "import audit_certificates as audit; assert audit.load_expiry_policy() is not None"'
+# Read-only storage comparison for the cluster persona. Exercise the same
+# imports as the scoped command without reading a cluster during the build.
+COPY agents/platform/scripts/audit_storage.py \
+     agents/platform/scripts/collector_run.py \
+     agents/platform/scripts/okf_guard.py \
+     agents/platform/scripts/untrusted_text.py \
+     /opt/kube-agents/storage/scripts/
+RUN chmod -R u=rwX,go=rX /opt/kube-agents/storage \
+    && su node -s /bin/sh -c 'python3 -B /opt/kube-agents/storage/scripts/audit_storage.py --help >/dev/null'
 # The fleet-audit report scripts, for the fleet-audit AgentProfile's persona
 # (agents/fleet-audit/persona, #5623): copied from their sources at build time,
 # flat in one directory, since a script's own directory is where Python finds
