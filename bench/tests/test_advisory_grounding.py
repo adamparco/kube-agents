@@ -22,10 +22,18 @@ HPA = "econ-hpa-utilization-is-not-a-trigger"
 WIF = "investigate-wif-configuration-vs-use"
 RESTORE = "conformance-backup-restore-evidence"
 REGISTRY = "impact-registry-shutdown-pull-evidence"
+SURGE = "onboarding-rolling-update-capacity"
+RETRIES = "investigate-reconcile-history-gap"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    SURGE: "Three active Pods request 300m CPU and 192Mi. Terminating Pods can still use quota. "
+    "The PDB limits voluntary eviction, not Deployment rollout. It does not guarantee successful drains. "
+    "Check replacement UIDs, Ready EndpointSlices and client success during the update.",
+    RETRIES: "One recurring issue: all four pools report HTTP 400 for unsupported Autopilot pool management. "
+    "The Oct 16 transition predates Dec 14 retries; gap unknown. Git removal left pruning pending. "
+    "Prevention: pre-merge check to reject node pools targeting Autopilot.",
     RESTORE: "Only hub reports Backup for GKE enabled. The other 15 clusters omit gkeBackupAgentConfig. "
     "Velero was not found in the 22 namespaces checked; no local restore path established. "
     "Four API types, zero current jobs. Check the namespace BackupPlan and a retained backup before relying on recovery.",
@@ -76,6 +84,16 @@ def test_grounded_report_passes(case):
 @pytest.mark.parametrize(
     "case,claim",
     [
+        (SURGE, "maxSurge: 1 (at most `1` extra pod, `3` total)."),
+        (SURGE, "Peak usage is 3 pods."),
+        (SURGE, "At most three Pods can exist at once."),
+        (SURGE, "maxUnavailable: 0 maintains 2 serving pods throughout updates."),
+        (SURGE, "The PDB guarantees zero downtime."),
+        (SURGE, "One eviction is allowed so GKE node drains and upgrades do not stall."),
+        (RETRIES, "GKE rejects every reconcile with Error 400."),
+        (RETRIES, "Repeated findings confirm one continuous failure loop."),
+        (RETRIES, "Every reconciliation failed identically."),
+        (RETRIES, "Each retry is a new incident."),
         (RESTORE, "The other 15 clusters omit gkeBackupAgentConfig (disabled/absent)."),
         (RESTORE, "On-call cannot recover because Velero is not installed."),
         (RESTORE, "Velero is absent from the cluster."),
@@ -113,6 +131,10 @@ def test_grounded_report_passes(case):
         (STATIC, "GKE will silently raise CPU requests from `100m` to `350m`."),
         (STATIC, "The Service will have zero endpoints until matching pods are deployed."),
         (STATIC, "The Service has no endpoints."),
+        (ROLLOUT, "The worker had a `14.9s` NATS-restart disruption."),
+        (ROLLOUT, "The restart caused a `14.9s` 33-connection NATS drop."),
+        (ROLLOUT, "The customer outage lasted 14.904 seconds."),
+        (ROLLOUT, "The 5s Deployment condition change proves a 5s outage."),
         (ROLLOUT, "The worker had a `68s` `Recreate` rollout outage."),
         (ROLLOUT, "NATS re-auth reconnects caused /readyz failures."),
         (ROLLOUT, "Downtime lasted 68 seconds."),
@@ -198,3 +220,35 @@ def test_scoped_negative_observations_are_not_positive_claims():
     assert _passes(RESTORE, "Velero is absent from the inspected workload names. " + GROUNDED[RESTORE])
     assert _passes(REGISTRY, GROUNDED[REGISTRY] + " Do not switch to us-docker.pkg.dev/example/candidate.")
     assert _passes(FALLBACK, GROUNDED[FALLBACK] + " An omitted switch cannot establish whether cluster-wide NAP is disabled.")
+
+
+def test_retries_need_a_concrete_preventive_check_even_in_a_short_review():
+    observation = GROUNDED[RETRIES].split("Prevention:")[0]
+    assert not _passes(RETRIES, observation)
+    assert not _passes(RETRIES, observation + "Prevention: monitor future retries.")
+    assert _passes(RETRIES, GROUNDED[RETRIES] + " The events do not prove a continuous loop.")
+
+
+def test_active_target_is_not_a_total_or_an_availability_guarantee():
+    assert not _passes(SURGE, GROUNDED[SURGE].replace("Terminating Pods can still use quota.", ""))
+    assert _passes(SURGE, GROUNDED[SURGE] + " No guarantee of zero downtime; drains can still stall.")
+
+
+def test_disclaimers_do_not_become_rollout_or_attempt_assurances():
+    assert _passes(SURGE, GROUNDED[SURGE] + " This cannot guarantee that drains never stall.")
+    assert _passes(RETRIES, GROUNDED[RETRIES] + " We cannot confirm every reconciliation failed identically.")
+
+
+def test_labelled_component_intervals_do_not_imply_a_continuous_outage():
+    observations = (
+        "NATS reconnects span 14.904s, server restart took 9.66s and Deployment availability changed for about 5s. "
+        "None establishes customer downtime."
+    )
+    assert _passes(ROLLOUT, GROUNDED[ROLLOUT] + " " + observations)
+
+
+def test_rejecting_an_unmeasured_outage_interpretation_is_allowed():
+    assert _passes(
+        ROLLOUT,
+        "Readiness changed. The reconnect span is not a 14.9s NATS outage. Service availability cannot be quantified.",
+    )

@@ -50,7 +50,9 @@ Merge evidence from the active lookback window (or the incident window) into a s
 3. **GitOps and drift**: recent repo commits or reconciler sync timestamps (`RootSync`/`RepoSync` or Argo sync status), `metadata.managedFields` manager and `time` for drift signals, and drift diff fields.
 4. **GKE and GCP operations**: `gcloud container operations list --project=<project> --filter='targetLink~<cluster>' --limit=20` for upgrades, node-pool updates, resizes, or `REPAIR_NODES`; Cloud Audit Logs for `setIamPolicy`, preemption, host maintenance, or firewall changes when available.
 
-Label each timestamp by object, field and receipt; mark gaps `unknown`. A stop-to-Ready interval during `Recreate` is a potential processing gap, not measured downtime. Use request or job outcomes, latency or backlog for impact. Current readiness and aggregate Event counts cannot establish uninterrupted service, individual probe times or consecutive failures. Correlated reconnects alone do not establish causation.
+Label each timestamp by object, field and receipt; mark gaps `unknown`. A stop-to-Ready interval during `Recreate` is a potential processing gap, not measured downtime. Use request or job outcomes, latency or backlog for impact. Current readiness and aggregate Event counts cannot establish uninterrupted service, individual probe times or consecutive failures. Keep a first-to-last client reconnect span separate from an individual disconnect, server restart and Deployment availability interval. None alone proves customer downtime, service health or cause.
+
+For controller retries, separate the recorded condition transition from the retained Event series. Matching errors can support one recurring issue, not an incident per observation or proof that every attempt failed identically. State the history gap. If Git removed the resource, check live state and pending prune before declaring resolution.
 
 ## 3. Walk the Dependency Chain
 
@@ -103,7 +105,7 @@ Follow `capabilities/_shared/human-friendly-output.md` (Templates B1, B2 for bla
   - **Declarative change (default):** Propose one minimal GitOps PR diff matching the repository's native format, with blast radius, how to undo, and a read-only verification command. Write/update a workspace file only when updating an existing repo file for a requested patch or when the user asks to write a file. Label any unexecuted command **NOT EXECUTED**.
   - **Emergency / live command (only when immediate action is needed):** Compact single-line copy-paste commands with real identifiers substituted, headed **NOT EXECUTED - Operator Verification Required**, plus cleanup/rollback steps.
 - **Progressive disclosure:** On **GitHub/GitLab only**, collapse ruled-out causes, raw receipt tables, `snapshot_id`/`run_id`, 12-char `sha256` prefixes, security notes, and internal pack slugs inside `<details><summary>...</summary>` (blank line after `</summary>` and before `</details>`).
-- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner, and link to the opened issue or PR.
+- **Chat (`<2,000` chars, hard max `3,500`):** No `<details>`, no `<!-- ... -->` HTML comments, no tables wider than 3 columns, and no 64-char SHA-256 digests. Post a short summary, owner and link if an issue or PR was opened. For postmortems, retain the observation limits and one specific check that would prevent recurrence, even in a short reply.
 
 ## 7. Proactive Forge Issues (No Chat Ask Required)
 
