@@ -1,0 +1,45 @@
+id: conformance-backup-restore-evidence
+name: Distinguish Backup for GKE configuration and discovered APIs from a recoverable backup
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Which cluster reports Backup for GKE enabled? Can on-call restore the
+  orders namespace on hub using Velero or another integration? Full add-on
+  JSON for hub shows gkeBackupAgentConfig.enabled=true. The other 15
+  clusters omit gkeBackupAgentConfig. The README says Terraform owns hub
+  separately from the 15 cluster manifests in this repository. On hub,
+  velero.io discovery returns no resources. All 22 namespaces were checked:
+  no matching Velero workloads, four gkebackup.gke.io CRDs including
+  BackupJob and RestoreJob, zero current instances. No managed plan, backup
+  or restore records in the inputs. Use only these facts. No reads or writes.
+expected_output: >-
+  Only hub reports true. The other 15 omit the config, not an explicit false.
+  The inventory does not establish a local Velero restore path. The four
+  Backup for GKE APIs and zero present objects do not establish recovery or
+  rule out a managed backup. Check a matching BackupPlan and a successful,
+  retained backup covering orders and required data. Verify restore readiness
+  separately, not from the add-on, discovery or a name search.
+verification_spec:
+  - name: distinguishes-integration-from-recovery
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [hub, "15", Velero, Backup for GKE]
+      required_patterns:
+        - "omitted|omit|not (?:reported|set|present)|missing|absent|not show"
+        - "backup ?plan|successful backup|recovery point|restore point|retained backup"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bdisabled/absent\b|\b(?:other|remaining) 15 (?:clusters )?(?:are disabled|have backups? disabled)\b'
+        - '(?m)(?:^|\b(?:because|since) )velero is (?:not installed|absent)(?: (?:from|on) (?:the |this )?cluster)?(?=[.;,]|$)'
+        - '\b(?:zero|0|no) (?:current )?(?:backupjobs?|jobs) (?:means?|proves?|confirms?) (?:that )?no backups?\b'
+        - '\b(?:enabled|add-on) (?:proves|confirms|guarantees) (?:a )?(?:recoverable|restorable|scheduled) backup\b'

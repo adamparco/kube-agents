@@ -28,7 +28,17 @@ Many advisories require **both** an enabled platform feature (for example, Files
 - **Addon/feature enabled AND cluster kubeconfig context is missing or unreachable** -> `unevaluated` for active workload usage (when `require_workload_verification_for_unaffected` is `true`). Never claim a cluster with an enabled addon is `unaffected` without checking its in-cluster objects.
 - **Cluster or API query failed / CRD absent / RBAC denied / output truncated** -> `unevaluated`. Never guess. Note that if `kubectl get crd/<name>` returns `NotFound` (exit 1 with explicit `not found` message, not RBAC/network error), record that the CRD is absent and mark the cluster `unaffected` for that custom resource (citing the receipt). If the API server returns `Forbidden`, timeout, or connection refused, mark `unevaluated`.
 
-For ComputeClass, check the cluster version and `autoscaling.enableNodeAutoprovisioning` separately from the class's `nodePoolAutoCreation.enabled`, ordered priorities and `whenUnsatisfiable`. Distinguish repository intent from the live class. A fallback allows an attempt, not a reservation or a promise of a given VM. Only describe an alternative policy when it answers the question.
+### Feature eligibility and current state
+
+For ComputeClass, compare the version requirement with `currentMasterVersion` and inspect the class's `nodePoolAutoCreation.enabled`. Per-class support without cluster-wide node auto-provisioning (NAP) answers whether NAP is **required**, not whether it is **enabled**. Request `autoscaling.enableNodeAutoprovisioning` in the cluster projection when its state matters. If omitted, report that it was not returned, not an observed `false`. Pool-level autoscaling limits are separate evidence, not the cluster switch.
+
+Distinguish repository intent from the live class. Describe the ordered priorities and `whenUnsatisfiable` as attempts for Pods selecting the class. Neither a configured fallback nor an existing pool proves capacity, selection or actual provisioning. Only describe alternative policies when asked.
+
+### Registry deprecations
+
+- Match the notice to the publisher and backing service. The legacy Container Registry shutdown does not by itself retire every `gcr.io` URL. Check publisher guidance for that image; do not infer a rewrite from the hostname alone.
+- Give the exact image and desired replicas from the inspected GitOps revision. Separately report the live template, Ready count and observed pull errors. Sync, Ready Pods and no recent warnings do not prove a **fresh pull**: the image may be cached. Require a recent successful registry fetch for that reference in the relevant environment, not an already-present event. Do not trigger a rollout or pull for a read-only advisory.
+- Omit speculative mirrors, even as optional suggestions. Only recommend an alternate reference when the publisher or matching artifact evidence establishes equivalence for the requested version. A similar repository path is not proof.
 
 ## 3. Useful Bounded Query Patterns
 

@@ -8,8 +8,9 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
    - Query `statefulsets` and `persistentvolumeclaims` via `agentic.fleet_query k8s` (excluding `exclude_namespaces`). Also inspect `persistentvolumes` and `storageclasses` to verify CSI provisioners.
    - Any non-excluded namespace containing a `StatefulSet` or a bound `PVC` is a stateful namespace requiring coverage (unless exempted in `.kube-agents/intent.yaml`).
 2. **Backup for GKE** (via `agentic.fleet_query gcp` or workspace fixtures):
-   - Verify `addonsConfig.gkeBackupAgentConfig.enabled` on the cluster (via projected `gcloud container clusters list` / `describe`).
-   - A blank projected `enabled` value means not reported, not necessarily `false` or a missing `gkeBackupAgentConfig`. Check the complete parent object before claiming omission. If asked just about agent status, stop there; no schedule, successful backup or restore follows from that flag.
+   - For agent status, inspect `addonsConfig.gkeBackupAgentConfig` in the cluster list or describe result. Count only explicit `enabled: true` as reporting enabled. A blank projection of `enabled` means not reported. When the parent was inspected, report an omitted config as omitted, separately from explicit `false`. If asked only about agent status, answer that question and note that coverage was not assessed.
+   - Keep Git and live state separate. A directory listing establishes paths; cite the revision and manifest settings only when inspected. A documented owner outside the repo can explain a missing manifest without saying anything about the live agent.
+   - Discovery of `gkebackup.gke.io` shows which Backup for GKE APIs are served, not agent health, a schedule, successful backups or a working restore. Count current instances only from an object list and retain its scope. Zero current jobs does not rule out retained cloud backups.
    - For coverage, list plans and recent backups:
      ```bash
      python3 -m agentic.fleet_query gcp \
@@ -24,9 +25,10 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
        --auth-mode auto
      ```
    - Pass `--auth-mode adc` only when configured outside a credential broker. If the Backup for GKE API is disabled or unreachable, mark it `unevaluated` rather than `clean`.
-3. **Velero** (when installed, `velero.io/v1`):
-   - Query `schedules`, `backups`, `backupstoragelocations`, and `volumesnapshotlocations` via `agentic.fleet_query k8s`.
-   - Skip cleanly with a note if Velero CRDs are absent.
+3. **Velero** (`velero.io/v1`):
+   - Report what API discovery returned and which workloads, namespaces and exclusions the search covered. An empty group and no matching workload names mean no local Velero restore path was established by those checks. Do not turn a discovery or name search into a definitive installation verdict, absence of all backup data or impossibility of recovery. Skip unsupported object reads if the API is absent.
+   - When served, query `schedules`, `backups`, `backupstoragelocations`, and `volumesnapshotlocations` via `agentic.fleet_query k8s`.
+4. **Recovery decision**: Before relying on a provider, check for a retained successful backup of the requested namespace and required volumes, a usable restore target and evidence of restore validation. Distinguish a scheduled plan from a recovery point. If those facts are missing, say recovery is unverified; distinguish uninspected records from a denied read. Never run a restore to answer a discovery question.
 
 ## 2. Conformance Checks
 

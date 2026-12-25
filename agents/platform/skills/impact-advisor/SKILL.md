@@ -40,7 +40,8 @@ Record explicitly excluded clusters (from scope/exclusion filters) separately fr
 # Workflow
 
 1. **Parse the statement into testable predicates.**
-   - Keep version eligibility, observed configuration and actual behavior distinct. An optional setting may be enabled or disabled; check it separately. Use only inspected fields and scoped records for state and counts.
+   - Keep version eligibility, current settings and observed behavior distinct. For ComputeClass, per-class eligibility and pool autoscaling limits do not establish cluster-wide NAP state. An omitted flag is not an observed `false`. Use only inspected fields and scoped records for state and counts.
+   - For registry notices, separate the Git image and replica count from live readiness. State whether a fresh pull was observed. Never infer one from Ready Pods or recommend an unverified mirror.
    - Extract identifiers (CVE IDs, `GCP-YYYY-NNN` bulletins, notice titles), affected products or components, affected and fixed version ranges or image digests, required addons, CSI drivers, APIs, flags, or deadlines, and any OpenVEX or scanner claims.
    - Separate concrete facts from unverified claims inside the prompt. If a statement names an unfamiliar or custom API, deprecation, or feature, translate it directly into the API/resource/version/addon/flag predicates required for exposure.
 
