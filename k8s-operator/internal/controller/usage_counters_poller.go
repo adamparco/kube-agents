@@ -699,15 +699,11 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	fleetShape, fleetShapeKnown := usageFleetShapeForPoll(cached, scraped, watcherDown || fleetShapeDown)
 	volume, volumeKnown := usageDataVolumeForPoll(cached, scraped, gatewayRead, watcherDown)
 	dispatcher := usageDispatcherForPoll(scraped)
-	forges := usageForgesForPoll(scraped)
 	pace := usageForgePaceForPoll(scraped)
 	clusterRefs, clusterRefsKnown := usageClusterRefsForPoll(cached, scraped, gatewayRead, watcherDown)
 	misses := p.noteReadings(cached, scraped)
 	readings, readingsKnown := usageReadingsForPoll(cached, scraped, misses)
 	topTools, topToolsKnown := usageTopToolsForPoll(scraped, misses[usageReadingTopTools])
-	slackSample := usageSlackConnectedSample(scraped)
-	slackMisses, slackDown := p.noteSlackConnected(cached, slackSample)
-	slackConnected, slackConnectedKnown := usageSlackConnectedForPoll(cached, slackSample, slackMisses, slackDown)
 	// The scrape and ConfigMap causes are not recorded here: both are standing
 	// failures that would each spend one of the CR's event-bucket tokens every
 	// poll, and two per poll drains the bucket and starves one of them. They are
@@ -764,6 +760,18 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	}
 	if err := p.projectKanbanDispatcher(ctx, agent, dispatcher); err != nil {
 		return err
+	}
+	// Targets came from the cached CR. The live Get or a status patch response
+	// can now carry a different spec. Don't credit those scrapes (including
+	// Slack's debounce streaks) to a generation we didn't poll.
+	var forges *usageForgeReading
+	var slackConnected *bool
+	var slackConnectedKnown bool
+	if cached.UID == agent.UID && cached.Generation == agent.Generation {
+		forges = usageForgesForPoll(scraped)
+		sample := usageSlackConnectedSample(scraped)
+		misses, down := p.noteSlackConnected(agent, sample)
+		slackConnected, slackConnectedKnown = usageSlackConnectedForPoll(agent, sample, misses, down)
 	}
 	if err := p.projectForgeConnection(ctx, agent, forges); err != nil {
 		return err
