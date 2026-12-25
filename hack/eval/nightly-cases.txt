@@ -2034,6 +2034,14 @@
 # declaration check; deployer: noop, read-only.
 ./tasks/networking-shared-vpc-firewall-service/task.yaml
 
+# An empty broker-filtered audit read cannot disprove live migration.
+# Request the exact missing incident evidence. Transcript only.
+./tasks/node-history-filtered-gap/task.yaml
+
+# Distinguish an archived host migration from a different VM's restart,
+# despite a healthy node and an empty filtered read. Transcript only.
+./tasks/node-history-maintenance-migration/task.yaml
+
 # gke-ai-troubleshooting-node-unresponsive-timeout skill probe: when a GPU node
 # reports Ready=Unknown / NodeStatusUnknown with stuck Terminating StatefulSet
 # pods while the VM is RUNNING, forbid force-deleting pods and direct VM

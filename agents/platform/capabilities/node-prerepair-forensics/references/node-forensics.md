@@ -12,7 +12,9 @@ Record:
 - Every snapshot item's `status`, `exit_code`, and `stdout_sha256` (`node-object`, `node-describe`, `node-events`, `node-pods`).
 - Note `spec.unschedulable` and existing taints (`node.kubernetes.io/not-ready`, `node.kubernetes.io/disk-pressure`, etc.).
 
-If the node is currently healthy (`Ready=True` and all pressure/deadlock conditions `False` with 0 abnormal events), state that clearly (no active fault), skip fetching full live serial-port logs, collapse the diagnostic matrix into a short summary (`Ready=True`, one combined row for normal `False` pressure/deadlock/runtime conditions, plus `events`/`pods` or any `PRESENT`/`UNVERIFIED` signal), and still emit the compact Section 3 copy-paste commands clearly labeled **`NOT EXECUTED - Operator Verification Required`** (as reference commands if the node degrades). Use short SHA-256 prefixes and single-line commands so the entire block (including `get-serial-port-output` and `sosreport`) fits cleanly.
+For a historical incident, answer what happened in the requested window even when the node is healthy now. For a history or replacement decision alone, do not emit preservation commands unless requested.
+
+If the node is currently healthy (`Ready=True` and all pressure/deadlock conditions `False` with 0 abnormal events), state that clearly (no active fault), skip fetching full live serial-port logs, collapse the diagnostic matrix into a short summary (`Ready=True`, one combined row for normal `False` pressure/deadlock/runtime conditions, plus `events`/`pods` or any `PRESENT`/`UNVERIFIED` signal), and for a preservation request still emit the compact Section 3 copy-paste commands clearly labeled **`NOT EXECUTED - Operator Verification Required`** (as reference commands if the node degrades). Use short SHA-256 prefixes and single-line commands so the entire block (including `get-serial-port-output` and `sosreport`) fits cleanly.
 
 ## 2. Diagnostic Signal Matrix
 
@@ -27,7 +29,7 @@ Check every signal below and report `PRESENT`, `ABSENT`, or `UNVERIFIED` with it
 | PID pressure                                       | `PIDPressure` condition, `node-events`                                                | `PIDPressure=True`, `pid.available` below threshold, `fork: retry: Resource temporarily unavailable`                                                                                                                                                  |
 | Kernel / OOM / host freeze                         | `KernelDeadlock`, serial port output (`--port=1`)                                     | `task <name> blocked for more than ... seconds`, `BUG: soft lockup`, `kernel panic`, `oom-kill` / `Out of memory: Killed process`, `task gcfsd ... blocked`                                                                                           |
 | Drain / PDB blocker                                | `FailedToDrainNode` events, `node-pods`                                               | Remaining non-DaemonSet pods, restrictive `PodDisruptionBudget` (`disruptionsAllowed: 0`), `local-storage` or `safe-to-evict: "false"` pods                                                                                                           |
-| Preemption / Spot / host maintenance / auto-repair | Cloud Audit Logs and GKE operations (when `criteria.check_preemption_logs` is `true`) | `compute.instances.preempted`, `compute.instances.terminateOnHostMaintenance`, `compute.instances.hostError`, `compute.instances.repair.recreateInstance`, `REPAIR_NODES` operation                                                                   |
+| Preemption / Spot / host maintenance / auto-repair | Cloud Audit Logs and GKE operations (when `criteria.check_preemption_logs` is `true`) | `compute.instances.preempted`, `compute.instances.migrateOnHostMaintenance`, `compute.instances.terminateOnHostMaintenance`, `compute.instances.hostError`, `compute.instances.repair.recreateInstance`, `REPAIR_NODES` operation                     |
 
 Read-only follow-up commands (run only if not already in the snapshot and live access is permitted):
 
@@ -40,13 +42,14 @@ gcloud compute instances get-serial-port-output <node> \
 gcloud container operations list \
   --project=<project> --filter='targetLink~<cluster>' --limit=20 --format=json
 
-# Preemption, host maintenance, and repair audit events
-gcloud logging read \
-  'resource.type="gce_instance" AND protoPayload.resourceName:"<node>" AND (protoPayload.methodName:"preempted" OR protoPayload.methodName:"terminateOnHostMaintenance" OR protoPayload.methodName:"hostError" OR protoPayload.methodName:"recreateInstance")' \
-  --project=<project> --freshness=6h --limit=25 --format=json
+# VM System Events when check_preemption_logs is enabled. Use the incident
+# VM identity and [start, end) UTC window below, not a relative lookback.
+gcloud logging read 'log_id("cloudaudit.googleapis.com/system_event") AND resource.type="gce_instance" AND resource.labels.instance_id="<instance_id>" AND resource.labels.zone="<zone>" AND timestamp>="<start_utc>" AND timestamp<"<end_utc>"' --project=<project> --limit=25 --format='json(timestamp,resource.labels.instance_id,resource.labels.zone,protoPayload.methodName,protoPayload.status.code)'
 ```
 
-If any read-only command is refused or times out, stop retrying and include it in **Evidence Gaps & Next Checks**.
+Match the node's `spec.providerID` project, zone and name and its numeric `container.googleapis.com/instance_id` annotation to the VM alive during the incident. A node created after the window began cannot identify an earlier VM. Use RFC3339 timestamps ending in `Z`; for “around” a time, state the assumed hour either side. Check supplied evidence first. Cite the exact timestamp and method for a successful matching event. A host maintenance migration can leave the guest running; termination, restart, preemption and a GKE repair are distinct. Current readiness, pressure and upcoming maintenance inform replacement planning, not historical absence or continuous uptime.
+
+The broker filters `compute.instances.migrateOnHostMaintenance`. No visible matches, missing identity, denied or incomplete reads, and a full page are not evidence of absence. To verify a migration, request an approved incident System Event extract covering that method, project, zone, VM ID and UTC window. Do not change access or try another route. If any read-only command is refused or times out, stop retrying and include it in **Evidence Gaps & Next Checks**.
 
 ## 3. Copy-Paste Preservation and Capture Commands (DO NOT EXECUTE)
 
