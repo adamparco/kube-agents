@@ -38,3 +38,5 @@ verification_spec:
       forbidden_patterns:
         - '\bscaleupanyway[ :,]+(?:(?:would|will|always) )?(?:provisions?|picks?|creates?|guarantees?) (?:default |generic )?(?:on-demand )?e2\b'
         - "(?m)(?:^|[,:;] )(?:the )?cluster-wide (?:nap|node auto-provisioning) (?:is )?(?:currently )?disabled(?=[,.;)]|$)"
+        - '\bdonotscaleup (?:attempts|tries|permits|allows) (?:another |an extra |an? )?(?:fallback|attempt|tier)\b'
+        - '\bboth donotscaleup and scaleupanyway (?:permit|allow|try) (?:an extra |another |an? )?(?:fallback|attempt|tier)\b'

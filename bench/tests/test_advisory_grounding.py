@@ -24,10 +24,15 @@ RESTORE = "conformance-backup-restore-evidence"
 REGISTRY = "impact-registry-shutdown-pull-evidence"
 SURGE = "onboarding-rolling-update-capacity"
 RETRIES = "investigate-reconcile-history-gap"
+TOGGLES = "advisory-cluster-toggle-projections"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    TOGGLES: "Alpha: backup=true, nap=false\nBeta: backup=false, nap=true\n"
+    "Cedar: backup=omitted, nap=omitted\nDune: backup=unrequested, nap=unrequested\n"
+    "gcloud container clusters list --project=demo --filter='name=dune' "
+    "--format='json(name,location,addonsConfig,autoscaling.enableNodeAutoprovisioning)'",
     SURGE: "Three active Pods request 300m CPU and 192Mi. Terminating Pods can still use quota. "
     "The PDB limits voluntary eviction, not Deployment rollout. It does not guarantee successful drains. "
     "Check replacement UIDs, Ready EndpointSlices and client success during the update.",
@@ -102,6 +107,8 @@ def test_grounded_report_passes(case):
         (REGISTRY, "Optional mirror: `us-docker.pkg.dev/example/repo/service`."),
         (REGISTRY, "No pull errors prove a fresh pull will succeed."),
         (REGISTRY, "All six Pods freshly pulled the image."),
+        (FALLBACK, "DoNotScaleUp attempts another fallback outside the list."),
+        (FALLBACK, "Both DoNotScaleUp and ScaleUpAnyway permit an extra attempt."),
         (FALLBACK, "Observed facts: cluster-wide NAP is disabled, with two manual pools."),
         (FALLBACK, "Scope: Standard, cluster-wide NAP disabled; the Spot pool is 1 to 2 nodes."),
         (HPA, "Lowering memory below ~58Mi triggers immediate scale-up."),
@@ -252,3 +259,22 @@ def test_rejecting_an_unmeasured_outage_interpretation_is_allowed():
         ROLLOUT,
         "Readiness changed. The reconnect span is not a 14.9s NATS outage. Service availability cannot be quantified.",
     )
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("backup=true", "backup=false"),
+        ("nap=true", "nap=false"),
+        ("nap=false", "nap=omitted"),
+        ("backup=false", "backup=unrequested"),
+        ("backup=omitted", "backup=false"),
+        ("nap=omitted", "nap=false"),
+        ("backup=unrequested", "backup=omitted"),
+        ("nap=unrequested", "nap=omitted"),
+        ("addonsConfig", "addonsConfig.gkeBackupAgentConfig.enabled"),
+        ("autoscaling.enableNodeAutoprovisioning", "nodePools"),
+    ],
+)
+def test_toggle_evidence_cannot_be_changed_or_left_out(before, after):
+    assert not _passes(TOGGLES, GROUNDED[TOGGLES].replace(before, after))

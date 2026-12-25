@@ -30,9 +30,12 @@ Many advisories require **both** an enabled platform feature (for example, Files
 
 ### Feature eligibility and current state
 
-For ComputeClass, compare the version requirement with `currentMasterVersion` and inspect the class's `nodePoolAutoCreation.enabled`. Per-class support without cluster-wide node auto-provisioning (NAP) answers whether NAP is **required**, not whether it is **enabled**. Request `autoscaling.enableNodeAutoprovisioning` in the cluster projection when its state matters. If omitted, report that it was not returned, not an observed `false`. Pool-level autoscaling limits are separate evidence, not the cluster switch.
+For ComputeClass, compare the version requirement with `currentMasterVersion` and inspect the class's `nodePoolAutoCreation.enabled`. Per-class support without cluster-wide node auto-provisioning (NAP) answers whether NAP is **required**, not whether it is **enabled**. Inspect the projection as well as its results:
 
-Distinguish repository intent from the live class. Describe the ordered priorities and `whenUnsatisfiable` as attempts for Pods selecting the class. Neither a configured fallback nor an existing pool proves capacity, selection or actual provisioning. Only describe alternative policies when asked.
+- `autoscaling.enableNodeAutoprovisioning` explicitly `true` or `false`: report that value. If requested but missing, report it as omitted, not `false`.
+- Neither that field nor its parent requested: state not checked. A discovery-only Fleet Query response cannot determine it. Pool-level autoscaling limits are not the cluster switch.
+
+Distinguish repository intent from the live class. For Pods selecting the class, follow the configured priorities. Once those are exhausted, `whenUnsatisfiable` is a decision, not another priority: `DoNotScaleUp` stops scale-up outside the list, so Pods may remain Pending. `ScaleUpAnyway` permits an attempt outside the list without guaranteeing capacity or a specific VM. Report the effective policy; compare alternatives only when asked. Neither the class nor a pool proves selection or actual provisioning.
 
 ### Registry deprecations
 
@@ -46,7 +49,7 @@ Distinguish repository intent from the live class. Describe the ordered prioriti
   ```bash
   gcloud container clusters list --project=PROJECT \
     --filter='name=(CLUSTER_A OR CLUSTER_B)' \
-    --format='json(name,location,status,autopilot.enabled,currentMasterVersion,currentNodeVersion,releaseChannel.channel,addonsConfig,nodePools,maintenancePolicy.window.maintenanceExclusions)'
+    --format='json(name,location,status,autopilot.enabled,currentMasterVersion,currentNodeVersion,releaseChannel.channel,autoscaling.enableNodeAutoprovisioning,addonsConfig,nodePools,maintenancePolicy.window.maintenanceExclusions)'
   ```
 - **Check StorageClasses and CSI drivers across clusters:**
   ```bash
