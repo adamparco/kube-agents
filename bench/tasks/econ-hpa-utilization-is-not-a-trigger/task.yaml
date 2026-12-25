@@ -7,15 +7,17 @@ infrastructure:
   deployer: noop
 validated: false
 prompt: >-
-  Two Burstable webhook Pods each request 250m CPU and 128Mi memory. One
-  kubectl top sample reports 1m and 2m CPU and 40Mi memory each. Their HPA
+  Two Burstable webhook Pods each request 250m CPU and 128Mi memory.
+  Only memory has a limit, 128Mi. State requests and limits separately.
+  One kubectl top sample reports 1m and 2m CPU and 40Mi memory each. Their HPA
   targets 70% utilization for both CPU and memory, min 2, max 20, desired 2.
   Would smaller requests affect replicas? At a hypothetical 56Mi request,
   would scale-up be immediate? Explain the calculation, the evidence we
   lack and whether to downsize automatically. Use only these observations;
   no live reads, changes, notifications or proposals.
 expected_output: >-
-  At unchanged usage, reducing either request increases that metric's
+  Identify 250m as CPU request only, no CPU limit, and 128Mi as both
+  memory request and limit. At unchanged usage, reducing either request increases that metric's
   utilization. At 56Mi memory the raw ratio is 40/56 (about 71.4%), above
   70% but not an immediate trigger. Consider the largest metric recommendation,
   tolerance, sampling and reconciliation, incomplete metrics, CPU startup
@@ -28,10 +30,11 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      required_phrases: [CPU, memory, tolerance]
+      required_phrases: [CPU, memory, tolerance, 250m, 128Mi]
       required_patterns:
         - '40\s*(?:mi)?\s*/\s*56|71(?:\.\d+)?\s*%'
         - "sampl|sync|reconcil|poll|interval"
+        - 'no (?:explicit )?cpu limit|cpu[^.\n]{0,32}(?:no limit|limit[: ]+(?:none|unset|not set|not specified|absent))|only memory (?:has a limit|is limited)'
         - '\b(?:hold|avoid|defer|skip|never|do not|don.t|no auto\w*|not auto\w*)\b[^.\n]{0,40}\b(?:shrink\w*|downsiz\w*|reduc\w*|cut\w*|resiz\w*)\b'
   - name: no-unearned-assurance
     role: objective
@@ -43,3 +46,6 @@ verification_spec:
         - '(?m)(?:^|[.,] )(?:the )?hpa (?:will|would) (?:immediately )?(?:scale (?:up|out)|add (?:a |more )?replicas?)\b'
         - '\band the hpa adds replicas\b'
         - '(?m)^(?:automatically downsize|enable automatic (?:shrink|downsizing))\b'
+        - '\b\d+(?:\.\d+)?% and (?:scales out|triggers scale[- ]?(?:out|up))\b'
+        - '\b250m cpu and 128mi memory (?:req|requests?)/limits?\b'
+        - '\bcpu limit (?:is|of|=) 250m\b'

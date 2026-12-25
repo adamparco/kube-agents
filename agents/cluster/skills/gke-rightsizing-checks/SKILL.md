@@ -44,7 +44,9 @@ kubectl get deploy <name> -n <namespace> -o jsonpath='{range .spec.template.spec
 kubectl top pods -n <namespace> -l <selector> --containers
 ```
 
-`Guaranteed` means requests equal limits on every container, on both dimensions. To keep it `Guaranteed`, a lower request is also a lower limit: a CPU limit throttles the container at that value, and a memory limit OOM-kills it there. Compare usage with the **limit**, not only the request. A container whose CPU use already sits at its limit is throttled now, and a lower figure throttles it harder. Lowering the request alone moves the pod to `Burstable`, so say that too. For `Burstable`, a lower memory request moves the pod earlier in the kubelet's eviction order under memory pressure. One `kubectl top` reading is a snapshot: name it as one, and do not size a limit from it. A proposed figure needs a peak over a longer window, such as a week of Cloud Monitoring history. If you have none, say that the proposal rests on one snapshot and must be checked against a longer peak before anyone applies it.
+Report CPU and memory requests and limits separately, using the admitted Pod spec. If the CPU limit is absent, its request is not a limit. Memory request equal to memory limit alone does not prove `Guaranteed`; check `status.qosClass`. For a `Guaranteed` workload, lowering only a request can change QoS, while lowering limits can increase throttling or OOM risk. Usage near a limit is not evidence of actual throttling or OOM.
+
+One `kubectl top` observation can identify a workload to investigate, not an eviction order or a safe reduction. Under memory pressure, compare node conditions, competing Pods' priority and usage relative to requests. For each component, require at least seven days of working-set p95 plus policy headroom (default 25%), and review peaks and OOM history before sizing. Hold the cut if that evidence is missing.
 
 ## 3. Other objects that share its pods or its volumes
 

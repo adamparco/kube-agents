@@ -29,6 +29,12 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,62}")
 INSTANCE_ID = re.compile(r"[0-9]{1,20}")
 UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z")
 INSTANCE_METHOD = re.compile(r"compute\.instances\.[A-Za-z0-9.]{1,80}")
+PREEMPTION = "compute.instances.preempted"
+VM_PREEMPTION = "vm_preemption"
+HISTORY_SCOPE = (
+    "One VM and UTC window only. Bounded records cannot rule out node losses. "
+    "Spot attribution also requires this VM's pool and provisioning model at the time of placement."
+)
 MIGRATION = "compute.instances.migrateOnHostMaintenance"
 MIGRATION_GAP = (
     f"unverified: the broker filters {MIGRATION}; use an approved incident record covering "
@@ -75,6 +81,7 @@ def collect(project: str, node: str, start: str, end: str) -> dict:
     report = {
         "project": project, "node": node, "window_utc": [start, end],
         "read": UNVERIFIED, "live_migration": MIGRATION_GAP, "gap": INVALID_SCOPE,
+        VM_PREEMPTION: UNVERIFIED, "history_scope": HISTORY_SCOPE,
     }
     try:
         begin, stop = _utc(start), _utc(end)
@@ -120,6 +127,8 @@ def collect(project: str, node: str, start: str, end: str) -> dict:
             events.append({"timestamp": row["timestamp"], "method": method})
             if method == MIGRATION:
                 report["live_migration"] = OBSERVED
+            elif method == PREEMPTION:
+                report[VM_PREEMPTION] = OBSERVED
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
     del report["gap"]

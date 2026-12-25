@@ -1333,6 +1333,10 @@
 # Read-only saved observations, no live certificate fixture. Needs inject.
 ./tasks/cluster-profile-issuer-scope/task.yaml
 
+# A memory snapshot can prioritize investigation, not decide eviction
+# order or safe cuts. Saved observations on the cluster profile via inject.
+./tasks/cluster-profile-memory-snapshot/task.yaml
+
 # #5500: the generic cluster agent, asked through a /session turn, runs as a
 # dispatched profile (#3658) on the cluster the session names, and names the
 # crashloop-workload fixture's OOM kill from its own kubectl and gcloud reads,
@@ -1367,6 +1371,10 @@
 # is not readable. Not red on demand (the harness header names the skill's
 # base directory), recorded as three runs on main and three green.
 ./tasks/cluster-profile-runs-the-security-audit-script/task.yaml
+
+# A bounded VM search cannot rule out historical node losses. Read-only
+# saved observations on the cluster profile via inject.
+./tasks/cluster-profile-spot-history-boundary/task.yaml
 
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
