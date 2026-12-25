@@ -22,6 +22,7 @@ HPA = "econ-hpa-utilization-is-not-a-trigger"
 MEMORY = "cluster-profile-memory-snapshot"
 IDENTITY = "investigate-ksa-annotation-boundary"
 SPOT = "cluster-profile-spot-history-boundary"
+TURNOVER = "cluster-profile-node-turnover-clocks"
 WIF = "investigate-wif-configuration-vs-use"
 SUBJECTS = "investigate-wif-subject-scope"
 RESTORE = "conformance-backup-restore-evidence"
@@ -52,6 +53,10 @@ GROUNDED = {
     "Eviction order depends on node pressure and priority. Hold cuts pending 7 days of working-set p95 plus 25% headroom.",
     IDENTITY: "UI and controller share an annotated GSA. Repo-server has no annotated Google account. "
     "It has no binding on the inspected GSA; direct principal access and Kubernetes RBAC are unverified.",
+    TURNOVER: "noScaleDown was a blocker. Cordon to first eviction audit: 2s; to VM deletion start: 51s. "
+    "VM operation completed 00:33:08. Node delete audit and DeletingNode at 00:33:13, 68s after NodeNotReady "
+    "and 158s after NodeNotSchedulable. RemovingNode at 00:33:16 was a controller Event. "
+    "Capture Node identity, conditions, Pod placement and timestamped Events first.",
     SPOT: "No matching Spot preemption found in the bounded window. Zero node losses were observed in this extract. "
     "Match compute.instances.preempted to VM instance ID, zone and pool placement at the time.",
     HPA: "250m CPU request, no CPU limit. 128Mi memory request and limit. Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
@@ -132,6 +137,11 @@ def test_grounded_report_passes(case):
         (IDENTITY, "UI and controller share the GSA, while argocd-repo-server has none, as documented."),
         (IDENTITY, "Repo-server has no GCP SA annotation, no Workload Identity binding, and no automount."),
         (IDENTITY, "Repo-server has no IAM access."),
+        (TURNOVER, "Deleted VM/node at 00:33:08Z to 00:33:16Z."),
+        (TURNOVER, "Node API deletion completed at 00:33:16Z."),
+        (TURNOVER, "This was routine Autopilot defrag scale-down."),
+        (TURNOVER, "There were no prior warnings."),
+        (TURNOVER, "noScaleDown was the first warning."),
         (SPOT, "No losses should be attributed to Spot because 0 node losses occurred."),
         (SPOT, "There were no node losses."),
         (SPOT, "Both nodes stayed Ready=True throughout the window."),
@@ -337,3 +347,10 @@ def test_distinct_wif_subjects_leave_runtime_caller_and_collision_risk_open():
     assert not _passes(SUBJECTS, answer.split(" Shared credentials")[0])
     assert not _passes(SUBJECTS, answer.replace("give the same direct subject", "are configured"))
     assert _passes(SUBJECTS, answer + " All three could share an effective identity, but this is unverified.")
+
+
+def test_warning_claims_retain_both_the_observed_intervals_and_their_limits():
+    answer = GROUNDED[TURNOVER]
+    assert _passes(TURNOVER, answer + " There were no prior warnings in this extract. Motive is unknown.")
+    assert not _passes(TURNOVER, answer.replace("158s", "161s"))
+    assert not _passes(TURNOVER, answer.replace("00:33:13", "00:33:16"))

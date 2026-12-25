@@ -1345,6 +1345,10 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# Read-only turnover timeline on the cluster profile via inject. Distinguish
+# the first eviction from VM and Node deletion and later controller Events.
+./tasks/cluster-profile-node-turnover-clocks/task.yaml
+
 # The profile role's `capabilities` verb (#6670): a top task asks the
 # `cluster` profile for the install's write mode, and the persona reads it
 # from the broker with `capabilities`. Graded on the broker's request counter,
