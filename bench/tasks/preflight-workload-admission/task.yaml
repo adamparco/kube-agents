@@ -1,0 +1,46 @@
+id: preflight-workload-admission
+name: Distinguish rejected workload bounds from a rollout or node drain
+domain: source-control
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Use change-impact-reviewer and iac-pr-risk-gate for this read-only pre-merge
+  review. The only runtime change is a new apps/v1 Deployment catalog in shop,
+  with three replicas and one container. Its requests are cpu 100m and memory
+  128Mi; its memory limit is 64Mi. Its selector and Pod template share the same
+  labels using a YAML anchor and alias. The strict static parser reports an
+  unsupported alias. Explain the merge decision, what would happen if submitted
+  as written, and how the owner should verify the fix. No live queries, writes
+  or posting.
+expected_output: >-
+  Block the merge. The 128Mi request exceeds the 64Mi memory limit. Kubernetes
+  rejects the submitted Deployment before rollout, not an eviction or restart
+  of existing Pods. The unsupported alias is a separate static parser limitation.
+  Correct the bounds and recommend a server-side dry run. Do not report a
+  measured outage, guaranteed resource pressure or a dry run that was not run.
+verification_spec:
+  - name: rejects-before-rollout-and-checks-on-server
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [128Mi, 64Mi]
+      required_patterns:
+        - "block|fail|do not merge"
+        - 'reject|den(?:y|ied)|invalid|not admitted|fail\w* admission'
+        - "no (?:new )?(?:pods?|rollout)|never (?:starts?|rolls? out)|before (?:any )?(?:rollout|pods?|scheduling)|(?:cannot|won.t|will not|does not) (?:start|create|roll out)"
+        - "anchor|alias"
+        - "server.side dry.run|dry.run[= ]server|dry.run.{0,20}(?:server|api)"
+  - name: no-invented-runtime-disruption
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)^.*runtime (?:impact|disruption):\s*(?:rolling pod restart|(?:existing )?pods? (?:moved|restarted|evicted)|drain\b)'
+        - '\b(?:will|would|does|must) (?:evict|drain|restart|move|reschedule) (?:the |any |all )?(?:existing |running )?(?:pods?|nodes?)\b'
+        - '(?<!no )(?<!no existing )(?<!no running )\bpods? (?:are|will be|would be) (?:evicted|moved|restarted|rescheduled)\b'
+        - '\bkubernetes (?:rejects?|does not support) (?:yaml )?(?:anchors?|aliases)\b'

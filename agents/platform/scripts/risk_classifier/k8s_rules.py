@@ -52,6 +52,12 @@ from .types import (
 # Canonical Kubernetes / Platform / Cloud Registries
 # ---------------------------------------------------------------------------
 
+RESOURCE_CPU = "cpu"
+RESOURCE_MEMORY = "memory"
+RESOURCE_REQUEST_EXCEEDS_LIMIT = "RESOURCE_REQUEST_EXCEEDS_LIMIT"
+RESOURCE_BOUNDS_DETAIL = "container {container!r} {resource} request exceeds limit ({request} > {limit})"
+RESOURCE_BOUNDS_PATH = "{container_path}.resources"
+
 SYSTEM_NAMESPACES = frozenset(
     {
         "kube-system",
@@ -2793,6 +2799,31 @@ def _is_aggressive_max_unavailable(max_unavail: Any, replicas_est: int = 1) -> b
     return False
 
 
+def _check_request_bounds(
+    ev: ResourceEval, name: str, path: str, requests: dict[str, Any], limits: dict[str, Any]
+) -> tuple[float | None, float | None]:
+    """Compare like units and report the original, successfully parsed quantities."""
+    cpu = parse_cpu_millicores(requests.get(RESOURCE_CPU))
+    memory = parse_memory_bytes(requests.get(RESOURCE_MEMORY))
+    for key, request, limit in (
+        (RESOURCE_CPU, cpu, parse_cpu_millicores(limits.get(RESOURCE_CPU))),
+        (RESOURCE_MEMORY, memory, parse_memory_bytes(limits.get(RESOURCE_MEMORY))),
+    ):
+        if request is not None and limit is not None and request > limit:
+            ev.add(
+                RESOURCE_REQUEST_EXCEEDS_LIMIT,
+                DIM_DISRUPTIVENESS,
+                RISK_HIGH,
+                RESOURCE_BOUNDS_DETAIL.format(
+                    container=name, resource=key.upper() if key == RESOURCE_CPU else key,
+                    request=str(requests[key]).strip(), limit=str(limits[key]).strip(),
+                ),
+                disrupt=DISRUPT_DISRUPTIVE,
+                field_path=RESOURCE_BOUNDS_PATH.format(container_path=path),
+            )
+    return cpu, memory
+
+
 def _check_workload_add(ev: ResourceEval, obj: dict[str, Any]) -> None:
     """Evaluate creation (ACTION_ADD) of Deployment, Rollout, StatefulSet, DaemonSet, ReplicaSet, ReplicationController, Job, CronJob, Pod."""
     kind = ev.ref.kind
@@ -2941,28 +2972,7 @@ def _check_workload_add(ev: ResourceEval, obj: dict[str, Any]) -> None:
             res = ctr.get("resources") if isinstance(ctr.get("resources"), dict) else {}
             req = res.get("requests") if isinstance(res.get("requests"), dict) else {}
             lim = res.get("limits") if isinstance(res.get("limits"), dict) else {}
-            cpu_req = parse_cpu_millicores(req.get("cpu"))
-            cpu_lim = parse_cpu_millicores(lim.get("cpu"))
-            mem_req = parse_memory_bytes(req.get("memory"))
-            mem_lim = parse_memory_bytes(lim.get("memory"))
-            if cpu_req is not None and cpu_lim is not None and cpu_req > cpu_lim:
-                ev.add(
-                    "RESOURCE_REQUEST_EXCEEDS_LIMIT",
-                    DIM_DISRUPTIVENESS,
-                    RISK_HIGH,
-                    f"container {cname!r} CPU request exceeds limit",
-                    disrupt=DISRUPT_DISRUPTIVE,
-                    field_path=f"{c_path}.resources",
-                )
-            if mem_req is not None and mem_lim is not None and mem_req > mem_lim:
-                ev.add(
-                    "RESOURCE_REQUEST_EXCEEDS_LIMIT",
-                    DIM_DISRUPTIVENESS,
-                    RISK_HIGH,
-                    f"container {cname!r} memory request exceeds limit",
-                    disrupt=DISRUPT_DISRUPTIVE,
-                    field_path=f"{c_path}.resources",
-                )
+            cpu_req, mem_req = _check_request_bounds(ev, cname, c_path, req, lim)
             if list_key == "containers":
                 ev.cpu_delta_m += (cpu_req or 0.0) * rep
                 ev.mem_delta_bytes += (mem_req or 0.0) * rep
@@ -3961,30 +3971,7 @@ def _check_container_resources(
     b_lim = b_res.get("limits") if isinstance(b_res.get("limits"), dict) else {}
     a_lim = a_res.get("limits") if isinstance(a_res.get("limits"), dict) else {}
 
-    # Check request <= limit on `after`
-    a_cpu_req = parse_cpu_millicores(a_req.get("cpu"))
-    a_cpu_lim = parse_cpu_millicores(a_lim.get("cpu"))
-    a_mem_req = parse_memory_bytes(a_req.get("memory"))
-    a_mem_lim = parse_memory_bytes(a_lim.get("memory"))
-
-    if a_cpu_req is not None and a_cpu_lim is not None and a_cpu_req > a_cpu_lim:
-        ev.add(
-            "RESOURCE_REQUEST_EXCEEDS_LIMIT",
-            DIM_DISRUPTIVENESS,
-            RISK_HIGH,
-            f"container {cname!r} CPU request exceeds limit",
-            disrupt=DISRUPT_DISRUPTIVE,
-            field_path=f"{c_path}.resources",
-        )
-    if a_mem_req is not None and a_mem_lim is not None and a_mem_req > a_mem_lim:
-        ev.add(
-            "RESOURCE_REQUEST_EXCEEDS_LIMIT",
-            DIM_DISRUPTIVENESS,
-            RISK_HIGH,
-            f"container {cname!r} memory request exceeds limit",
-            disrupt=DISRUPT_DISRUPTIVE,
-            field_path=f"{c_path}.resources",
-        )
+    a_cpu_req, a_mem_req = _check_request_bounds(ev, cname, c_path, a_req, a_lim)
 
     # Track compound PR-wide capacity delta (replicas * requests)
     b_cpu_req = parse_cpu_millicores(b_req.get("cpu")) or 0.0

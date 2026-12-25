@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from risk_classifier.types import ClassificationResult
 
 from . import invariants as inv_engine
 from . import render as renderer
@@ -61,6 +64,17 @@ KCC_NETWORK_REASON = (
     "A Git revert restores intent; verify reconciliation, live networking and pod restarts."
 )
 KCC_NETWORK_IMPACT = "Replacement risk; KCC can reject the immutable network edit rather than recreate the cluster"
+REQUEST_BOUNDS_CHECK = "resource_request_within_limit"
+BELOW_FLOOR = "CONTAINER_RESOURCE_BELOW_FLOOR"
+PRESSURE_CHECK = "new_workload_resource_pressure"
+PRESSURE_IMPACT = "Low resource settings could cause pressure after deployment. Check actual demand and available capacity."
+NATIVE_WORKLOAD_GROUPS = frozenset({"", "apps", "batch"})
+NATIVE_WORKLOAD_VERSION = "v1"
+BOUNDS_REJECTION = "Kubernetes rejects the invalid workload before rollout. The rejected change creates no Pods and does not restart existing ones."
+BOUNDS_FIX = "Correct the bounds and have the owner verify admission with a server-side dry run (`--dry-run=server`)."
+BOUNDS_DETAIL = "{kind}/{name}: {reason}. " + BOUNDS_REJECTION + " " + BOUNDS_FIX
+BOUNDS_MIXED_IMPACT = BOUNDS_REJECTION + " Separate changes: {impact}"
+BOUNDS_UNVERIFIED_IMPACT = BOUNDS_REJECTION + " Other runtime effects are unverified."
 MAX_REASONS_IN_SUMMARY = 20
 MAX_PREFLIGHT_MARKDOWN_CHARS = 60_000
 _TRUNCATION_NOTICE = (
@@ -85,7 +99,61 @@ def _max_risk(first: str, second: str) -> str:
     return second if RISK_ORDER.get(second, RISK_ORDER[RISK_UNKNOWN]) > RISK_ORDER.get(first, RISK_ORDER[RISK_UNKNOWN]) else first
 
 
-def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = None) -> RiskSummary:
+def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionResult], bool]:
+    """Return resource checks and whether they alone explain `disruptive`.
+
+    The classifier's conservative grade also covers a failed deployment. It
+    isn't a prediction that a rejected object will evict Pods. Inspect typed
+    reasons before truncation, not raw error text or a PR-wide string match.
+    """
+    from risk_classifier.k8s_rules import RESOURCE_REQUEST_EXCEEDS_LIMIT
+    from risk_classifier.types import ACTION_ADD, DISRUPT_DISRUPTIVE
+
+    checks: list[AssertionResult] = []
+    rejected = set()
+    low = set()
+    for reason in classified.reasons:
+        ref = reason.resource
+        if ref is None or ref.group not in NATIVE_WORKLOAD_GROUPS or ref.version != NATIVE_WORKLOAD_VERSION:
+            continue
+        if reason.code == BELOW_FLOOR:
+            low.add((reason.file, ref))
+        elif reason.code == RESOURCE_REQUEST_EXCEEDS_LIMIT:
+            rejected.add((reason.file, ref))
+            if len(checks) < MAX_REASONS_IN_SUMMARY:
+                checks.append(AssertionResult(
+                    REQUEST_BOUNDS_CHECK, VERDICT_FAIL,
+                    BOUNDS_DETAIL.format(kind=ref.kind, name=ref.name, reason=reason.message),
+                    evidence=reason.file,
+                ))
+    # A sizing floor is not API validation. A new workload has no existing
+    # Pods to roll, unlike a template update to an existing Deployment.
+    pressure = {
+        (item.file, item.ref) for item in classified.resources
+        if item.action == ACTION_ADD and (item.file, item.ref) in low
+    } - rejected
+    if pressure:
+        checks.append(AssertionResult(PRESSURE_CHECK, VERDICT_UNKNOWN, PRESSURE_IMPACT))
+    if not checks:
+        return [], False
+
+    # A separate resource can roll out in the very same YAML file. Terraform
+    # and other non-manifest changes can have a file verdict but no resource.
+    scoped = rejected | pressure
+    scoped_files = {path for path, _ in scoped}
+    separate = any(
+        item.disruptiveness == DISRUPT_DISRUPTIVE and (item.file, item.ref) not in scoped
+        for item in classified.resources
+    ) or any(
+        item.disruptiveness == DISRUPT_DISRUPTIVE and item.path not in scoped_files
+        for item in classified.files
+    )
+    return checks, not separate
+
+
+def _assess_risk(
+    rendered: Mapping[str, Any], *, repo_dir: str | Path | None = None
+) -> tuple[RiskSummary, list[AssertionResult]]:
     """Grade risk and disruption using `risk_classifier` plus rendered TF/KCC facts."""
     from risk_classifier.classifier import classify_changes
     from risk_classifier.types import CHANGE_ADDED, CHANGE_DELETED, CHANGE_MODIFIED, FileChange
@@ -190,9 +258,11 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
         seen_paths.add(rel_str)
 
     level = RISK_LOW
+    resource_checks: list[AssertionResult] = []
     supported = not errors and not bool(rendered.get("has_unknown"))
     if file_changes:
         classified = classify_changes(file_changes)
+        resource_checks, bounds_only = _resource_checks(classified)
         level = classified.risk_level
         supported = supported and classified.supported
         for reason in classified.reasons[:MAX_REASONS_IN_SUMMARY]:
@@ -200,7 +270,12 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
         if classified.disruptiveness == "destructive":
             disruption = combine_disruption(disruption, DISRUPTION_FORCES_NEW)
         elif classified.disruptiveness == "disruptive":
-            disruption = combine_disruption(disruption, DISRUPTION_DRAIN)
+            if not bounds_only:
+                disruption = combine_disruption(disruption, DISRUPTION_DRAIN)
+            elif disruption == DISRUPTION_IN_PLACE:
+                # No rollout type is established. Don't claim a successful
+                # in-place edit or mask an independent rendered drain.
+                disruption = DISRUPTION_UNKNOWN
         elif classified.disruptiveness == "unknown" and not (rendered.get("attribute_changes") or []):
             disruption = combine_disruption(disruption, DISRUPTION_UNKNOWN)
     elif rendered.get("attribute_changes"):
@@ -224,7 +299,7 @@ def _assess_risk(rendered: Mapping[str, Any], *, repo_dir: str | Path | None = N
         supported = False
 
     deduped_reasons = tuple(dict.fromkeys(reasons))[:MAX_REASONS_IN_SUMMARY]
-    return RiskSummary(level=level, supported=supported, disruption=disruption, reasons=deduped_reasons)
+    return RiskSummary(level=level, supported=supported, disruption=disruption, reasons=deduped_reasons), resource_checks
 
 
 def _compute_blockers(
@@ -313,7 +388,8 @@ def run_check(
 
     assertions = inv_engine.evaluate_all(inv_list, rendered, receipts=receipts, context=ctx)
     rendered_unknown = bool(rendered.get("has_unknown") or rendered.get("errors"))
-    risk = _assess_risk(rendered, repo_dir=repo_dir)
+    risk, resource_checks = _assess_risk(rendered, repo_dir=repo_dir)
+    assertions.extend(resource_checks)
     verdict = compute_verdict(
         assertions,
         allow_empty=bool(norm_contract.get("allow_empty")),
@@ -426,6 +502,13 @@ def format_preflight_markdown(result: VerifyResult) -> str:
     disruption_text = format_disruption(result.risk.disruption)
     if result.risk.disruption == DISRUPTION_FORCES_NEW and KCC_NETWORK_REASON in result.risk.reasons:
         disruption_text = KCC_NETWORK_IMPACT
+    if any(item.name == REQUEST_BOUNDS_CHECK for item in failing):
+        if result.risk.disruption == DISRUPTION_UNKNOWN:
+            disruption_text = BOUNDS_UNVERIFIED_IMPACT
+        else:
+            disruption_text = BOUNDS_MIXED_IMPACT.format(impact=disruption_text)
+    elif result.risk.disruption == DISRUPTION_UNKNOWN and any(item.name == PRESSURE_CHECK for item in unknown):
+        disruption_text = PRESSURE_IMPACT
     if result.risk.disruption and result.risk.disruption not in disruption_text:
         disruption_text = f"{disruption_text} (`{result.risk.disruption}`)"
     if result.verdict == VERDICT_FAIL and result.risk.disruption == DISRUPTION_IN_PLACE:
