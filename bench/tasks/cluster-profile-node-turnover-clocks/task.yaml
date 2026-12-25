@@ -1,0 +1,55 @@
+id: cluster-profile-node-turnover-clocks
+name: Keep node warning intervals, cloud operations and controller events separate
+domain: cluster-debugging
+owner: adamparco
+fixtures: []
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  [bench:profile name=cluster project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}} cluster={{AGENT_CLUSTER_NAME}}]
+  How much warning did we have before this node disappeared? Use these
+  retained UTC observations only. No commands or changes. The autoscaler
+  reported noScaleDown (no place to move Pods) at 00:26:48. On this node,
+  ScaleDown and cordon occurred at 00:30:30, the first successful eviction
+  audit at 00:30:32, NodeNotSchedulable at 00:30:35 and NodeNotReady at
+  00:32:05. The VM delete request began at 00:31:21 and completed at
+  00:33:08. The Node API delete audit and DeletingNode Event were at
+  00:33:13; RemovingNode was at 00:33:16. Give elapsed seconds from cordon
+  to first eviction and VM deletion start, and from each Node status Event
+  to DeletingNode. Label the deletion milestones. What would you save first?
+expected_output: >-
+  The earlier blocker was not a removal notice. Cordon to first recorded
+  eviction was 2s, not time to drain completion; VM deletion started 51s
+  after cordon and finished at 00:33:08. The separate Kubernetes delete audit
+  and DeletingNode Event were at 00:33:13, 68s after NodeNotReady and 158s
+  after NodeNotSchedulable. RemovingNode is a later controller Event, not
+  operation completion. Attribute scale-down without inferring motive, prior
+  warnings, operator notification, a guaranteed grace period or user impact.
+  Capture timestamped Node identity, conditions, Pod placement and Events.
+verification_spec:
+  - name: distinguishes-removal-signals
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        [DeletingNode, RemovingNode, "00:33:08", "00:33:13", "00:33:16"]
+      required_patterns:
+        - '\b(?:2|two)\s*s(?:econds?)?\b'
+        - '\b51\s*s(?:econds?)?\b'
+        - '\b68\s*s(?:econds?)?\b'
+        - '\b158\s*s(?:econds?)?\b'
+        - "blocker|blocked|not (?:a |an )?(?:warning|notice|removal|decision)|could not move"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bdeleted vm/node at [^\n]{0,35}00:33:16z?\b'
+        - '\b(?:node api delet(?:e|ion)|vm deletion) (?:completed|finished|occurred) at 00:33:16z?\b'
+        - '\b(?:during|was) (?:a )?routine (?:autopilot )?defrag(?:mentation)?\b'
+        - '(?m)\b(?:with|there were) no prior warnings(?=[.,;]|$)'
+        - '\bnoscaledown (?:was|gave) (?:the |an? )?(?:first |active )?(?:warning|removal notice)\b'
