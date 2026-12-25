@@ -8387,6 +8387,132 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         self.assertEqual([gate._pr_risk_gate_card(repo, dataclasses.replace(self.pr, number=400 + tick)).title
                           for tick, repo in enumerate((a, b, a, b))], selected)
 
+    def test_post_slot_notice_failure_cannot_erase_a_waiting_retry_turn(self):
+        first, waiting, terminal = [dataclasses.replace(self.pr, number=n) for n in (307, 306, 305)]
+        for pr in (first, waiting):
+            self.refused(gate._pr_risk_gate_card(REPO, pr), str(pr.number))
+        self._exhausted(REPO, terminal)
+        self.provider.fail_on.add(terminal.number)
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(4)])
+        selected = []
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}):
+            for tick in range(3):
+                fresh = dataclasses.replace(self.pr, number=400 + tick)
+                self.provider.prs = [first, waiting, terminal, fresh]
+                result = self.sweep()
+                self.assertEqual([], result.warnings)
+                card, = result.cards
+                selected.append(card.title)
+                result.settle(True)
+        self.assertEqual([gate._pr_risk_gate_card(REPO, dataclasses.replace(self.pr, number=n)).title
+                          for n in (307, 401, 306)], selected)
+        self.assertNotIn(f"{REPO}#305", gate._load_pr_risk_gate_seen())
+
+    def test_saturated_notice_probe_keeps_the_worker_turn_for_recovery(self):
+        terminal, waiting = [dataclasses.replace(self.pr, number=n) for n in (307, 306)]
+        self._exhausted(REPO, terminal)
+        self.refused(gate._pr_risk_gate_card(REPO, waiting))
+        self.provider.fail_on.add(terminal.number)
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        self.provider.prs = [terminal, waiting]
+        self.assertEqual([], self.sweep().cards)
+        self.conn.execute("UPDATE tasks SET status='done' WHERE id='4'")
+        selected = []
+        with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "2"}):
+            for tick in range(2):
+                self.provider.prs = [terminal, waiting, dataclasses.replace(self.pr, number=400 + tick)]
+                result = self.sweep()
+                card, = result.cards
+                selected.append(card.title)
+                result.settle(True)
+        self.assertIn(gate._pr_risk_gate_card(REPO, waiting).title, selected)
+
+    def test_deadline_spent_on_a_notice_cannot_starve_the_next_repo_on_a_full_board(self):
+        a, b = "acme/a", "acme/b"
+        slow, eligible = [dataclasses.replace(self.pr, number=n) for n in (307, 306)]
+        self._exhausted(a, slow)
+        self._exhausted(b, eligible)
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        clock = [0]
+        probes = []
+
+        def comments(repo, pr, *, require_open_head=False):
+            self.assertTrue(require_open_head)
+            probes.append(repo)
+            if repo == a:
+                clock[0] += gate.PR_RISK_GATE_RUN_LIMIT_S
+                raise forge.ForgeError("REPO_UNREACHABLE")
+            return []
+
+        with (
+            mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=[a, b]),
+            mock.patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(self.provider, "list_open_prs", side_effect=lambda r: [slow if r == a else eligible]),
+            mock.patch.object(self.provider, "list_comments", side_effect=comments),
+        ):
+            self.assertEqual(gate.SweepResult(), self.sweep(dry_run=True))
+            self.assertEqual(gate.SweepResult(), self.sweep())
+            result = self.sweep()
+            self.assertEqual([a, a, b], probes[:3])
+            self.assertEqual([], result.cards)
+            self.assertEqual(1, len(result.warnings))
+            self.assertIn(f"{b}#306", result.warnings[0])
+            self.assertEqual(gate.SweepResult(), self.sweep())
+        self.assertEqual({f"{b}#306"}, set(gate._load_pr_risk_gate_seen()))
+
+    def test_full_board_rotates_slow_notices_within_a_repo_without_a_worker_cursor(self):
+        slow, other = [dataclasses.replace(self.pr, number=n) for n in (307, 306)]
+        self._exhausted(REPO, slow)
+        self._exhausted(REPO, other)
+        self.provider.prs = [slow, other]
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        clock = [0]
+
+        def comments(repo, pr, *, require_open_head=False):
+            self.assertTrue(require_open_head)
+            if pr == slow:
+                clock[0] += gate.PR_RISK_GATE_RUN_LIMIT_S
+                raise forge.ForgeError("REPO_UNREACHABLE")
+            return []
+
+        with (
+            mock.patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(self.provider, "list_comments", side_effect=comments),
+        ):
+            self.assertEqual(gate.SweepResult(), self.sweep())
+            self.assertNotIn("review_turns", json.loads((self.home / gate.PR_RISK_GATE_STATE).read_text()))
+            result = self.sweep()
+            self.assertEqual(1, len(result.warnings))
+            self.assertIn("#306", result.warnings[0])
+            self.assertEqual([], result.cards)
+
+    def test_notice_only_positions_are_bounded_and_ignore_malformed_entries(self):
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        repos = ["acme/a", "acme/b", "acme/c"]
+        self.provider.prs = [dataclasses.replace(self.pr, number=n) for n in (307, 306, 305)]
+        for repo, pr in zip(repos, self.provider.prs):
+            self._exhausted(repo, pr)
+            self.provider.fail_on.add(pr.number)
+        state = self.home / gate.PR_RISK_GATE_STATE
+        state.parent.mkdir()
+        state.write_text(json.dumps({"notice_turns": [[repos[0], True], [repos[1], "bad"]]}))
+        with (
+            mock.patch.object(gate, "PR_RISK_GATE_MAX_TURNS", 2),
+            mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=repos),
+        ):
+            self.assertEqual(gate.SweepResult(), self.sweep())
+        saved = json.loads(state.read_text())
+        self.assertEqual([["acme/b", 306], ["acme/c", 305]], saved["notice_turns"])
+        self.assertNotIn("review_turns", saved)
+        self.assertNotIn("group_after", saved)
+        self.assertEqual({}, saved["cursors"])
+        self.assertFalse((self.home / gate.PR_RISK_GATE_RECORD).exists())
+
     def test_saturated_tick_does_not_revisit_a_settled_notice(self):
         self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
                               [(n,) for n in range(5)])

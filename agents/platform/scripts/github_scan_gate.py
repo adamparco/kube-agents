@@ -59,7 +59,7 @@ poller by disabling its roster entry. ``GITHUB_WATCHER_SWEEPS`` gives that back.
 """
 
 import base64
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from functools import cache
@@ -522,6 +522,10 @@ PR_RISK_GATE_MAX_SEEN_ENTRIES = 20_000
 # Keep at most one per managed repository, oldest first in the cursor file.
 PR_RISK_GATE_TURNS = "review_turns"
 PR_RISK_GATE_GROUP_AFTER = "group_after"
+# Only repos awaiting a final notice need one PR number each. The last
+# entry also gives the next notice-only walk its starting position.
+PR_RISK_GATE_NOTICE_TURNS = "notice_turns"
+PR_RISK_GATE_NOTICE_FIELDS = 2  # [repository, last PR number]
 PR_RISK_GATE_MAX_TURNS = PR_RISK_GATE_MAX_SEEN_ENTRIES
 PR_RISK_GATE_SEEN_TTL_SECONDS = 14 * 24 * 3600
 PR_RISK_GATE_RUN_LIMIT_S = 180.0
@@ -5465,15 +5469,15 @@ class _ReviewGroup(NamedTuple):
 
 
 def _load_pr_risk_gate_state() -> tuple[
-    dict[str, str], dict[str, str], dict[str, _PrReviewTurn], _ReviewGroup | None
+    dict[str, str], dict[str, str], dict[str, _PrReviewTurn], _ReviewGroup | None, OrderedDict[str, int]
 ]:
-    """Quota cursors, per-repo probes and the last group offered worker capacity."""
+    """Worker cursors and the independent positions of notice-only probes."""
     try:
         data = json.loads((hermes_home() / PR_RISK_GATE_STATE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}, {}, {}, None
+        return {}, {}, {}, None, OrderedDict()
     if not isinstance(data, dict):
-        return {}, {}, {}, None
+        return {}, {}, {}, None, OrderedDict()
     raw_cursors = data.get("cursors") if isinstance(data.get("cursors"), dict) else data
     cursors = {str(k): str(v) for k, v in raw_cursors.items() if isinstance(k, str) and isinstance(v, str)}
     raw_listing = data.get("listing_cursors") if isinstance(data.get("listing_cursors"), dict) else {}
@@ -5497,14 +5501,25 @@ def _load_pr_risk_gate_state() -> tuple[
         and isinstance(group[0], bool) and isinstance(group[1], str)
     ):
         after = _ReviewGroup(*group)
-    return cursors, listing_cursors, turns, after
+    notices = OrderedDict()
+    saved = data.get(PR_RISK_GATE_NOTICE_TURNS)
+    if isinstance(saved, list):
+        for row in saved[-PR_RISK_GATE_MAX_TURNS:]:
+            if (
+                isinstance(row, list) and len(row) == PR_RISK_GATE_NOTICE_FIELDS
+                and isinstance(row[0], str) and type(row[1]) is int and row[1] >= 0
+            ):
+                notices[row[0]] = row[1]
+    return cursors, listing_cursors, turns, after, notices
 
 
 def _save_pr_risk_gate_state(
     cursors: dict[str, str], listing_cursors: dict[str, str], turns: dict[str, _PrReviewTurn],
-    after: _ReviewGroup | None,
+    after: _ReviewGroup | None, notices: OrderedDict[str, int],
 ) -> None:
     payload: dict[str, object] = {"cursors": dict(cursors)}
+    if notices:
+        payload[PR_RISK_GATE_NOTICE_TURNS] = list(notices.items())[-PR_RISK_GATE_MAX_TURNS:]
     if after is not None:
         payload[PR_RISK_GATE_GROUP_AFTER] = after
     if turns:
@@ -5955,8 +5970,11 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
     discovered = {k: dict(v) for k, v in seen.items()}
     updated = {k: dict(v) for k, v in seen.items()}
     closed_keys: set[str] = set()
-    initial_cursors, initial_listing_cursors, initial_turns, initial_group = _load_pr_risk_gate_state()
+    (
+        initial_cursors, initial_listing_cursors, initial_turns, initial_group, initial_notices,
+    ) = _load_pr_risk_gate_state()
     group_after = initial_group
+    notice_turns = OrderedDict((r, n) for r, n in initial_notices.items() if r in notice_repos)
     managed = set(repos)
     prior_turns = {repo: turn for repo, turn in initial_turns.items() if repo in managed}
     # Apply turns in probe order after the board answers. Keep only the last
@@ -6014,9 +6032,21 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         viewer_key = forge.normalise_login(viewer)
         turn = prior_turns.get(repo, _PrReviewTurn())
         deferred, fresh = _pr_review_queues(repo, open_prs, window, turn)
+        notice_only = False
         while deferred or fresh:
-            if len(cards) >= window.slots and repo not in notice_repos:
-                break
+            if not notice_only and len(cards) >= window.slots:
+                if repo not in notice_repos:
+                    break
+                # This can happen midway through the repo. Reuse its listing,
+                # but never move either worker lane past a skipped candidate.
+                notice_only = True
+                fresh.clear()
+                deferred = [item for item in deferred if item[1] == PR_RISK_GATE_FINAL_REFUSAL]
+                if not deferred:
+                    break
+                after = notice_turns.get(repo)
+                if after:
+                    deferred.sort(key=lambda item: (item[0].number < after, item[0].number))
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             queue = fresh if not deferred or (fresh and turn.fresh_first) else deferred
@@ -6068,12 +6098,16 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
             # Even an inconclusive live view can spend the rest of the clock.
             # Advance its probe position, never its receipt. A final warning
             # takes a turn too, since it shares the tick's bound with cards.
-            filing = not (inconclusive or already_reviewed or exhausted)
-            after = pr.number if queue else 0
-            turn = turn.advance(bool(refusals), after)
-            move = (repo, bool(refusals), key if filing else None)
-            moves.pop(move, None)
-            moves[move] = after
+            if notice_only:
+                notice_turns[repo] = pr.number
+                notice_turns.move_to_end(repo)
+            else:
+                filing = not (inconclusive or already_reviewed or exhausted)
+                after = pr.number if queue else 0
+                turn = turn.advance(bool(refusals), after)
+                move = (repo, bool(refusals), key if filing else None)
+                moves.pop(move, None)
+                moves[move] = after
             if inconclusive:
                 continue  # No retry or final notice without checking for a review.
             entry = {PR_RISK_GATE_SHA: pr.head_sha, PR_RISK_GATE_TIMESTAMP: now}
@@ -6093,8 +6127,21 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
             updated[key] = entry
         return True
 
+    def _visits() -> Iterator[tuple[_ReviewGroup, str]]:
+        # A slow notice on a full board must not start every tick. Rotate
+        # unvisited notice repos separately, without another listing read.
+        remaining = notice_repos.copy()
+        if window.slots:
+            for group, repo in _interleave_by_quota(repos, listed_entries, cursors, listing_cursors, initial_group):
+                if len(cards) >= window.slots:
+                    break
+                remaining.discard(repo)
+                yield group, repo
+        for repo in _rotate_after(sorted(remaining), next(reversed(initial_notices), None)):
+            yield _ReviewGroup(repo not in listed_entries, _pr_quota_key(repo)), repo
+
     with job_ctx:
-        for group, repo in _interleave_by_quota(repos, listed_entries, cursors, listing_cursors, initial_group):
+        for group, repo in _visits():
             if len(cards) + len(warnings) >= budget or time.monotonic() >= deadline:
                 break
             qk = group.quota
@@ -6105,8 +6152,9 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
             worker_turn = len(cards) < window.slots
             if worker_turn:
                 group_after = group
-            elif repo not in notice_repos:
-                continue
+            else:
+                # Even viewer/list reads can consume the remaining time.
+                notice_turns[repo] = notice_turns.pop(repo, 0)
             if not group.direct:
                 entry = listed_entries[repo]
                 open_prs, open_numbers = _listing_entry_to_prs(entry)
@@ -6149,9 +6197,9 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
 
     if not dry_run and (
         cursors != initial_cursors or listing_cursors != initial_listing_cursors
-        or prior_turns != initial_turns or group_after != initial_group
+        or prior_turns != initial_turns or group_after != initial_group or notice_turns != initial_notices
     ):
-        _save_pr_risk_gate_state(cursors, listing_cursors, prior_turns, group_after)
+        _save_pr_risk_gate_state(cursors, listing_cursors, prior_turns, group_after, notice_turns)
 
     # Always persist newly discovered `already_reviewed` entries (and closed-PR prunes)
     # even when filing cards fails or is skipped.
@@ -6174,7 +6222,7 @@ def sweep_pr_risk_gate(dry_run: bool = False, *, provider: object | None = None)
         if confirmed != discovered:
             _save_pr_risk_gate_seen(confirmed, now=now, closed_keys=closed_keys)
         if turns != prior_turns:
-            _save_pr_risk_gate_state(cursors, listing_cursors, turns, group_after)
+            _save_pr_risk_gate_state(cursors, listing_cursors, turns, group_after, notice_turns)
 
     if not cards:
         _settle(False)  # The tick may have spent its time on probes alone.
