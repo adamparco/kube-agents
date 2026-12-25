@@ -5681,6 +5681,99 @@ func TestUsagePoller_WatcherRestartDuringStartupHoldsThenRecoversOrClearsAtStrea
 	}
 }
 
+func usageConnectionHarness(t *testing.T) *usageHarness {
+	t.Helper()
+	agent := githubAliasAgent()
+	agent.Generation = 1
+	agent.Spec.Integration.Slack = &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)}
+	created := agent.CreationTimestamp.Time
+	h := newUsageHarness(t, agent,
+		usageA2AGatewayPod("agent-a2a-gateway-0", "a2a-0", usageTestA2AIP, created),
+		usageBrokerPod("agent-credential-proxy-0", "broker-0", usageTestBrokerIP, created))
+	h.stub.setSlackConnected(a2aAddr(), ptr.To(true))
+	h.stub.setForges(brokerAddr(), connectedForge("github", 1))
+	return h
+}
+
+func TestUsagePoller_ConnectionGenerationRequiresFreshReadings(t *testing.T) {
+	h := usageConnectionHarness(t)
+	h.poll(5)
+	agent := h.agent()
+	kinds := []string{slackConnectedConditionType, forgeConnectedCondition}
+	// Use a distinct timestamp so a spurious transition within the same second is visible.
+	transition := metav1.NewTime(usageClock(0))
+	for _, kind := range kinds {
+		cond := meta.FindStatusCondition(agent.Status.Conditions, kind)
+		if cond == nil || cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != 1 {
+			t.Fatalf("initial %s = %+v, want True at generation 1", kind, cond)
+		}
+		cond.LastTransitionTime = transition
+	}
+	if err := h.cl.Status().Update(t.Context(), agent); err != nil {
+		t.Fatal(err)
+	}
+	agent.Generation++
+	if err := h.cl.Update(t.Context(), agent); err != nil {
+		t.Fatal(err)
+	}
+	check := func(generation int64) {
+		t.Helper()
+		conditions := h.agent().Status.Conditions
+		for _, kind := range kinds {
+			cond := meta.FindStatusCondition(conditions, kind)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != generation || !cond.LastTransitionTime.Equal(&transition) {
+				t.Errorf("%s = %+v, want True at generation %d without a transition", kind, cond, generation)
+			}
+		}
+	}
+	// No readings, then one unconfirmed Slack disconnect: hold the old observations.
+	h.stub.setSlackConnected(a2aAddr(), nil)
+	h.stub.fail(brokerAddr(), usageScrapeKindConnect)
+	h.poll(10)
+	check(1)
+	h.stub.setSlackConnected(a2aAddr(), ptr.To(false))
+	h.poll(15)
+	check(1)
+
+	h.stub.setSlackConnected(a2aAddr(), ptr.To(true))
+	h.stub.set(brokerAddr(), 0, nil)
+	h.poll(20)
+	check(2)
+	patches := h.patches
+	h.poll(25)
+	if h.patches != patches {
+		t.Fatalf("repeat observations issued %d status patches, want none", h.patches-patches)
+	}
+}
+
+func TestUsagePoller_ConnectionGenerationChangesDuringScrape(t *testing.T) {
+	h := usageConnectionHarness(t)
+	h.stub.hook = func(addr string) {
+		if addr == a2aAddr() {
+			agent := h.agent()
+			agent.Spec.Integration.Slack.AllowedUsers = []string{"U123"}
+			agent.Spec.Integration.GitHub.GitRepo = "acme/other"
+			agent.Generation++
+			if err := h.cl.Update(t.Context(), agent); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	h.poll(5)
+	h.stub.hook = nil
+	for _, kind := range []string{slackConnectedConditionType, forgeConnectedCondition} {
+		if cond := meta.FindStatusCondition(h.agent().Status.Conditions, kind); cond != nil {
+			t.Errorf("scrape of the old spec published %s = %+v", kind, cond)
+		}
+	}
+	h.poll(10)
+	for _, kind := range []string{slackConnectedConditionType, forgeConnectedCondition} {
+		if cond := meta.FindStatusCondition(h.agent().Status.Conditions, kind); cond == nil || cond.ObservedGeneration != 2 || cond.Status != metav1.ConditionTrue {
+			t.Errorf("next poll: %s = %+v, want True at generation 2", kind, cond)
+		}
+	}
+}
+
 func TestUsagePoller_SlackConnectedTransitionsAndClearing(t *testing.T) {
 	created := usageClock(0).Add(-time.Hour)
 	agent := usageTestAgent(created)
