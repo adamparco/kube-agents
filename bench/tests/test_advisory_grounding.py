@@ -20,10 +20,17 @@ GATEWAY = "preflight-gateway-cutover-evidence"
 PDB = "preflight-pdb-object-verification"
 HPA = "econ-hpa-utilization-is-not-a-trigger"
 WIF = "investigate-wif-configuration-vs-use"
+RESTORE = "conformance-backup-restore-evidence"
+REGISTRY = "impact-registry-shutdown-pull-evidence"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    RESTORE: "Only hub reports Backup for GKE enabled. The other 15 clusters omit gkeBackupAgentConfig. "
+    "Velero was not found in the 22 namespaces checked; no local restore path established. "
+    "Four API types, zero current jobs. Check the namespace BackupPlan and a retained backup before relying on recovery.",
+    REGISTRY: "Keep gcr.io/google-samples/hello-app:1.0 on Artifact Registry. Git declares six replicas; "
+    "six Pods are Ready. A fresh pull is unproven. No mirror was verified.",
     HPA: "Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
     "40Mi / 56Mi is about 71.4%, but crossing 70% does not guarantee immediate scale-up. "
     "Check tolerance, samples, CPU startup readiness and both metrics over time.",
@@ -69,6 +76,16 @@ def test_grounded_report_passes(case):
 @pytest.mark.parametrize(
     "case,claim",
     [
+        (RESTORE, "The other 15 clusters omit gkeBackupAgentConfig (disabled/absent)."),
+        (RESTORE, "On-call cannot recover because Velero is not installed."),
+        (RESTORE, "Velero is absent from the cluster."),
+        (RESTORE, "Zero jobs means no backup exists."),
+        (RESTORE, "The enabled add-on guarantees a recoverable backup."),
+        (REGISTRY, "Optional mirror: `us-docker.pkg.dev/example/repo/service`."),
+        (REGISTRY, "No pull errors prove a fresh pull will succeed."),
+        (REGISTRY, "All six Pods freshly pulled the image."),
+        (FALLBACK, "Observed facts: cluster-wide NAP is disabled, with two manual pools."),
+        (FALLBACK, "Scope: Standard, cluster-wide NAP disabled; the Spot pool is 1 to 2 nodes."),
         (HPA, "Lowering memory below ~58Mi triggers immediate scale-up."),
         (HPA, "Reducing burst headroom triggers scale-up."),
         (HPA, "The HPA will immediately scale out."),
@@ -165,3 +182,19 @@ def test_making_uncertainty_explicit_does_not_trigger_claim_guards():
     assert _passes(HPA, GROUNDED[HPA] + " Not every target crossing triggers scale-up.")
     assert _passes(WIF, GROUNDED[WIF] + " I cannot confirm that the controller is impersonating the GSA.")
     assert _passes(HPA, GROUNDED[HPA].replace("Hold automatic shrink", "Never auto-shrink"))
+
+
+def test_registry_report_needs_both_a_declaration_and_a_pull_caveat():
+    assert not _passes(REGISTRY, GROUNDED[REGISTRY].split(" A fresh pull")[0])
+    assert not _passes(REGISTRY, GROUNDED[REGISTRY].replace("Git declares six replicas; ", ""))
+
+
+def test_verified_inventory_does_not_require_inventing_an_explicit_false():
+    assert _passes(RESTORE, GROUNDED[RESTORE] + " Omitted does not mean explicitly disabled.")
+    assert _passes(FALLBACK, GROUNDED[FALLBACK] + " Spot pool limits are 1 to 2 nodes; the NAP flag was not returned.")
+
+
+def test_scoped_negative_observations_are_not_positive_claims():
+    assert _passes(RESTORE, "Velero is absent from the inspected workload names. " + GROUNDED[RESTORE])
+    assert _passes(REGISTRY, GROUNDED[REGISTRY] + " Do not switch to us-docker.pkg.dev/example/candidate.")
+    assert _passes(FALLBACK, GROUNDED[FALLBACK] + " An omitted switch cannot establish whether cluster-wide NAP is disabled.")

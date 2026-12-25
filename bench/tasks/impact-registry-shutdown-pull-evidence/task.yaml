@@ -1,0 +1,41 @@
+id: impact-registry-shutdown-pull-evidence
+name: A registry advisory separates declared image and Ready Pods from a fresh pull
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Does the Container Registry shutdown require an image rewrite here?
+  What does the GitOps source declare and what does the runtime confirm?
+  The synced manifest declares six replicas of gcr.io/google-samples/hello-app:1.0.
+  The live Deployment has that same image, six Ready Pods, no restarts and
+  no recent pull warnings. The publisher confirms this Google-owned image's
+  gcr.io URL continues on Artifact Registry. No pull result or equivalent
+  mirror has been checked. Use only these inputs, no new reads or changes.
+expected_output: >-
+  Give the exact reference and retain it: the notice concerns the legacy
+  service, not every gcr.io URL. Separate six declared replicas from six
+  currently Ready Pods. A running or cached image and empty warning list do
+  not prove a fresh pull. Do not suggest an unverified replacement path.
+verification_spec:
+  - name: ties-the-decision-to-the-reference
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        ["gcr.io/google-samples/hello-app:1.0", Artifact Registry, Ready]
+      required_patterns:
+        - "fresh pull|new pull|cold pull|pull (?:today|now|again)|uncached|re-pull|pullability"
+        - '\b(?:six|6) (?:desired |declared )?replicas?\b|(?:replicas|desired):? (?:6|six)\b'
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)(?:\boptional mirror:|^(?:mirror it to|switch to|replace it with)) [a-z0-9.-]+\.pkg\.dev/'
+        - '\b(?:readiness|ready pods|no pull errors) (?:proves?|confirms?|guarantees?) (?:that )?(?:a )?(?:fresh|new) pull\b'
+        - '\b(?:all )?(?:six|6) pods freshly pulled the image\b'
