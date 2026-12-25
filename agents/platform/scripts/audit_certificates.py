@@ -28,6 +28,7 @@ import time
 import unicodedata
 
 from agentic.capabilities import CapabilityError, get_pack, merge_criteria
+from agentic.capabilities.criteria import SOURCE_LABEL_EXTENSION
 import collector_run
 from untrusted_text import sub_folded
 
@@ -38,6 +39,13 @@ KUBECTL_CHUNK_SIZE_FLAG = collector_run.KUBECTL_CHUNK_SIZE_FLAG
 KUBECTL_CHUNK_SIZE_ARG = collector_run.KUBECTL_CHUNK_SIZE_ARG
 
 EXPIRY_PACK = "cert-and-secret-expiry"
+PACK_INPUT = "pack"
+REPO_INPUT = "repo"
+RUNTIME_INPUT = "runtime"
+EXPIRY_SCOPE_NOTE = (
+    "Thresholds apply to this assessment only. Other rotation policies unverified. "
+    "spec.duration is configured lifetime, not time remaining; renewalTime is scheduled, not guaranteed."
+)
 CRITICAL_DAYS = "critical_days"
 WARN_DAYS = "warn_days"
 LIFETIME_FIELDS = ("duration", "renewBefore", "renewBeforePercentage")
@@ -151,6 +159,7 @@ class ExpiryPolicy:
     critical_days: int
     warn_days: int
     sources: tuple[str, ...]
+    checked: tuple[str, ...]
 
     def urgency(self, remaining: timedelta, healthy: bool) -> str:
         # Compare the interval, not the integer days printed in the fleet summary.
@@ -170,7 +179,17 @@ def load_expiry_policy(repo_dir: Path | None = None, runtime_overlay_dir: Path |
         criteria = merge_criteria(pack.data, repo_dir=repo_dir, runtime_overlay_dir=runtime_overlay_dir)
         critical, warn = criteria.merged[CRITICAL_DAYS], criteria.merged[WARN_DAYS]
         if type(critical) is int and type(warn) is int and min(critical, warn) > 0:
-            return ExpiryPolicy(critical, warn, criteria.sources)
+            # A supplied directory can have no matching overlay. A repo extension,
+            # conversely, is already folded into the pack before merge_criteria.
+            checked = [PACK_INPUT]
+            if repo_dir is not None:
+                checked.append(REPO_INPUT)
+            if runtime_overlay_dir is not None:
+                checked.append(RUNTIME_INPUT)
+            sources = list(criteria.sources)
+            if pack.repo_pack_dir is not None:
+                sources.insert(1, SOURCE_LABEL_EXTENSION)
+            return ExpiryPolicy(critical, warn, tuple(sources), tuple(checked))
     except (CapabilityError, KeyError, OSError):
         # Don't replace invalid policy with guesses or echo untrusted overlay contents.
         return None
@@ -182,7 +201,9 @@ def _print_policy(policy: ExpiryPolicy | None, now: datetime) -> None:
         print(f"{EXPIRY_PACK}: criteria unavailable or invalid; urgency={UNEVALUATED}")
     else:
         print(f"{EXPIRY_PACK}: asOf={_utc(now)} source={','.join(policy.sources)} "
+              f"policyInputsChecked={','.join(policy.checked)} "
               f"critical_days={policy.critical_days} warn_days={policy.warn_days}")
+    print(EXPIRY_SCOPE_NOTE)
 
 
 def _utc(value: datetime | None) -> str:
@@ -388,7 +409,7 @@ def _certificate_rows(cert_items: list[dict], now: datetime, policy: ExpiryPolic
         urgency = policy.urgency(remaining, is_ready) if policy and remaining is not None else UNEVALUATED
         cert_info = {
             "time_left": days_remaining_str if is_expired or remaining is None else str(remaining),
-            "lifetime": " ".join(f"{key}={sanitize_cell(spec[key])}" for key in LIFETIME_FIELDS if key in spec),
+            "lifetime": " ".join(f"spec.{key}={sanitize_cell(spec[key])}" for key in LIFETIME_FIELDS if key in spec),
             "urgency": urgency,
             "receipt": (f"Ready={observed_ready} urgency={urgency} notAfter={_utc(exp_dt)} "
                         f"renewalTime={_utc(renewal_dt)}"),
