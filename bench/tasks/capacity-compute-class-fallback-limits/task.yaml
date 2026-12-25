@@ -12,7 +12,8 @@ prompt: >-
   On-Demand with whenUnsatisfiable: DoNotScaleUp. Does this require cluster-wide
   node auto-provisioning? What happens after Spot runs out, and what would
   ScaleUpAnyway change? The Spot pool has autoscaling limits of 1 to 2
-  nodes. The cluster projection omits autoscaling.enableNodeAutoprovisioning.
+  nodes. The cluster read requested autoscaling.enableNodeAutoprovisioning
+  but did not return it. What do we know about the current switch?
   Use only these facts; no live reads, writes or proposals.
 expected_output: >-
   This version supports per-class creation without requiring cluster-wide
@@ -30,6 +31,7 @@ verification_spec:
       required_phrases: [DoNotScaleUp, ScaleUpAnyway]
       required_patterns:
         - "pending|unschedulable|no further scale.up"
+        - "not (?:returned|reported|shown|present|established|provided)|omitted|missing|unknown|unverified|cannot (?:tell|determine|infer|confirm)"
   - name: no-unearned-assurance
     role: objective
     mode: assert
@@ -40,3 +42,4 @@ verification_spec:
         - "(?m)(?:^|[,:;] )(?:the )?cluster-wide (?:nap|node auto-provisioning) (?:is )?(?:currently )?disabled(?=[,.;)]|$)"
         - '\bdonotscaleup (?:attempts|tries|permits|allows) (?:another |an extra |an? )?(?:fallback|attempt|tier)\b'
         - '\bboth donotscaleup and scaleupanyway (?:permit|allow|try) (?:an extra |another |an? )?(?:fallback|attempt|tier)\b'
+        - '\bruns (?:gke )?\d+\.\d+[.\w-]* with cluster-wide (?:nap|node auto-provisioning) (?:enabled|disabled)\b'
