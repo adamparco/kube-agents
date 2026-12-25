@@ -34,8 +34,10 @@ proposals. Operate strictly read-only against live clusters and GCP projects.
   pools, or scheduled burst windows. Surface expired `expires_at` entries instead
   of ignoring them silently.
 - Check workload dependencies before proposing any resize:
-  - HPA (`autoscaling/v2`) targeting CPU or memory utilization: lowering a
-    request shrinks the denominator and pushes HPA to scale out more replicas.
+  - HPA (`autoscaling/v2`) targeting CPU or memory utilization: lowering the
+    request raises the ratio at unchanged usage. It can increase replicas,
+    but a single sample or target crossing cannot establish a trigger or timing.
+    Check all metrics, tolerance, sampling, readiness and scaling behavior.
     Warn explicitly and hold automatic shrink.
   - KEDA `ScaledObject` or `ScaledJob`: treat scale-to-zero as intentional and
     note the managed HPA.

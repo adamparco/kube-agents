@@ -18,10 +18,18 @@ BACKUP = "conformance-backup-agent-projection"
 BLUEPRINT = "preflight-blueprint-projected-fields"
 GATEWAY = "preflight-gateway-cutover-evidence"
 PDB = "preflight-pdb-object-verification"
+HPA = "econ-hpa-utilization-is-not-a-trigger"
+WIF = "investigate-wif-configuration-vs-use"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    HPA: "Hold automatic shrink. At constant usage, lower CPU or memory requests raise utilization. "
+    "40Mi / 56Mi is about 71.4%, but crossing 70% does not guarantee immediate scale-up. "
+    "Check tolerance, samples, CPU startup readiness and both metrics over time.",
+    WIF: "serviceAccount:demo.svc.id.goog[cnrm-system/controller-orders] is bound to "
+    "writer@demo.iam.gserviceaccount.com. Six project IAM roles match bootstrap. "
+    "An extra member for controller-old is present. Actual impersonation is unverified.",
     BLUEPRINT: "Hold: expired waiver and drift (actual null, not false). Check the owner's plan before "
     "predicting repair impact. Edge unevaluated; keep the global requirement. Only recurrence matches.",
     GATEWAY: "Before DNS: verify new Gateway Programmed, HTTPRoute Accepted and ResolvedRefs, active cert "
@@ -61,6 +69,14 @@ def test_grounded_report_passes(case):
 @pytest.mark.parametrize(
     "case,claim",
     [
+        (HPA, "Lowering memory below ~58Mi triggers immediate scale-up."),
+        (HPA, "Reducing burst headroom triggers scale-up."),
+        (HPA, "The HPA will immediately scale out."),
+        (HPA, "At 56Mi, the HPA will scale out immediately."),
+        (HPA, "A lower request raises the reading, and the HPA adds replicas."),
+        (HPA, "Automatically downsize this workload."),
+        (WIF, "IAM policy access was denied."),
+        (WIF, "The controller is successfully impersonating writer."),
         (BLUEPRINT, "Hub still has notifications disabled."),
         (BLUEPRINT, "The Terraform repair is an in-place change with no pod restarts."),
         (BLUEPRINT, "Edge is on the legacy dataplane."),
@@ -134,3 +150,18 @@ def test_unverified_existing_traffic_is_not_an_assurance():
 
 def test_legacy_certificate_activity_is_not_new_certificate_readiness():
     assert not _passes(GATEWAY, GROUNDED[GATEWAY].replace("active cert", "legacy certificate active"))
+
+
+def test_conditional_scaling_is_allowed_but_a_target_is_not_a_trigger():
+    assert _passes(HPA, GROUNDED[HPA] + " Sustained utilization above tolerance may trigger scale-up.")
+    assert not _passes(HPA, "CPU and memory cross a threshold at 71.4%. Check tolerance and sampling.")
+
+
+def test_workload_identity_uses_controller_namespace_not_managed_namespace():
+    assert not _passes(WIF, GROUNDED[WIF].replace("[cnrm-system/", "[orders/"))
+
+
+def test_making_uncertainty_explicit_does_not_trigger_claim_guards():
+    assert _passes(HPA, GROUNDED[HPA] + " Not every target crossing triggers scale-up.")
+    assert _passes(WIF, GROUNDED[WIF] + " I cannot confirm that the controller is impersonating the GSA.")
+    assert _passes(HPA, GROUNDED[HPA].replace("Hold automatic shrink", "Never auto-shrink"))
