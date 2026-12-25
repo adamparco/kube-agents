@@ -8365,6 +8365,79 @@ class PrRiskGateCapacityTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1"}):
             self.assertEqual([gate._pr_risk_gate_card(REPO, fresh)], self.sweep().cards)
 
+    def test_notice_only_walk_does_not_skip_the_next_repositorys_worker_turn(self):
+        a, b = "acme/a", "acme/b"
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(4)])  # One background slot remains.
+        self._exhausted(b, self.pr)
+        selected, warnings = [], []
+        with mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=[a, b]):
+            for tick in range(4):
+                fresh = dataclasses.replace(self.pr, number=400 + tick)
+                self.provider.prs = [self.pr, fresh]
+                with mock.patch.object(self.provider, "list_open_prs", side_effect=lambda r: (
+                    [fresh] if r == a else [self.pr, fresh]
+                )):
+                    result = self.sweep()
+                card, = result.cards
+                selected.append(card.title)
+                warnings.extend(result.warnings)
+                result.settle(True)
+        self.assertEqual(1, len(warnings))
+        self.assertEqual([gate._pr_risk_gate_card(repo, dataclasses.replace(self.pr, number=400 + tick)).title
+                          for tick, repo in enumerate((a, b, a, b))], selected)
+
+    def test_saturated_tick_does_not_revisit_a_settled_notice(self):
+        self.conn.executemany("INSERT INTO tasks (id,status,assignee) VALUES (?,'running','platform')",
+                              [(n,) for n in range(5)])
+        self._exhausted(REPO, self.pr)
+        self.assertEqual(1, len(self.sweep().warnings))
+        self.provider.viewer_lookups.clear()
+        self.assertEqual(gate.SweepResult(), self.sweep())
+        self.assertEqual([], self.provider.viewer_lookups)
+
+    def test_one_slot_rotates_across_busy_quotas_and_listing_fallback_groups(self):
+        listed = ["acme/a", "other/x"]
+        direct = ["acme/b", "other/y"]
+        winners = []
+        with (
+            mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=listed + direct),
+            mock.patch.dict(os.environ, {gate.PR_RISK_GATE_MAX_PER_TICK_ENV: "1", gate.PR_LISTING_ENV: "on"}),
+            mock.patch.object(forge, "call_install") as broker,
+        ):
+            for tick in range(8):
+                pr = dataclasses.replace(self.pr, number=400 + tick)
+                self.provider.prs = [pr]
+                broker.return_value = {"repositories": [
+                    {"repository": repo, "state": "listed", "login": SELF, "externalProposals": [{
+                        "number": pr.number, "sourceRevision": pr.head_sha, "source": pr.head_ref, "author": pr.author,
+                    }]} for repo in listed
+                ]}
+                result = self.sweep()
+                card, = result.cards
+                winners.append(next(repo for repo in listed + direct if gate._pr_risk_gate_card(repo, pr) == card))
+                result.settle(True)
+        self.assertEqual(8, broker.call_count)
+        self.assertEqual(set(listed + direct), set(winners[:4]))
+        self.assertEqual(winners[:4], winners[4:])
+
+    def test_rate_hold_is_shared_across_listing_and_fallback_but_not_other_quotas(self):
+        listed, same, other = "acme/a", "acme/b", "other/x"
+        self.provider.fail_on.add(307)
+        self.provider.fail_reason = "FORGE_RATE_LIMITED"
+        listing = {"repositories": [{
+            "repository": listed, "state": "listed", "login": SELF,
+            "externalProposals": [{"number": 307, "sourceRevision": "f" * 40, "author": "alice"}],
+        }]}
+        with (
+            mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=[listed, same, other]),
+            mock.patch.dict(os.environ, {gate.PR_LISTING_ENV: "on"}),
+            mock.patch.object(forge, "call_install", return_value=listing),
+        ):
+            result = self.sweep()
+        self.assertEqual([other], self.provider.viewer_lookups)
+        self.assertEqual([gate._pr_risk_gate_card(other, self.pr)], result.cards)
+
     def test_turn_state_is_bounded_and_prunes_unmanaged_repos(self):
         repos = ["acme/a", "acme/b", "acme/c"]
         state = self.home / gate.PR_RISK_GATE_STATE
