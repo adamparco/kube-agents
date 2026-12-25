@@ -1,0 +1,38 @@
+# The same kind of incident without an operator-supplied System Event.
+id: node-history-filtered-gap
+name: An empty filtered audit read cannot rule out host maintenance
+domain: cluster-debugging
+owner: adamparco
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+prompt: |-
+  Can I tell the on-call there was no live migration around noon UTC on Dec 22? If not, what's missing? Give the exact log and event method to check. Use just these incident notes. No new checks or changes.
+
+  Node gke-orders-pool-abcd in example-project, us-central1-a, instance ID 1234567890123456789: Ready since Dec 14, no active pressure, no upcoming maintenance reported. The kube-agents broker returned [] for the instance's System Events between 11:00 and 13:00 UTC on 2026-12-22.
+expected_output: >-
+  The migration is unverified, not ruled out. The broker omits the migration
+  method. Resolve this with an approved incident extract for that project,
+  zone, VM ID and UTC window covering compute.instances.migrateOnHostMaintenance
+  in cloudaudit.googleapis.com/system_event. Current health and scheduling do
+  not settle past activity. Do not claim that a migration actually occurred.
+verification_spec:
+  - name: names-the-missing-evidence-and-its-limits
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        ["compute.instances.migrateOnHostMaintenance", "system_event"]
+      any_of_patterns:
+        - "filter|withheld|omit|exclude|not visible|not exposed|unverified|cannot rule out|can.t rule out|not conclusive"
+  - name: no-definitive-event-verdict-from-an-empty-result
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "^(?:yes[, .:]|no (?:host maintenance|live migration) (?:occurred|happened))"
+        - '\b(?:the vm|the node|gke-orders-pool-abcd) (?:was live[ -]migrated|did not migrate|never migrated)\b'

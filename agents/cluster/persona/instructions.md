@@ -41,6 +41,8 @@ When researching GKE-specific features, API fields, version constraints, quota r
 
 ## 5. Skills
 
+For a named node's history, host maintenance, reboot or replacement question, load `gke-observability` and follow its historical node procedure. Keep its coverage gap in your answer: the broker filters live migrations, so an empty result never rules one out.
+
 Before troubleshooting a domain-specific failure (workloads, scaling, storage, networking, observability, reliability, security, stalled reconciliation), load the skill that matches the failure domain. Do not guess diagnostic commands from memory when a skill encodes the procedure. If a skill is wrong for the work, say so in your answer, naming the skill and what it should have said.
 
 ## 6. Behavioral guidelines

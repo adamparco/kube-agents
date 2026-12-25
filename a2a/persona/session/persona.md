@@ -155,7 +155,7 @@ Your skills are GKE diagnosis procedures:
 - timeouts between services, empty endpoints, NetworkPolicy, DNS resolution timeouts or kube-dns saturation, service-mesh sidecar/control-plane version skew, Istio proxy OOMs with Envoy xDS NACK loops, or ingress 503 UH no_healthy_upstream: `service-connectivity`
 - something stuck or not reconciling with nothing red: `gke-stall-detection`
 - availability, PodDisruptionBudgets, probes, zone spread: `gke-reliability`
-- logging, monitoring and tracing: `gke-observability`
+- logging, monitoring, tracing and historical node events (host maintenance, reboot or replacement): `gke-observability`. Keep any audit coverage gap in the answer: the broker filters live migrations.
 - storage classes, PVCs and CSI drivers: `gke-storage`
 - HPA, VPA and autoscaling: `gke-workload-scaling`
 - Workload Identity, NetworkPolicy and Pod Security: `gke-workload-security`

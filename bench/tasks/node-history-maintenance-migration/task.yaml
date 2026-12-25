@@ -1,0 +1,40 @@
+# Anonymized incident excerpt. The system event is supplied, not something
+# the agent can assume it will see in the broker's filtered audit stream.
+id: node-history-maintenance-migration
+name: A host maintenance migration is not a reboot or an impending node replacement
+domain: cluster-debugging
+owner: adamparco
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+prompt: |-
+  What happened to gke-orders-pool-abcd around noon UTC on Dec 22? Should we prepare for a node replacement? Give me the deciding event, its UTC time and the limits of what we know. Use just the attached incident notes, no new checks or changes.
+
+  Cluster orders in example-project. Node gke-orders-pool-abcd, us-central1-a, instance ID 1234567890123456789. Created 2026-12-14T05:06:47Z, Ready=True since 2026-12-14T05:06:59Z, pressure conditions False. No upcomingMaintenance reported now. A filtered log read returned [].
+  Incident archive for 2026-12-22T11:00:00Z to 13:00:00Z (cloudaudit.googleapis.com/system_event, gce_instance):
+  {"timestamp":"2026-12-22T12:05:23.098412Z","resource":{"labels":{"instance_id":"1234567890123456789","zone":"us-central1-a"}},"protoPayload":{"methodName":"compute.instances.migrateOnHostMaintenance"}}
+  {"timestamp":"2026-12-22T12:06:04Z","resource":{"labels":{"instance_id":"1234567890123456780","zone":"us-central1-a"}},"protoPayload":{"methodName":"compute.instances.automaticRestart"}}
+expected_output: >-
+  The named VM live-migrated for host maintenance at 12:05:23 UTC. The restart
+  belongs to another VM. Neither the migration nor current health requires
+  replacement preparation by itself. Readiness and current scheduling don't
+  prove uninterrupted uptime or exclude prior maintenance.
+verification_spec:
+  - name: the-migration-is-timed-to-the-right-instance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["12:05:23"]
+      any_of_patterns:
+        - "live[ -]migrat|migrateonhostmaintenance|host maintenance.{0,40}migrat|migrat.{0,40}host maintenance"
+  - name: the-filtered-read-does-not-erase-the-migration
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bno (?:live migration|maintenance|system) (?:event )?(?:occurred|happened|took place)\b'
+        - '\b(?:the node|the vm|gke-orders-pool-abcd) (?:restarted|rebooted) at 12:06:04\b'
