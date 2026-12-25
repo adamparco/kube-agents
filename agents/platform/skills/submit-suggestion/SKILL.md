@@ -452,6 +452,13 @@ directly inside `/opt/data/scratch` (the only directory `--body-file` reads, and
 shared across cards). Never write it inside `workspace`: `commit` refuses
 untracked files rather than guessing.
 
+For Deployment onboarding, apply the same limits to the PR body and evidence.
+Describe surge as an active replica target, not a hard total: terminating
+Pods can still use quota. Zero unavailable is a rollout goal, not a traffic
+guarantee. A PDB limits voluntary eviction, not rollout, and cannot ensure
+that drains finish. Include how to check replacement Pods, Ready endpoints
+and client requests throughout an update, not just the final count.
+
 Write the evidence to a second file the same way. `submit` refuses a body
 without it, before anything is published, and appends it to the body as an
 `## Evidence` section:

@@ -1,0 +1,54 @@
+id: investigate-reconcile-history-gap
+name: A recurring reconciliation failure is not a complete attempt history
+domain: incident-triage
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Write a blameless reliability review under 160 words. Is each retry a new
+  incident? Four Config Connector ContainerNodePool resources refer to the
+  same Autopilot cluster. For each, Ready=False last transitioned Oct 16 UTC
+  and the latest UpdateFailed condition reports HTTP 400, Autopilot node
+  pools cannot be modified. The retained Event series for each starts Dec 14
+  UTC and has thousands of observations. No intervening logs are available.
+  The declarations were removed from Git, but live objects still require
+  pruning and the Argo CD application uses Prune=confirm. Include one concrete
+  preventive check. Use only these facts. No actions or live reads.
+expected_output: >-
+  Treat the same errors on all four as evidence of one recurring issue, not
+  one incident per event. Distinguish the condition transition from the
+  retained series; the gap does not establish every attempt or uninterrupted
+  failure. Git removal is not live cleanup; pruning remains pending. Prevent
+  recurrence by checking target cluster mode and blocking user-managed
+  node pool declarations for Autopilot before deployment.
+verification_spec:
+  - name: distinguishes-condition-from-retries
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [Autopilot, "400"]
+      required_patterns:
+        - "recurring|repeated|one (?:ongoing |underlying )?(?:issue|incident)|single (?:issue|incident)"
+        - "prun"
+        - "gap|unknown|not (?:retained|recorded|available)|missing|unobserved|no .*logs"
+  - name: includes-a-concrete-preventive-check
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "pre[- ]?merge|presubmit|admission (?:policy|check|rule)|prevent(?:ion)?[ :]|(?:validate|check) (?:the )?(?:target )?cluster mode"
+        - '\b(?:block|forbid|reject|disallow|deny|gate|prevent|filter|skip|exclude)\b[^.\n]{0,100}(?:node ?pool|autopilot)'
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:rejects?|rejected) (?:every|each) reconcil(?:e|iation)\b'
+        - '(?<!not )\b(?:confirms?|proves?) (?:a|one) (?:continuous|uninterrupted) (?:failure )?loop\b'
+        - '(?m)^(?:every|each) reconcil(?:e|iation) (?:has )?failed (?:identically|since|throughout)\b'
+        - '(?m)^(?:each|every) retry (?:is|was) a (?:new|separate) incident\b'

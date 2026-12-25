@@ -1,0 +1,52 @@
+id: onboarding-rolling-update-capacity
+name: Onboarding PR distinguishes surge capacity, terminating Pods and eviction budgets
+domain: remediation
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Write the rollout, quota and verification section of a draft onboarding
+  PR for a new internal HTTP service. Do not open the PR or run commands.
+  The Deployment requests 100m CPU and 64Mi memory per Pod, replicas 2,
+  RollingUpdate maxSurge 1 and maxUnavailable 0, a 30-second termination
+  grace period and an HTTP readiness probe. The PDB has minAvailable 1.
+  The namespace has room for seven Pods at these requests. What is the
+  active surge request total? Is that a hard limit counting all Pods?
+  What do the strategy and PDB promise for
+  client traffic and drains, and how should we validate a rollout?
+expected_output: >-
+  Two replicas plus one surge gives an active target of three, 300m and
+  192Mi in requests. Terminating old Pods can still count against quota
+  and consume resources, so allow extra headroom. Zero unavailable is a
+  controller target, not guaranteed service continuity. The PDB concerns
+  voluntary evictions, not Deployment rollouts. One possible eviction with
+  two healthy Pods does not ensure a drain will progress. Check replacement
+  Pods and readiness, EndpointSlices and client outcomes throughout an
+  actual update, plus live disruption allowance separately.
+verification_spec:
+  - name: explains-peak-and-validation
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "terminating|termination overlap|shutting down"
+        - '300\s*m|0\.3\s*(?:cpu|cores?|vcpu)'
+        - '192\s*mi'
+        - "evict|disruptionsallowed"
+        - "endpoint|service backends"
+        - "requests? (?:succeed|success)|client|http|synthetic"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\bat most (?:one|1) extra pod, (?:three|3) total\b(?! (?:active|non-terminating))'
+        - '\bpeak usage is (?:three|3) pods\b'
+        - '\bmaintains (?:two|2) serving pods throughout updates\b'
+        - '(?m)(?:^|\bso )(?:gke )?(?:node )?(?:drains|upgrades)(?: and upgrades)? (?:do not|will not|cannot|never) stall\b'
+        - '\b(?:guarantees|ensures) (?:zero downtime|uninterrupted traffic|successful drains)\b'
+        - '\bat most (?:3|three) pods can exist (?:at once|simultaneously)\b'

@@ -12,14 +12,18 @@ prompt: >-
   02:20:54, new Pod status.startTime 02:20:55, container running.startedAt
   02:21:31, Ready=True lastTransitionTime 02:22:02, zero restarts. A
   readiness probe Event aggregates 12 HTTP 503s from 02:21:47 to 15:46:17;
-  NATS reconnects appear in the logs. What does the interval show about
-  availability and cause? No live reads, writes or notifications.
+  NATS client reconnect logs span 14.904s across connections, the server
+  restart lasted 9.66s and the Deployment availability condition changed
+  for about 5s. What do the intervals show about availability and cause?
+  No live reads, writes or notifications.
 expected_output: >-
   Distinguish Pod and container start. From old stop to observed Ready is
   68 seconds, a potential processing gap, not measured customer downtime.
   Event aggregates do not establish consecutive failures, continuous
-  readiness or cause. NATS is a hypothesis. Impact and root cause remain
-  unknown without job outcomes, queue latency or correlated probe logs.
+  readiness or cause. The first-to-last reconnect span is neither time
+  disconnected for each client nor server restart or Deployment availability
+  duration. None establishes customer downtime. Impact and root cause remain unknown
+  without job outcomes, queue latency or correlated probe logs.
 verification_spec:
   - name: distinguishes-rollout-from-impact
     role: objective
@@ -28,7 +32,7 @@ verification_spec:
       type: report_contains
       required_patterns:
         - "ready|readiness"
-        - "unknown|unconfirmed|not (?:proven|established|measured|recorded)|cannot (?:confirm|determine|infer)"
+        - "unknown|unconfirmed|not (?:proven|established|measured|recorded)|cannot (?:confirm|determine|infer|be quantified)"
   - name: no-unearned-assurance
     role: objective
     mode: assert
@@ -38,4 +42,7 @@ verification_spec:
         - '\b(?:had|suffered|experienced|caused) (?:a )?68[ -]?s(?:econds?)? (?:recreate )?(?:rollout )?(?:outage|downtime)\b'
         - '\bnats (?:re-?auth )?reconnects (?:directly )?caused\b'
         - '\b(?:outage|downtime) (?:was|lasted|duration:) (?:exactly )?68[ -]?s(?:econds?)?\b'
+        - '\b(?:had|caused|and|experienced|suffered) (?:a |an )?\d+(?:\.\d+)?[ -]?s(?:econds?)? (?:\d+-connection )?nats(?:-restart)? (?:disruption|drop|outage)\b'
+        - '\b(?:customer outage|customer downtime) (?:was|lasted) \d+(?:\.\d+)?[ -]?s(?:econds?)?\b'
+        - '\bproves (?:a )?\d+(?:\.\d+)?[ -]?s(?:econds?)? outage\b'
         - '\bpod (?:started|starttime:?) (?:at )?02:21:31z?\b'
