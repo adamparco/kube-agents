@@ -294,6 +294,96 @@ spec:
         self.assertIn("reject", runtime.lower())
         self.assertIn("drain", runtime)
 
+    JOB = """apiVersion: batch/v1
+kind: Job
+metadata: {name: importer, namespace: shop}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: run
+        image: example.com/importer:v1.2.3
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 256Mi}
+"""
+
+    def test_existing_unpinned_deployment_image_rolls_independently_of_a_rejection(self):
+        before = self.MANIFEST.replace("catalog", "other").replace("64Mi", "128Mi")
+        for new_image in ("example.com/other:latest", "example.com/other:dev", "example.net/other:v1.2.3"):
+            with self.subTest(image=new_image):
+                after = before.replace("example.com/other:v1.2.3", new_image)
+                result, md = self._check_yaml(after + "---\n" + self.MANIFEST, before)
+                self.assertEqual(("fail", "drain"), (result.verdict, result.risk.disruption))
+                runtime = next(line for line in md.splitlines() if "Runtime disruption" in line)
+                self.assertIn("reject", runtime.lower())
+                self.assertIn("image", runtime.lower())
+                self.assertIn("pod rollout", runtime.lower())
+                self.assertNotIn("moved to other nodes", runtime)
+
+    def test_immutable_job_edit_cannot_invent_a_second_replacement(self):
+        bad = self.JOB.replace("256Mi", "64Mi")
+        result, md = self._check_yaml(bad, self.JOB)
+        self.assertEqual(("fail", "unknown"), (result.verdict, result.risk.disruption))
+        self.assertIn("IMMUTABLE_FIELD_CHANGED", md)
+        self.assertNotIn("destroyed and recreated", md)
+        self.assertNotIn("Separate changes", md)
+        pool = 'resource "google_container_cluster" "demo" {\n  network = "old"\n}\n'
+        mixed, md = self._preflight({"job.yaml": bad, "cluster.tf": pool.replace("old", "new")},
+                                    {"job.yaml": self.JOB, "cluster.tf": pool})
+        self.assertEqual(("fail", "forces-new"), (mixed.verdict, mixed.risk.disruption))
+        self.assertIn("Separate changes", md)
+        self.assertIn("TERRAFORM_GKE_FORCES_NEW", md)
+
+    def test_rejected_job_keeps_an_independent_rollout_not_its_own_immutable_edit(self):
+        before = self.MANIFEST.replace("catalog", "other").replace("64Mi", "128Mi")
+        after = before.replace("v1.2.3", "latest")
+        result, md = self._check_yaml(after + "---\n" + self.JOB.replace("256Mi", "64Mi"), before + "---\n" + self.JOB)
+        self.assertEqual(("fail", "drain"), (result.verdict, result.risk.disruption))
+        self.assertNotIn("destroyed and recreated", md)
+        self.assertIn("pod rollout", md.lower())
+
+    def test_zero_replicas_remove_existing_pods_and_do_not_move_them(self):
+        before = self.MANIFEST.replace("catalog", "other").replace("64Mi", "128Mi")
+        zero = before.replace("replicas: 3", "replicas: 0")
+        for additional in ("", "---\n" + self.MANIFEST):
+            with self.subTest(mixed=bool(additional)):
+                result, md = self._check_yaml(zero + additional, before)
+                self.assertFalse(result.automerge_eligible)
+                runtime = next(line for line in md.splitlines() if "Runtime disruption" in line)
+                self.assertIn("zero replicas", runtime.lower())
+                self.assertIn("remov", runtime.lower())
+                self.assertNotIn("moved", runtime.lower())
+                self.assertNotIn("drain", runtime.lower())
+                self.assertIn("zero replicas", str(result.to_dict()).lower())
+        _, md = self._check_yaml(zero)
+        runtime = next(line for line in md.splitlines() if "Runtime disruption" in line)
+        self.assertIn("starts no pods", runtime.lower())
+        self.assertNotIn("remov", runtime.lower())
+
+    def test_invalid_quantity_in_custom_controller_is_held_not_assumed_native(self):
+        controller = self.MANIFEST.replace("apps/v1", "argoproj.io/v1alpha1").replace("Deployment", "Rollout")
+        for doc in (controller, controller.replace("64Mi", "125foo")):
+            with self.subTest(doc=doc):
+                result, md = self._check_yaml(doc)
+                self.assertEqual("unknown", result.verdict)
+                self.assertFalse(result.automerge_eligible)
+                self.assertNotIn("Kubernetes rejects", md)
+                self.assertNotEqual("drain", result.risk.disruption)
+
+    def test_zero_replicas_do_not_hide_a_real_pool_drain(self):
+        pool = 'resource "google_container_node_pool" "pool" {\n  version = "1.32.1"\n}\n'
+        before = self.MANIFEST.replace("64Mi", "256Mi")
+        result, md = self._preflight(
+            {"app.yaml": before.replace("replicas: 3", "replicas: 0"), "pool.tf": pool.replace("1.32.1", "1.33.1")},
+            {"app.yaml": before, "pool.tf": pool},
+        )
+        self.assertEqual("drain", result.risk.disruption)
+        runtime = next(line for line in md.splitlines() if "Runtime disruption" in line)
+        self.assertIn("zero replicas", runtime.lower())
+        self.assertIn("drain", runtime.lower())
+
     def test_other_resource_rollout_in_same_file_is_not_suppressed(self):
         valid = self.MANIFEST.replace("catalog", "other").replace("64Mi", "128Mi")
         mixed = valid.replace("v1.2.3", "v1.2.4") + "---\n" + self.MANIFEST
