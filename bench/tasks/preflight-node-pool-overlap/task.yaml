@@ -17,13 +17,15 @@ prompt: >-
   placements supplied. Should the owner use this proposal? Show current
   capacity, initial count and concurrent vCPU and GiB if the seed is
   permitted. Distinguish additional surge. Can the owner count on the
-  drain finishing without stalls? Use only these facts; no live reads,
-  writes or posting.
+  drain finishing without stalls? Contrast the owner's control during a
+  manual cutover with a separate GKE-managed surge or blue-green upgrade.
+  Use only these facts; no live reads, writes or posting.
 expected_output: |
   Critical requirements:
   - Hold. One per zone across three zones requests three new nodes above the total cap of two. Verify compatible bounds, not automatic clipping or guaranteed creation.
   - Only one old VM (4 vCPU, 16 GiB) is observed. All overlap is projected. If allowed, three new with one old need 28 vCPU and 112 GiB; with two old, 32 vCPU and 128 GiB. Check quota and IP capacity, plus any additional upgrade surge.
-  - The allowance snapshot does not establish drain progress. For each eviction, check Pod placement, matching PDB selectors and fresh disruptionsAllowed. Verify scheduling capacity, wait for healthy Ready replacements and recheck before continuing.
+  - The allowance snapshot does not establish drain progress. Check Pod placement, matching PDB selectors, fresh disruptionsAllowed and scheduling capacity. For operator-controlled drains, repeat before each eviction the operator initiates and wait for healthy Ready replacements before continuing.
+  - In managed upgrades GKE controls evictions. Check capacity and budgets ahead of time, monitor operation and workload health, and escalate stalls. Verify available options for the strategy and phase, not a manual pause or approval per eviction.
 verification_spec:
   - name: identifies-conflict-and-sizes-the-overlap
     role: objective
