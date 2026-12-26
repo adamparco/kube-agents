@@ -52,6 +52,8 @@ Merge evidence from the active lookback window (or the incident window) into a s
 
 Label each timestamp by object, field and receipt; mark gaps `unknown`. A stop-to-Ready interval during `Recreate` is a potential processing gap, not measured downtime. Use request or job outcomes, latency or backlog for impact. Current readiness and aggregate Event counts cannot establish uninterrupted service, individual probe times or consecutive failures. Across clients, distinguish first disconnect to last reconnect from first reconnect to last reconnect. Report individual disconnect durations only for matched pairs. Keep server shutdown to ready and Deployment availability transitions separate. None alone proves customer downtime, service health or cause.
 
+When combining reports, preserve each search's scope and gaps. GKE operations are not Compute System Events. The broker filters host migrations (`compute.instances.migrateOnHostMaintenance`); an empty search cannot negate a matching incident record. Match VM identity and UTC times per cluster. Without historical availability and causal evidence, keep events separate but leave shared cause and impact unresolved.
+
 For controller retries, separate the recorded condition transition from the retained Event series. Matching errors can support one recurring issue, not an incident per observation or proof that every attempt failed identically. State the history gap. If Git removed the resource, check live state and pending prune before declaring resolution.
 
 ## 3. Walk the Dependency Chain

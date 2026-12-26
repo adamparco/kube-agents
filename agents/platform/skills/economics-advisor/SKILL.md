@@ -53,6 +53,12 @@ proposals. Operate strictly read-only against live clusters and GCP projects.
 - Enforce Autopilot general-purpose CPU-to-memory ratio bounds (`1:1` to `1:6.5`
   GiB per vCPU) before quoting Autopilot savings. Adjust proposed requests into
   range and price the padded billed request with `agentic.fleet_query price --mode autopilot`.
+- Keep schedules, observed logs, ingested samples and charges separate.
+  Probe timing cannot identify callers or their share. A missing scrape job
+  or different endpoint cannot establish a zero or non-duplicated bill.
+- Hold CUD sizing and purchase recommendations without eligible hourly demand,
+  actual rates, billing-account coverage and sharing, and workload retention.
+  Project-level commitments and capacity minima alone justify a review only.
 - Separate modeled savings from verified savings. Always record pre-merge and
   proposed savings in `modeled_monthly_usd` and set `verified_monthly_usd` to
   `0.0`. Never merge them into one key and never report `verified_monthly_usd > 0`

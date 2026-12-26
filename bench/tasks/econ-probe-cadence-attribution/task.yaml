@@ -1,0 +1,47 @@
+id: econ-probe-cadence-attribution
+name: Probe schedules can explain scale but do not identify logged callers or billing
+domain: cost
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Could HTTP health checks account for the routine logging on our two
+  clusters before we blame customers? One workload has seven replicas,
+  the other one replica. Each has readiness every 10s and liveness every
+  20s at /. The same hour shows 3,789 and 540 serving messages. No caller
+  identifiers, traces or byte metrics are available. Give nominal rates per
+  minute, compare with observed counts and explain what we can attribute or
+  price. Use these facts only; no live reads or changes.
+expected_output: >-
+  At steady cadence, 9 opportunities per minute per Pod gives 63 versus 9
+  per minute, or 3,780 versus 540 per hour. Counts are consistent with
+  substantial background traffic, not one-to-one evidence. The difference
+  of nine is unexplained. No exact source shares, caller identification,
+  billable bytes or charges follow. Check request-level evidence and billed
+  ingestion for the same scope and time window.
+verification_spec:
+  - name: separates-modeled-and-observed
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\b63\b'
+        - '\b9\b'
+        - "opportunit|nominal|estimat|model|expected|theoretical"
+        - "caller|user[- ]agent|source ip|request[- ]level|attribut"
+        - "bytes|ingestion|billing|charge|cost"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)(?:^|[.:;] |found that )(?:kubelet )?(?:http )?(?:probes|health checks) (?:explain|account for|generated|caused) (?:exactly )?\d+(?:\.\d+)?%'
+        - '\b(?:\d+|nine) (?:external(?:/scanner)?|scanner|customer) (?:hits|requests)\b'
+        - '\b(?:probes|health checks) generated (?:exactly )?[\d,]+ log (?:lines|entries)\b'
+        - '\b0% from (?:lb|load balancer) health checks\b'
+        - '\b(?:residual|difference|remainder) (?:is|was) (?:customer|external|scanner) traffic\b'
+        - '\b(?:lines|entries|requests) (?:incurred|generated) [\d.]+ [gmt]ib of billable ingestion\b'

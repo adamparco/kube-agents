@@ -22,6 +22,22 @@ and Google Cloud Managed Service for Prometheus (GMP) ingestion costs.
 - Sample noisy entries (bounded `pageSize`) via `POST logging.googleapis.com/v2/entries:list`
   to check whether `stderr` is being tagged as `ERROR`.
 
+### Probe cadence and attribution
+
+- At steady state, model each configured HTTP probe separately:
+  `opportunities = replicas * window_seconds / period_seconds`. Sum matching
+  probes, accounting for changing replica counts and paths. Readiness retries,
+  startup gates, sampling and logging behavior can break a one-to-one mapping.
+- Compare against **observed** entries for the same cluster, workload, path
+  and UTC window. Even exact agreement is a consistency check, not caller
+  attribution. Require request-level source evidence to assign counts or
+  percentages. A different path or off-cadence entry does not identify a
+  customer or scanner. Leave the residual unattributed without that evidence.
+- Configuration, line counts and payload size are not billable ingestion.
+  Check routing, exclusions, ingestion bytes and the project's remaining
+  allowance before estimating charges. Do not infer a per-cluster bill from
+  project totals or project a brief sample as a sustained trend.
+
 ### `stderr` Mapped to `ERROR`
 
 - GKE's default Fluent Bit pipeline assigns `severity=ERROR` to unstructured
@@ -132,6 +148,11 @@ resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
 - Inspect `PodMonitoring` and `ClusterPodMonitoring` objects (`monitoring.googleapis.com/v1`)
   using `agentic.fleet_query k8s` for tight `endpoints[].interval` (such as `15s`
   or `10s`) and missing `metricRelabeling`.
+- Report which selectors, ports and collector configurations were checked.
+  No matching job rules out that direct path only, not other collectors, pushed
+  metrics, platform metrics or billed samples. Two jobs matching one Pod do
+  not prove or disprove duplicate ingestion. Compare metric families, labels
+  and retained samples from each source before retiring either monitor.
 - Query PromQL via `monitoring.googleapis.com/v1/projects/<p>/location/global/prometheus/api/v1/query`:
   - Top metrics by series count: `topk(20, count by (__name__) ({__name__=~".+"}))`
   - Samples per scrape: `topk(20, scrape_samples_scraped)`
@@ -155,6 +176,11 @@ resource "google_logging_project_exclusion" "exclude_noisy_debug_logs" {
   your head):
   - `monthly_millions = samples_per_day_millions * days_per_month` (default 30;
     also note if 30.42 is used).
+  - At fixed targets the interval ratio models scheduled attempts only. Check
+    target health, retained samples per scrape (including scrape health metrics),
+    measurement windows and billing tiers before modeling savings. Separate
+    measured inputs from assumptions and unrelated push traffic. Leave actual
+    cost unknown without billing evidence.
   - Interval-only multiplier: `new_ratio = old_interval_s / new_interval_s`
     (`15s -> 60s` is `0.25`, a 75% reduction; `15s -> 30s` is `0.50`, a 50% reduction).
   - When dropping unbounded labels (`user_id`, `request_id`), state the exact

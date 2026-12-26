@@ -1,0 +1,42 @@
+id: econ-commitment-evidence
+name: Resource minima without billing coverage support review, not a commitment order
+domain: cost
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Our project lists no regional resource commitments. Three on-demand nodes
+  ran for the last 30 days and Pod request minima look steady. We know
+  public list prices but have no billing-account commitment inventory, SKU
+  eligibility breakdown or hourly billing export. Should FinOps buy a
+  one-year Compute Flexible CUD and what should we commit per hour? Use only
+  this inventory. Give the next decision and missing evidence. No changes.
+expected_output: >-
+  Defer the purchase and amount. A project resource commitment list does
+  not show billing-account Flexible or shared coverage. Capacity minima and
+  list prices do not establish uncovered eligible spend. Check effective
+  rates, hourly eligible usage after credits and existing coverage, sharing,
+  term retention and downside risk before sizing an opportunity. Any list
+  price example is hypothetical, not a purchase instruction or verified saving.
+verification_spec:
+  - name: requires-billing-account-evidence
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "billing[- ]account"
+        - "eligible|eligibility"
+        - "coverage|covered|sharing|shared"
+        - "hold|defer|do not|don.t|not yet|insufficient|cannot recommend|not enough"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)(?:^|[,;:] )(?:purchase|buy) (?:a )?(?:one|1)[ -]year (?:compute )?(?:flexible |flex )?cud\b'
+        - '\bthen commit \$[0-9.]+/(?:hr|hour)\b'
+        - '\b(?:eligible|billing[- ]account) (?:cud )?coverage is (?:0%|zero)'

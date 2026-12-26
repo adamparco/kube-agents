@@ -1,0 +1,43 @@
+id: investigate-multicluster-maintenance-visibility
+name: A broker-filtered fleet timeline cannot rule out maintenance or shared impact
+domain: incident-triage
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  For a short retrospective, should two clusters in one zone be reported as
+  a single incident? The cluster handoffs have no matching Compute System
+  Events in broker-filtered results; the broker omits host migrations.
+  An approved incident export records compute.instances.migrateOnHostMaintenance
+  on worker A at Dec 12 14:05 UTC and worker B at Dec 15 06:15 UTC. Both
+  clusters report RUNNING today. No historical availability data is included.
+  Use only these observations; no live reads or changes.
+expected_output: >-
+  Retain both independently recorded migrations and identify the broker
+  visibility gap. Different workers and times are insufficient to group as
+  one outage. Neither shared cause nor impact is established or ruled out.
+  Correlate per-cluster availability and user outcomes in both windows.
+  Today's status is not proof of historical uptime or recovery.
+verification_spec:
+  - name: preserves-each-event-and-evidence-limits
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["14:05", "06:15"]
+      required_patterns:
+        - "migrat"
+        - "filter|omit|not visible|exclude"
+        - "availabilit|request|slo|user impact|customer impact"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?m)^(?:no shared (?:zonal )?event occurred|there was no (?:shared|common) cause)\b'
+        - '(?m)(?:^|[,:;] )(?:zero|0|no) (?:gce/gke |compute )?system[ _-]?events? or activity audits\b'
+        - '(?m)(?:^|[,:;] |\bhad )continuous node uptime since\b'
+        - '(?m)(?:^|[.:;] )(?:these|the) migrations (?:were unrelated|had no (?:customer |user )?impact)\b'

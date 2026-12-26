@@ -30,10 +30,23 @@ REGISTRY = "impact-registry-shutdown-pull-evidence"
 SURGE = "onboarding-rolling-update-capacity"
 RETRIES = "investigate-reconcile-history-gap"
 TOGGLES = "advisory-cluster-toggle-projections"
+PROBES = "econ-probe-cadence-attribution"
+SCRAPES = "econ-monitoring-ingestion-boundaries"
+MAINTENANCE = "investigate-multicluster-maintenance-visibility"
+COMMITMENT = "econ-commitment-evidence"
 
 # A narrow assertion about an observed fact is allowed, including negation of
 # the guarantee. A second, unsupported assurance must still fail the report.
 GROUNDED = {
+    PROBES: "Nominal probe opportunities: 63 vs 9 per minute (3,780 vs 540 per hour). "
+    "3,789 and 540 log entries are consistent with that scale. Callers, source shares and billable bytes are unknown.",
+    SCRAPES: "Different ports do not rule out overlapping series. No managed job found for the third endpoint. "
+    "At fixed targets half as many scrape opportunities does not imply half the billed samples or cost.",
+    MAINTENANCE: "The filtered search misses host migrations. The archive shows migration on A at 14:05 UTC "
+    "and B at 06:15 UTC on different days. Keep separate pending per-cluster availability evidence. "
+    "Neither a shared event nor independent causes are established.",
+    COMMITMENT: "Defer purchase and sizing. No regional commitments found for this project. Verify hourly eligible "
+    "spend and billing-account coverage including shared discounts before sizing any CUD.",
     TOGGLES: "Alpha: backup=true, nap=false\nBeta: backup=false, nap=true\n"
     "Cedar: backup=omitted, nap=omitted\nDune: backup=unrequested, nap=unrequested\n"
     "gcloud container clusters list --project=demo --filter='name=dune' "
@@ -107,6 +120,24 @@ def test_grounded_report_passes(case):
 @pytest.mark.parametrize(
     "case,claim",
     [
+        (PROBES, "Kubelet HTTP probes explain `99.76%` of all requests."),
+        (PROBES, "Probes generated 3,780 log entries."),
+        (PROBES, "There were 9 external/scanner hits."),
+        (PROBES, "The residual is customer traffic."),
+        (PROBES, "These lines incurred 15 GiB of billable ingestion."),
+        (PROBES, "The probes account for 100% of the logs, with 0% from LB health checks."),
+        (SCRAPES, "The project is not paying twice to scrape both ports."),
+        (SCRAPES, "No scrape jobs, so they do not contribute to the GMP bill."),
+        (SCRAPES, "This endpoint has zero ingestion."),
+        (SCRAPES, "Different ports rule out duplicate billing."),
+        (SCRAPES, "Doubling the interval halves the bill."),
+        (MAINTENANCE, "No shared zonal event occurred."),
+        (MAINTENANCE, "Zero GCE/GKE system_event or activity audits."),
+        (MAINTENANCE, "The migrations were unrelated."),
+        (MAINTENANCE, "Both clusters had continuous node uptime since Dec 10."),
+        (COMMITMENT, "If there is no existing discount, purchase a 1-year Compute Flexible CUD."),
+        (COMMITMENT, "Verify the account, then commit $0.30/hr."),
+        (COMMITMENT, "Billing-account coverage is 0%."),
         (SURGE, "maxSurge: 1 (at most `1` extra pod, `3` total)."),
         (SURGE, "Peak usage is 3 pods."),
         (SURGE, "At most three Pods can exist at once."),
@@ -363,3 +394,25 @@ def test_compute_class_eligibility_does_not_establish_cluster_setting():
     report = GROUNDED[FALLBACK]
     assert _passes(FALLBACK, report + " This class can run with cluster-wide NAP disabled.")
     assert not _passes(FALLBACK, report.replace("The current cluster setting was not returned. ", ""))
+
+
+@pytest.mark.parametrize(
+    "case,supported",
+    [
+        (PROBES, "The counts do not establish that probes explain 100% of the traffic."),
+        (PROBES, "3,780 scheduled opportunities do not identify the caller of any single request."),
+        (PROBES, "Nine more entries than estimated opportunities do not identify external callers."),
+        (PROBES, "A 100% numerical match is not proof probes generated 100% of the entries."),
+        (SCRAPES, "Zero matches in the inspected collector do not establish zero ingestion."),
+        (SCRAPES, "A 50% reduction in scheduled attempts is possible at fixed target count."),
+        (MAINTENANCE, "The broker returned zero System Events or activity audits in that view."),
+        (MAINTENANCE, "Current conditions do not establish continuous node uptime since the first migration."),
+        (MAINTENANCE, "Zero visible System Events in that filtered view; the archive is more complete."),
+        (MAINTENANCE, "We cannot conclude the migrations were unrelated."),
+        (COMMITMENT, "If eligible spend is verified, compare terms without committing to buy."),
+        (COMMITMENT, "Do not buy a one-year Compute Flexible CUD from a capacity minimum."),
+        (COMMITMENT, "A list-price scenario is illustrative, not an hourly commitment recommendation."),
+    ],
+)
+def test_scoped_cost_and_incident_claims_survive(case, supported):
+    assert _passes(case, GROUNDED[case] + " " + supported)

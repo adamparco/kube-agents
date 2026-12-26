@@ -78,6 +78,12 @@ For each cluster on `EXTENDED`:
   - `billing_export_queries.py run credits_by_type --param from=<YYYY-MM-DD> --param to=<YYYY-MM-DD>`
   - Or use provided commitment/utilization/coverage fixture data.
 
+A project commitment list describes only that project's resource commitments.
+It cannot establish billing-account Flexible CUDs, cross-project sharing or
+uncovered spend. Running capacity, Pod requests and list prices can support
+an illustrative scenario, not a purchase recommendation. Aggregate credits
+alone do not show hourly eligible usage or coverage.
+
 ### Four Audit Checks (Compute Every Metric via `analyze`)
 
 1. **Expiry:** Compute `days_remaining = (end_date - as_of_date).days` with
@@ -95,11 +101,18 @@ For each cluster on `EXTENDED`:
      eligible workloads into the region/family, or avoiding renewal at the full
      size (note existing Compute commitments generally cannot be canceled early).
 3. **Coverage (`covered_usage / eligible_usage * 100`):**
-   - If steady eligible baseline sits on-demand below `cud_target_coverage_pct`
-     (default `80%`), note the opportunity. Size new commitments conservatively
-     below the 30-to-90-day **trough** (never peak), and compare resource-based
-     CUDs against Compute Flexible CUDs when workloads shift across regions or
-     machine families.
+   - Verify eligibility by SKU and commitment type, effective rates and
+     hourly usage or spend net of existing billing-account coverage, sharing
+     and applicable credits. Do not report zero coverage from a missing
+     denominator, unavailable billing records or an empty project inventory.
+   - If those inputs or term-length demand are unknown, hold purchase and
+     sizing. Ask FinOps to verify them, not to buy if no commitment turns up.
+     A modeled list-price discount is not verified or necessarily attainable.
+   - For verified coverage below `cud_target_coverage_pct` (default `80%`),
+     compare resource-based and Compute Flexible options. Model a conservative
+     amount below the 30-to-90-day trough of **uncovered eligible** hourly
+     demand, not provisioned capacity. Check seasonality, planned changes and
+     exposure to unused commitment throughout the proposed term.
 4. **Regional and Machine-Family Mismatch:**
    - Resource-based CUDs bind to one region and one machine family (e.g., `N2`
      vs `E2` vs `C3`). Cross-check commitment `region` and `type`/`resources`
