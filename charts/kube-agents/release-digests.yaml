@@ -1,0 +1,10 @@
+# Unreleased QA profile image digests, verified from staging.
+appVersion: dev-agentic-73f69ab17
+images:
+  persona-tse: sha256:6c95f12e2fedd2e6c39fcd2621632b521e6d99a2a51442429f7d26aeb59d4cae
+  persona-cluster: sha256:b77ae583df53633454c129624edbf8ef55ee9b7831a16364c83ee03c53a55759
+  persona-fleet-audit: sha256:d479fec23ad4a71148dd288e937d9ff4a97dbcfa387cf6c39af39e01ca91f750
+  persona-helpers: sha256:91d8b85f804508de75935733508e7a66b5b4ec42d0486fdf47579cc01d1039d6
+  persona-helpers-cluster: sha256:c8e1b25f9ba97f3a7ecd0acdc7b7552e1688264280b9f1124cde5a986004d874
+  persona-project-planner: sha256:ec4d4011ea1b933858a177084ea1e4f1cc7ea8d7b026214d58b6fb41a64b1657
+  a2a-worker: sha256:1f683fa699538ef6e142363335445307cf7a19023a6b49d72164d2e043decb36
