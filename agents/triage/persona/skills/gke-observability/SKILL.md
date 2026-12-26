@@ -11,6 +11,24 @@ This skill provides workflows for ensuring your GKE cluster and workloads have a
 
 ## Workflows
 
+### Historical node events and replacement decisions
+
+Read supplied incident records first. Use the requested UTC window `[start, end)` with RFC3339 bounds ending in `Z`. For “around” a time, state the assumed hour either side. If live reads are allowed and needed, use these reads once unless the node history collector already made them:
+
+```bash
+kubectl get node <node> -o json
+```
+
+Check `spec.providerID` (`gce://project/zone/node`) against the target. Use the numeric `container.googleapis.com/instance_id` annotation as a string. If the node was created after the window began or identity is missing, request the historical VM mapping rather than guessing from the node name. Otherwise check the System Event stream, not just Kubernetes events, error logs or GKE operations:
+
+```bash
+gcloud logging read 'log_id("cloudaudit.googleapis.com/system_event") AND resource.type="gce_instance" AND resource.labels.instance_id="<instance_id>" AND resource.labels.zone="<zone>" AND timestamp>="<start_utc>" AND timestamp<"<end_utc>"' --project=<project> --limit=25 --format='json(timestamp,resource.labels.instance_id,resource.labels.zone,protoPayload.methodName,protoPayload.status.code)'
+```
+
+- Cite the exact UTC timestamp and successful method for the matching VM only. `compute.instances.migrateOnHostMaintenance` is live migration, not a reboot or replacement. Distinguish `terminateOnHostMaintenance`, `automaticRestart`, preemption and repair.
+- The broker filters the migration method. Even a successful empty read means no **visible** matches, not no maintenance. Report migration as unverified unless a matching record is available. A refusal, timeout, malformed result or 25 rows also limits coverage. Never retry a refused read. Request an approved incident System Event extract including the migration method for that project, zone, instance ID and window to resolve the gap.
+- Assess replacement separately from current Ready, pressure and repair signals. Migration alone does not require replacement. Node creation, Ready transition and a future maintenance plan (or none reported) do not establish uninterrupted uptime or rule out past maintenance.
+
 ### 1. Audit Cluster Observability
 
 Check if Cloud Logging and Cloud Monitoring are enabled on the cluster.

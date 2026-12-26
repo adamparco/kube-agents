@@ -21,6 +21,10 @@ Propose the new `spec.replicas` value as a patch to the Deployment.
 
 Automatically scale the number of pods based on observed CPU utilization, memory utilization, or custom metrics.
 
+For request-change questions, match `spec.scaleTargetRef`, metric type, targets and replica bounds to the workload. At constant usage a smaller CPU or memory request raises that metric's `Utilization`, not its absolute `AverageValue`. Model each metric; the largest recommendation normally governs, subject to limits and `spec.behavior`. Hold automatic cuts until both request and target are reviewed against historical peaks.
+
+`usage / target_fraction` is the request at target equality, not a scale-up trigger. Compare HPA `status.currentMetrics`, desired replicas and conditions with the observation window. A single sample cannot predict an immediate change: tolerance, missing samples, CPU startup readiness and reconciliation delay matter. Distinguish absent, uninspected and inaccessible dependencies.
+
 **Prerequisites:**
 
 - Metrics Server must be running (enabled by default on GKE).
@@ -68,7 +72,7 @@ Propose node-pool autoscaling with a minimum and maximum node count (Config Conn
 2. **Avoid Metric Conflicts:** Do not configure HPA and VPA to use the same metric (e.g., both CPU). This causes thrashing.
    - _Typical Pattern:_ HPA on CPU, VPA on Memory.
 3. **Pod Disruption Budgets (PDBs):** Define PDBs to ensure application availability during scaling events or node upgrades.
-4. **HPA Lag:** HPA has a stabilization window (default 5 mins) to prevent rapid fluctuation.
+4. **HPA Lag:** Check scale-up and scale-down separately. The usual five-minute stabilization applies to scale-down, not a fixed scale-up delay.
 5. **VPA "Auto" Mode Risks:** In "Auto" mode, VPA restarts pods to change resources. Ensure your application handles restarts gracefully (e.g., handles SIGTERM).
    - _Note:_ By default, VPA requires at least 2 replicas to perform evictions. In GKE 1.22+, you can override this by setting `minReplicas` in `PodUpdatePolicy`.
 
