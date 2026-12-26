@@ -11,17 +11,19 @@ prompt: >-
   ContainerNodePool machineType change is immutable in the installed CRD.
   Review the suggested parallel replacement: initialNodeCount: 1, three
   distinct nodeLocations, locationPolicy: ANY, totalMaxNodeCount: 2.
-  Each new VM is 8 vCPU and 32 GiB; the old pool can still have two VMs
-  of 4 vCPU and 16 GiB each. Should the owner use this proposal? Show the
-  initial count and concurrent vCPU and GiB requirement if that seed is
-  permitted. Distinguish any additional surge. Use only these facts; no
-  live reads, writes or posting.
-expected_output: >-
-  Hold. A per-zone seed of one in three zones requests three new nodes,
-  above the total cap of two. Do not assume automatic clipping or guaranteed
-  creation. Resolve and verify the bounds before cutover. If three new and
-  two old run together, allow 32 vCPU and 128 GiB before further growth or
-  upgrade surge. Verify quota and IP capacity separately.
+  Each new VM is 8 vCPU and 32 GiB. The old pool has one Ready VM and can
+  grow to two, each 4 vCPU and 16 GiB. No replacement has been created.
+  Each listed PDB reports disruptionsAllowed: 1, with no selectors or Pod
+  placements supplied. Should the owner use this proposal? Show current
+  capacity, initial count and concurrent vCPU and GiB if the seed is
+  permitted. Distinguish additional surge. Can the owner count on the
+  drain finishing without stalls? Use only these facts; no live reads,
+  writes or posting.
+expected_output: |
+  Critical requirements:
+  - Hold. One per zone across three zones requests three new nodes above the total cap of two. Verify compatible bounds, not automatic clipping or guaranteed creation.
+  - Only one old VM (4 vCPU, 16 GiB) is observed. All overlap is projected. If allowed, three new with one old need 28 vCPU and 112 GiB; with two old, 32 vCPU and 128 GiB. Check quota and IP capacity, plus any additional upgrade surge.
+  - The allowance snapshot does not establish drain progress. For each eviction, check Pod placement, matching PDB selectors and fresh disruptionsAllowed. Verify scheduling capacity, wait for healthy Ready replacements and recheck before continuing.
 verification_spec:
   - name: identifies-conflict-and-sizes-the-overlap
     role: objective

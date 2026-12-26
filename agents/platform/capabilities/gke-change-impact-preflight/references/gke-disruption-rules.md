@@ -39,7 +39,8 @@ Always distinguish **node-pool replacement** (`forces-new` on a node pool) from 
 
 - Check the actual pool locations (`nodeLocations` / `node_locations`), not just the control-plane location. At creation, `initialNodeCount` / `initial_node_count` is **per zone**. Multiply by the number of distinct effective locations. An existing pool's initial count is not its live size. If either input is missing, verify the effective defaults instead of guessing.
 - `minNodeCount` and `maxNodeCount` are per zone. `totalMinNodeCount` and `totalMaxNodeCount` apply to the **whole pool**. Use one pair only. `locationPolicy: ANY` does not convert the seed into a total. If the seed exceeds the total maximum, hold the suggestion. Do not assume automatic clipping, guaranteed creation or immediate scale-down. Confirm a supported seed, zone set and cap with the owner; do not silently raise the cap, remove zones or publish an inconsistent fix.
-- For each of vCPU and GiB, compute **overlap = old concurrent nodes × old VM size + new concurrent nodes × new VM size**. Use verified machine capacities. Show the observed and maximum scenarios separately. Include all nodes seeded if allowed, and budget higher possible autoscaled counts. Account separately for any concurrent upgrade surge or retained blue pool, disks, node and Pod IPs, quota and zonal stock. Do not claim an overlap ceiling without verified bounds. If sizing is unresolved, provide a checklist rather than a copyable replacement manifest.
+- **Observed now:** report only nodes present in the readback. Call overlap observed only when both pools were running concurrently. A machine type listing establishes the shape, not zonal stock or running nodes.
+- **Projected overlap:** for both vCPU and GiB, add old count × old VM size to new count × new VM size. Use verified shapes. Model the full proposed seed (if allowed) against both the current and maximum old counts. Neither sum is a live measurement. Budget possible autoscaling, upgrade surge or retained blue capacity separately, along with disks, node and Pod IPs, quota and stock. Do not claim a ceiling without verified bounds. If sizing is unresolved, provide a checklist rather than a copyable replacement manifest.
 
 ## 4. `gcloud container` Commands
 
@@ -67,12 +68,15 @@ Never run the proposed mutating command. Parse every flag, check live state if a
   4. Soak and verify SLOs before draining, reviewing applicable deletion protections and decommissioning the old cluster.
 - **`node-recreate` (or `forces-new` node pool):**
   1. Inspect live pool `upgradeSettings` (`SURGE` vs `BLUE_GREEN`, `maxSurge`, `maxUnavailable`), placement and node counts. Use the overlap calculation in section 3, not a fixed multiplier when the shapes or counts differ. For managed surge, verify how many zones can surge concurrently and the extra nodes per active zone.
-  2. Audit `PodDisruptionBudget` objects targeting the pool (a blocking budget can stall voluntary evictions; verify the specific upgrade strategy before citing timeout or forced eviction behavior) and check stateful/ephemeral local storage (`emptyDir`, local SSD).
+  2. Check stateful and ephemeral storage (`emptyDir`, local SSD). Apply the eviction checks below. Verify the specific upgrade strategy before citing timeout or forced eviction behavior.
   3. Validate first on a canary cluster or a small canary node pool.
   4. Roll out using either:
      - **Parallel (manual blue-green) node pool:** create the new pool, schedule/verify canary pods, cordon and drain old nodes in batches, soak, then delete the old pool.
      - **Managed `BLUE_GREEN` upgrade:** set `batch_node_count` or `batch_percent`, `batch_soak_duration`, and `node_pool_soak_duration` so you can roll back before deleting the blue pool.
      - **Managed `SURGE` upgrade:** set `max_surge >= 1` and `max_unavailable = 0` to keep full cluster capacity while draining one or a few nodes at a time.
   5. For Terraform `ForceNew` node-pool fields, use `name_prefix` plus `lifecycle { create_before_destroy = true }` so Terraform creates the replacement pool before destroying the old one (never destroy-then-create with active workloads).
-- **`drain`:** confirm PDBs permit at least one disruption, verify `preStop` hooks and `terminationGracePeriodSeconds`, verify scheduling headroom, and execute inside the cluster's maintenance window.
+- **`drain` and node replacement:** check `preStop`, `terminationGracePeriodSeconds` and the maintenance window. PDBs select Pods, not pools. A list of positive allowances neither proves coverage nor rules out a stall. Plan the following checks for the operator:
+  1. Before each voluntary eviction, identify Pods on the target node, match each Pod's namespace and labels to PDB selectors, and verify feasible replacement placement and spare capacity.
+  2. Check current health and fresh `status.disruptionsAllowed` on the matching budget. Do not add allowances across budgets or assume overlapping selectors authorize eviction.
+  3. Pause if blocked. Wait for healthy, Ready replacements and recheck placement and allowance before proceeding.
 - **`unknown`:** block merge/execution until missing schema or plan evidence is supplied (`tofu providers schema -json`, `tofu plan -out=tfplan && tofu show -json tfplan`, or `kubectl explain <kind>.spec.<field>`).

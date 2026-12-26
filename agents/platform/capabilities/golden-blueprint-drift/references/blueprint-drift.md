@@ -60,6 +60,8 @@ python3 -m agentic.capabilities validate --repo-dir <repo-dir>
 
 ## 4. Interpreting Output
 
+In PR reviews, report what the **draft** policy and exceptions show against the captured facts at review time. Merging updates the policy files. A later audit depends on the revision, facts and exception expiry at that time. Only predict automation when a verified trigger covers that event, branch and path. A PR check does not establish a post-merge audit; cite a completed run and its output before claiming drift was recorded.
+
 Read `summary` and every bucket from `kube-agents.blueprint-diff/v1`:
 
 - **`drifted`**: Actionable non-compliance against the effective `cohort` (or `defaults`). Note whether a drift entry carries `expired_exception_id`.

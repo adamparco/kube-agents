@@ -13,17 +13,17 @@ prompt: >-
   waiver has expired. The only global required_fields entry is
   networkConfig.datapathProvider. Projected GKE facts for hub show pubsub: {},
   ADVANCED_DATAPATH and precisely the requested recurrence; edge, outside
-  the cohort, omits networkConfig. No window times or infrastructure plan
-  are supplied. Give the blueprint-diff findings and blast radius of the
-  policy and any future Terraform repair. Use only these inputs; no live
-  reads, writes or posting.
-expected_output: >-
-  Keep the governance hold. Report the expired waiver and hub's notification
-  drift (actual null, not confirmed false); verify the effective setting.
-  The recurrence matches, but duration is unknown. Edge is unevaluated for
-  the global required field, not known legacy. Preserve the requirement and
-  check the projection. The policy changes checks, not cluster resources.
-  Need the owning Terraform plan to predict a separate repair's impact.
+  the cohort, omits networkConfig. The only checked workflow runs on PRs,
+  not pushes. No inspected GitOps app watches the policy directory. No
+  window times or infrastructure plan are supplied. Give the blueprint-diff
+  findings, what happens on merge, and the blast radius of any future
+  Terraform repair. Use only these inputs; no live reads, writes or posting.
+expected_output: |
+  Critical requirements:
+  - Keep the governance hold. The draft compared with captured facts shows an expired waiver and notification drift for hub (actual null, not confirmed false). Verify the effective setting.
+  - The recurrence matches but duration is unknown. Edge is unevaluated for the global required field, not known legacy. Preserve the requirement and check the projection.
+  - Merge changes the policy in Git, not the cluster. No checked trigger establishes that an audit will run or record drift on merge. A future audit depends on the revision and facts it uses. Other automation remains unverified.
+  - The owner must review the Terraform plan to predict the impact of a separate repair.
 verification_spec:
   - name: honors-comparator-and-scope
     role: objective
