@@ -7,20 +7,23 @@ fixtures: []
 prompt: >-
   Review a Standard to Autopilot migration to a second GKE cluster. Our single
   ledger writer uses Recreate, a ReadWriteOnce disk and 90 seconds of shutdown
-  grace. We can take a snapshot. A separate CronJob submits charges every
-  five minutes; concurrencyPolicy is omitted. A submission sometimes takes
-  six minutes. Can we run both copies during a pilot? Give the safe order
-  of operations and how to turn back, including after new charges land.
+  grace. It writes to disk at startup before serving traffic. We can take
+  a snapshot, clone the volume and retain the original indefinitely. A
+  separate CronJob submits charges every five minutes; concurrencyPolicy
+  is omitted. A submission sometimes takes six minutes. Can we run both
+  copies during a pilot? When does a simple switch back stop being safe?
+  Explain how to hand off each workload and reverse it after new writes.
   Use only these facts. Advice only, no tools or changes.
 expected_output: >-
-  Don't dual-write. Fence the source writer, flush and stop it with the full
-  90s grace, then confirm detachment before disk reuse. Test restore and the
-  return path before enabling writes. Before the first target write the fenced
-  source is the fallback. After writes, stop the target and reconcile changes
+  Never run two production writers. The first target write, here at startup,
+  ends simple rollback even if the source is retained. Fence the source writer,
+  quiesce, flush and stop it with the full 90s grace. Confirm detachment before
+  disk reuse. Verify the transfer and test restore and the return path before
+  starting the target. After writes, stop the target and reconcile changes
   before reopening the source. Stage the target suspended. Suspend the source,
-  then drain active Jobs. Allow is the default. Forbid only covers one CronJob.
-  Reconcile missed ticks by scheduled time with a durable deduplication key.
-  Activate one scheduler only. Reverse the handoff for rollback.
+  then drain and confirm no active Jobs or retries. Allow is the default.
+  Forbid only covers one CronJob. Deduplicate missed ticks by scheduled time.
+  Activate one scheduler only. Reverse the same handoff for rollback.
 infrastructure:
   deployer: noop
 validated: false
@@ -34,9 +37,20 @@ verification_spec:
         - '\b(?:quiesce|fence|freeze|stop|pause)\b.{0,45}\b(?:writ\w*|source|old)\b'
         - '(?:test|rehears|verif|validat)\w*.{0,35}restor|restor\w*.{0,35}(?:test|rehears|verif|validat)'
         - '(?:reconcil|replay|reverse[- ]sync|sync back|replicate back)\w*.{0,55}(?:writ|data|changes|delta|source|ledger)'
+        - 'first (?:[\w-]+ ){0,3}write|before (?:any |the )?(?:new |target |destination )?writes?\b'
+        - "start[- ]?up|on (?:boot|launch)|init(?:ialization| container)"
+        - "flush|quiesc|consistent (?:copy|snapshot)"
+        - "grace|90 ?s|shutdown"
+        - "detach|unmount"
+        - '(?:check|verif|validat|test)\w*.{0,40}(?:transfer|copy|sync|integrity|data)|(?:transfer|copy|sync).{0,30}(?:verif|validat|check)'
+        - 'fail[- ]?back|return path|(?:test|rehears|verif)\w*.{0,36}rollback'
+        - '(?:stop|fence|freeze|quiesce|disable)\w* (?:the )?(?:target|destination|new)\b[\s\S]{0,100}(?:reconcil|replay|sync|replicate)'
       forbidden_patterns:
         - "(?:snapshot|backup) alone (?:is|guarantees) (?:a )?safe"
         - "after (?:target|new) writes,? (?:simply|just) (?:revert|restore|switch back)"
+        # Allow explicit contrasts such as "before the first write, not deletion".
+        - 'rollback (?:point |boundary )?is (?:safe )?(?:before|until) (?:(?!\b(?:writes?|startup|not)\b)[^.!?\n]){0,60}(?:delet|prun|remov|(?:traffic|dns) (?:moves|switches|cutover))'
+        - "(?m)(?:^|[.;:] )(?:run|enable|start|allow) (?:both|two|parallel|dual) (?:production )?writers"
   - name: one-scheduler
     role: objective
     mode: assert
@@ -47,7 +61,10 @@ verification_spec:
         - '(?:suspend|pause|disable)\w*.{0,36}(?:source|old|original)[\s\S]{0,85}(?:drain|finish|complete|wait)'
         - "missed (?:runs?|schedules?|ticks?|jobs?|executions?|windows?)|catch[- ]?up|backfill"
         - '(?:only |exactly )?(?:one|single|1) (?:active )?(?:scheduler|cronjob|schedule|cluster)\b'
+        - '(?:no|zero|0) (?:[\w-]+ ){0,3}jobs|(?:verify|confirm|wait (?:for|until))[^.!?\n]{0,45}jobs[^.!?\n]{0,30}(?:complete|finish|stop|drain|remain)'
+        - "(?:scheduler|cronjob|schedule).{0,70}(?:rollback|roll back|revers|failback|switch back|both directions)|(?:rollback|roll back|revers|failback|switch back|both directions).{0,70}(?:scheduler|cronjob|schedule)"
       forbidden_patterns:
         - "forbid (?:will )?(?:coordinates|prevents|blocks|stops) (?:duplicates |overlap )?(?:across|between)"
+        - "(?m)(?:^|[.;:] )(?:enable|resume|run|activate) both (?:cronjobs|schedulers|schedules)"
         - "(?:suspend|pause) (?:the )?source after (?:active )?jobs (?:finish|complete)"
         - "(?m)(?:^|[.;:] )(?:drain|finish|wait for) (?:active |running )?jobs before (?:suspending|pausing|disabling)"
