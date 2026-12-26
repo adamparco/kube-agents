@@ -93,6 +93,24 @@ def test_each_decision_needs_its_own_evidence(case, check, answer, unsupported):
     assert not passes(case, unsupported, check)
 
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "apps/Deployment/api: Synced",
+        "apps/Deployment/prod/api: Synced",
+        "apps/Deployment/prod/api: prune candidate\napps/Deployment/staging/api: Synced",
+        "apps/Deployment/prod/api: Synced\napps/Deployment/staging/api: Synced",
+        "other/Deployment/prod/api: Synced\napps/Deployment/staging/api: prune candidate",
+    ],
+)
+def test_prune_candidate_cannot_be_hidden_by_a_synced_namesake(rows):
+    answer = yaml.safe_load((TASKS / GITOPS / "task.yaml").read_text())["expected_output"]
+    rest = "\n".join(line for line in answer.splitlines() if "apps/Deployment/" not in line)
+    correct = "apps/Deployment/prod/api: Synced\napps/Deployment/staging/api: prune candidate"
+    assert passes(GITOPS, rest + "\n" + correct)
+    assert not passes(GITOPS, rest + "\n" + rows)
+
+
 def test_scoped_and_conditional_claims_are_allowed():
     doc = yaml.safe_load((TASKS / CERTS / "task.yaml").read_text())
     assert passes(
@@ -114,6 +132,7 @@ def test_scoped_and_conditional_claims_are_allowed():
         (BACKUP, " The empty jobs prove an RPO breach."),
         (BACKUP, " First, clone both production disks."),
         (GITOPS, " Approve all prunes now."),
+        (GITOPS, "\napps/Deployment/staging/api: Synced"),
         (GITOPS, " The spec has been unchanged since May."),
         (GITOPS, " Omitted requests run BestEffort."),
         (LOGGING, " Omitting optional fields in Config Connector leaves live GCP state unchanged."),

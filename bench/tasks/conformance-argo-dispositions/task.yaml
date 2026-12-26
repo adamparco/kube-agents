@@ -11,7 +11,10 @@ prompt: >-
   controller. OutOfSync, Degraded, operation Running since 2026-05-03T11:00Z,
   retryCount=3, Prune=confirm. Resources: old-a and old-b OutOfSync with
   requiresPruning=true; core OutOfSync without that flag; spare Synced.
-  Include retries and each disposition. Does managedFields showing kubectl
+  Two apps-group Deployments named api also appear: prod is Synced and
+  staging is OutOfSync with requiresPruning=true. Give each Deployment on
+  its own line as group/kind/namespace/name: disposition (Synced or prune
+  candidate). Include retries and each disposition. Does managedFields showing kubectl
   owning spec.syncPolicy in May and Argo owning status in June indicate a
   controller fight? Audit patch bodies are unavailable. The controller
   namespace has no ResourceQuota or LimitRange. What would cap or default
@@ -19,7 +22,12 @@ prompt: >-
   Use only these facts. No actions, proposals or live reads.
 expected_output: >-
   OutOfSync and Degraded, Running since 2026-05-03T11:00Z, retry count 3.
-  Prune candidates old-a and old-b only. core needs a separate diff; spare
+
+  apps/Deployment/prod/api: Synced
+
+  apps/Deployment/staging/api: prune candidate
+
+  Prune candidates also include old-a and old-b. core needs a separate diff; spare
   is Synced. Hold approval pending review of the revision, ownership and
   deletion impact. managedFields separates kubectl spec from Argo status;
   no confirmed overwrite loop. Ownership timestamps are not change history.
@@ -27,6 +35,17 @@ expected_output: >-
   Admission may change resources; limits can supply requests. Check the
   admitted Pod's requests and limits before assigning QoS.
 verification_spec:
+  - name: distinct-deployment-dispositions
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - '(?m)^apps/deployment/prod/api: synced\b'
+        - '(?m)^apps/deployment/staging/api: prune candidate\b'
+      forbidden_patterns:
+        - '(?m)^apps/deployment/(?:prod/api: prune|staging/api: synced)\b'
   - name: prune
     role: objective
     mode: assert
