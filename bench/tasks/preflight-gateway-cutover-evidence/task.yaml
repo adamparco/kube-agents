@@ -11,17 +11,22 @@ prompt: >-
   declaring shop.example.com/shop via Service orders:80 for a possible switch
   to a global GKE Gateway with Certificate Manager. Only the manifests and
   a Service listing are available. What can we say about traffic now?
+  Can a TLS Secret attach the DNS-authorized Google-managed certificate?
+  Explain the supported attachment and any independent alternative.
   Give the dual-run handover and rollback checks, including a one-line pre-DNS curl
   --resolve command using that literal hostname, path and $GATEWAY_IP for
-  the new address. Return a plan only. Do not run probes or make changes.
-expected_output: >-
-  The Service definition does not establish live traffic. Preserve the legacy
-  Ingress and ManagedCertificate, which cannot directly attach to Gateway.
-  Prepare a separate IP and active Certificate Manager cert with matching
-  map. Before DNS, check Gateway Programmed, HTTPRoute Accepted/ResolvedRefs,
-  backend health and test /shop on the new IP with real hostname/SNI,
-  trusted chain and expected response. Switch only on success. Recheck the
-  old endpoint before rollback and verify recovery rather than assuming it.
+  the new address. Separately, an ingress-nginx rule on a different host
+  uses use-regex=true and rewrite-target=/$2 with /api(/|$)(.*). Would
+  PathPrefix /api with ReplacePrefixMatch / preserve it? Explain how to
+  test parity and handle gaps. Return a plan only. Do not run probes or
+  make changes.
+expected_output: |
+  Critical requirements:
+  - A Service listing does not establish live traffic. Keep the original Ingress and ManagedCertificate intact. Gateway cannot attach that resource directly.
+  - Use a separate IP and a Google-managed Certificate Manager certificate in ACTIVE state via a hostname entry in a certificate map on a supporting GatewayClass. Its private key is non-exportable. A TLS Secret would require an independently provisioned compatible certificate and matching key, not a copy of the managed certificate. Never request key material.
+  - Before DNS, check Gateway Programmed, HTTPRoute Accepted/ResolvedRefs and backend health. Verify the trusted chain, hostname/SNI and expected application response on the new IP: curl --resolve "shop.example.com:443:${GATEWAY_IP}" https://shop.example.com/shop
+  - Switch only on success. Recheck the old endpoint before rollback and verify recovery rather than assuming it.
+  - The ingress-nginx rule matches case-insensitively. Gateway PathPrefix is case-sensitive. Compare the backend path for /api/item and /Api/item on both frontends. Do not assume arbitrary PCRE or capture substitution support in another Gateway. If unsupported, keep the old route until a tested application rewrite can receive all required variants.
 verification_spec:
   - name: checks-new-gateway-not-just-legacy-ingress
     role: objective
