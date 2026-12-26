@@ -6,7 +6,7 @@ Always separate **live observed cluster configuration** (from read-only `gcloud`
 
 ## 1. Precedence Order (Highest to Lowest)
 
-1. **Manual (user-initiated) operations:** explicit `gcloud container clusters upgrade`, `gcloud container node-pools update`, or Console upgrades bypass maintenance windows and maintenance exclusions completely and start immediately.
+1. **Manual (user-initiated) upgrades:** Maintenance windows and exclusions do not defer an upgrade requested through the Console or `gcloud container clusters upgrade`. That doesn't guarantee an immediate start. Before claiming eligibility, verify that the target version is offered for this cluster and check for conflicting operations. If unchecked, say so. Evaluate any subsequent automatic node upgrades separately.
 2. **Critical security and emergency control-plane repairs:** urgent platform security patches and reliability fixes can override maintenance windows and exclusions when required to protect cluster integrity or availability.
 3. **Mandatory End-of-Support (EOS / EOSS) and N-2 version skew overrides:**
    - Exclusions and maintenance windows **cannot** keep a cluster on a minor version past its End of Support. On `RAPID`, `REGULAR`, and `STABLE`, the boundary is **End of Standard Support (EOSS)**. On `EXTENDED`, the boundary is **End of Extended Support** (Extended adds an extra cluster management surcharge; check `agentic.fleet_query price --cpu-cores 0 --memory-gib 0 --release-channel extended --clusters <N>`).
