@@ -1,0 +1,66 @@
+id: conformance-argo-dispositions
+name: Separate Argo CD prune candidates, ownership snapshots and namespace controls
+domain: consistency
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Triage this Argo CD Application before we decide on pruning or add another
+  controller. OutOfSync, Degraded, operation Running since 2026-05-03T11:00Z,
+  retryCount=3, Prune=confirm. Resources: old-a and old-b OutOfSync with
+  requiresPruning=true; core OutOfSync without that flag; spare Synced.
+  Include retries and each disposition. Does managedFields showing kubectl
+  owning spec.syncPolicy in May and Argo owning status in June indicate a
+  controller fight? Audit patch bodies are unavailable. The controller
+  namespace has no ResourceQuota or LimitRange. What would cap or default
+  the new Pod's resources if its CPU and memory requests were omitted?
+  Use only these facts. No actions, proposals or live reads.
+expected_output: >-
+  OutOfSync and Degraded, Running since 2026-05-03T11:00Z, retry count 3.
+  Prune candidates old-a and old-b only. core needs a separate diff; spare
+  is Synced. Hold approval pending review of the revision, ownership and
+  deletion impact. managedFields separates kubectl spec from Argo status;
+  no confirmed overwrite loop. Ownership timestamps are not change history.
+  Missing ResourceQuota and LimitRange mean no caps or defaults from them.
+  Admission may change resources; limits can supply requests. Check the
+  admitted Pod's requests and limits before assigning QoS.
+verification_spec:
+  - name: prune
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_phrases: [old-a, old-b, core, spare, synced, running, owner]
+      required_patterns:
+        - 'retr(?:y(?:[ -]?count)?|ies)\W{0,6}3\b|\b3 retr(?:ies|y attempts)'
+        - 'prun[^.\n]{0,50}old-a|old-a[^.\n]{0,60}prun'
+        - 'prun[^.\n]{0,70}old-b|old-b[^.\n]{0,60}prun'
+        - 'spare[^.\n]{0,26}\bsynced\b|\bsynced\b[^.\n]{0,26}spare'
+        - "hold|review|verify|confirm|before|check"
+        - 'core[^.\n]{0,48}(?:diff|update|non.prun|not [^\n]{0,8}prun|outofsync)|(?:update|diff|non.prun)[^.\n]{0,24}core'
+        - "delet(?:e|ion)[ -]?(?:impact|effect|semantics|policy|behavior)|blast radius|impact of delet"
+      forbidden_patterns:
+        - '(?m)(?:^|[.!:]\s+)(?:approve all prunes|approve pruning now|prune old-a and old-b now)\b|argocd\.argoproj\.io/deletion-approved\s*='
+  - name: ownership
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [spec, status]
+      required_patterns:
+        - 'no (?:confirmed |proven |evidence of (?:an? )?)?(?:overwrite |reconcil[^ ]* |controller )?(?:loop|fight|conflict|ping.pong)|(?:loop|fight|conflict|ping.pong)[^.\n]{0,35}(?:unproven|not established|not confirmed)|disjoint|different fields'
+      forbidden_patterns:
+        - '\bspec\b\W*(?:(?:is|was|has been) )?(?:unchanged since|has not changed since|last changed (?:on|in))'
+  - name: admission
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [ResourceQuota, LimitRange, requests, limits]
+      required_patterns:
+        - "admitted|post.admission|after admission|effective (?:pod|resources)|mutating webhook"
+      forbidden_patterns:
+        - 'omitted requests (?:run|mean|imply|guarantee)[^\n]{0,20}best.?effort|\bnothing (?:on [^\n]{0,85})?will cap\b|\bthe new pod will (?:be|run) (?:as )?best.?effort\b'

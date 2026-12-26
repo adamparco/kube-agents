@@ -37,6 +37,8 @@ Notes on GKE cluster JSON:
 - Missing `networkConfig.datapathProvider` is not proof of a legacy dataplane. Keep global `required_fields` results even for clusters that match no cohort. Check the projection and intended scope; do not drop a requirement just to clear `unevaluated` rows.
 - A matching maintenance recurrence establishes only that field. Verify start, end and recurrence over the relevant window before claiming specific hours or minimum-duration compliance.
 
+For a claimed cleanup, compare the stated goal, the fields actually declared at the inspected Git revision and the effective live settings. For logging, check `loggingService` and `loggingConfig.componentConfig.enableComponents`; report monitoring separately. If Git omits the fields but logging is still off, the intended result is not visible. Omission, comments and `Synced` or `Ready` do not explain why. Check the applied diff, field ownership and reconciliation history before assigning cause. Without a binding rule, report the discrepancy, not a policy violation.
+
 ## 3. Running `blueprint-diff`
 
 Write or confirm the JSON facts file (accepts a JSON list of cluster objects, a `{"clusters": [...]}` object, or a `{name: facts}` mapping), then run:

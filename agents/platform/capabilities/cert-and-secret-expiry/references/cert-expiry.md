@@ -117,6 +117,8 @@ python3 -m agentic.fleet_query k8s --resource mutatingwebhookconfigurations \
 
 ## 6. Thresholds and Classification
 
+Use the latest observed `status.revision` and `status.notAfter` for each Certificate, not a prior issue's deadline. Recompute the earliest confirmed expiry after renewal. Count expired, future-dated and unknown separately. Missing or invalid `notAfter` means expiry is unevaluated, even if `Ready=False` warrants a warning. `Issuing=True` can also mean renewal; check for a prior revision before describing initial issuance as pending. With unknown dates and zero confirmed expirations, say “none known expired.” A reference or a generic `DoesNotExist` reason alone does not prove the Issuer is missing.
+
 Evaluate the exact interval `days_remaining = (notAfter - now_utc)` without rounding or using `spec.duration`, against active criteria (`critical_days`, default `7`; `warn_days`, default `30`):
 
 | Condition                                                                                                        | Status        | Severity                                                                       |

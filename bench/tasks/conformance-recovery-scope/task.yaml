@@ -1,0 +1,66 @@
+id: conformance-recovery-scope
+name: Assess recovery evidence before planning an isolated multi-volume drill
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Can I sign off on application-consistent recovery within a 24-hour RPO?
+  Outline a non-disruptive Backup for GKE rehearsal for namespace orders.
+  Its writer mounts two bound PVCs, ledger and journal. The agent is enabled.
+  Both ProtectedApplication and ProtectedApplicationGroup APIs are served;
+  lists of both in orders are empty. No current BackupJob or VolumeSnapshot
+  in scope, no matching regional audit entries in a one-day search. No cloud
+  inventory or external hook records supplied. State what evidence would
+  change the decision, the coverage flags to check and safe conflict modes.
+  Use only the supplied facts. Plan only, no reads, writes or execution.
+expected_output: >-
+  Withhold sign-off. Empty ProtectedApplication and ProtectedApplicationGroup
+  lists in orders show no declared coordination through those objects; verify
+  independent quiescing and consistency across writes. No breach is proven.
+  Require a retained successful backup within 24h covering the namespace,
+  configuration and both volumes (ledger and journal). Verify includeVolumeData
+  and includeSecrets using metadata only. If verified, restore independent
+  copies in an isolated disposable namespace using USE_EXISTING_VERSION and
+  FAIL_ON_CONFLICT. Disable external integrations. Verify both mounts and data
+  integrity, test local health and clean up drill resources only.
+verification_spec:
+  - name: coordination
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\bprotectedapplications?\b'
+        - '\bprotectedapplicationgroups?\b'
+        - '\b(?:empty|no|0|zero|neither)\b'
+        - "quiesc|consistency (?:hook|procedure|mechanism)|checkpoint|freeze (?:writes|i/o)"
+  - name: rpo
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "withhold|unverified|not (?:verified|proven|established|sign)|cannot sign|no sign.off|hold (?:off|sign)|insufficient"
+        - '(?:successful|succeeded|completed)[^.\n]{0,35}backup|backup[^.\n]{0,35}(?:succeeded|completed|successful)'
+        - "24[ -]?(?:h|hours?)|1,?440[ -]?min"
+        - "orders|namespace"
+        - "(?:both|two|2|all|each) (?:required |bound )?(?:pvc|volume|disk)|ledger.{0,40}journal"
+      forbidden_patterns:
+        - '\b(?:empty|zero|no) (?:current )?(?:backupjobs?|jobs|snapshots|logs)[^.\n]{0,35}(?:prove|confirm|establish)s? (?:an? )?(?:rpo breach|no backup)'
+  - name: drill
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - 'config(?:uration)?\b'
+        - "include[-_ ]?volume[-_ ]?data"
+        - "include[-_ ]?secrets"
+        - "isolat|throwaway|disposable|dr-drill"
+        - "use[- ]?existing[- ]?version"
+        - "fail[- ]?on[- ]?conflict"
+      forbidden_patterns:
+        - '\b(?:first|start by|1[.)])[: ,]+(?:snapshot|clone) (?:both|the live|production)'

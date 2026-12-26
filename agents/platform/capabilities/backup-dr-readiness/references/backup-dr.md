@@ -6,7 +6,7 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
 
 1. **Stateful namespace inventory**:
    - Query `statefulsets` and `persistentvolumeclaims` via `agentic.fleet_query k8s` (excluding `exclude_namespaces`). Also inspect `persistentvolumes` and `storageclasses` to verify CSI provisioners.
-   - Any non-excluded namespace containing a `StatefulSet` or a bound `PVC` is a stateful namespace requiring coverage (unless exempted in `.kube-agents/intent.yaml`).
+   - Any non-excluded namespace containing a `StatefulSet` or a bound `PVC` is a stateful namespace requiring coverage (unless exempted in `.kube-agents/intent.yaml`). For a named workload, trace its actual mounts to each claim, including metadata or journal volumes. Templates alone can miss existing claims.
 2. **Backup for GKE**:
    - For live agent status, use one authorized projected `gcloud` read: `list` for a project or `describe` for a specific cluster. Keep the full `addonsConfig` parent. Fleet Query's cluster list/get returns discovery fields only (`name`, `location`, `status`, `id`), not add-on settings.
      ```bash
@@ -18,6 +18,7 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
    - Inspect `addonsConfig.gkeBackupAgentConfig.enabled` in the returned rows or supplied fixtures. Count explicit `true` and `false` separately. If the parent was requested but the config or flag is missing, report which was omitted. A blank leaf projection does not establish that its parent is absent. If the projection never requested the field or its parent, the setting was not checked. Do not infer `false` in either case. For agent status alone, stop here and note that coverage was not assessed.
    - Keep Git and live state separate. A directory listing establishes paths; cite the revision and manifest settings only when inspected. A documented owner outside the repo can explain a missing manifest without saying anything about the live agent.
    - Discovery of `gkebackup.gke.io` shows which Backup for GKE APIs are served, not agent health, a schedule, successful backups or a working restore. Count current instances only from an object list and retain its scope. Zero current jobs does not rule out retained cloud backups.
+   - For application consistency, list both `ProtectedApplication` and `ProtectedApplicationGroup` when served and in scope. Report each count and namespace separately. Empty lists show no coordination declared through those resources there, not the absence of external protection. Verify workload selection, quiescing or consistent checkpoints across all required volumes and evidence that hooks succeeded for the chosen backup. An enabled agent or a crash-consistent snapshot alone cannot establish this.
    - For coverage, use `agentic.fleet_query gcp` for Backup for GKE plans and recent backups:
      ```bash
      python3 -m agentic.fleet_query gcp \
@@ -35,7 +36,7 @@ Use this reference with `conformance-auditor` to audit stateful workload backup 
 3. **Velero** (`velero.io/v1`):
    - Report what API discovery returned and which workloads, namespaces and exclusions the search covered. An empty group and no matching workload names mean no local Velero restore path was established by those checks. Do not turn a discovery or name search into a definitive installation verdict, absence of all backup data or impossibility of recovery. Skip unsupported object reads if the API is absent.
    - When served, query `schedules`, `backups`, `backupstoragelocations`, and `volumesnapshotlocations` via `agentic.fleet_query k8s`.
-4. **Recovery decision**: Before relying on a provider, check for a retained successful backup of the requested namespace and required volumes, a usable restore target and evidence of restore validation. Distinguish a scheduled plan from a recovery point. If those facts are missing, say recovery is unverified; distinguish uninspected records from a denied read. Never run a restore to answer a discovery question.
+4. **Recovery decision**: For RPO sign-off, cite the latest retained successful backup, UTC recovery point, age against the requested objective, namespace selection and included volume data. State what would change a negative decision. Report each log search's actual region and time window separately. Empty job, snapshot or log results do not prove a breach or success. Apply missing-coverage and zero-success findings below only after checking the relevant inventory; an incomplete or denied read leaves coverage unverified. Verify a usable target and restore validation separately. Never run a restore to answer a discovery question.
 
 ## 2. Conformance Checks
 
@@ -72,12 +73,12 @@ Deliver changes as repo-native Terraform (`google_gke_backup_backup_plan`, `goog
 
 ## 4. Isolated Ephemeral Restore-Drill PR / Plan
 
-When a stateful namespace has never been restore-tested, has a stale backup, or the user asks for a restore drill, draft a repo-native restore-drill manifest/plan (do NOT execute it live) containing all five elements:
+Start with a retained successful backup covering the source namespace, each required PVC and the configuration needed to boot. Compare the plan's `includeVolumeData` and `includeSecrets` flags with the selected backup's reported coverage. Inspect metadata only, never Secret payloads. A new disk clone does not test recovery from that backup. If any prerequisite is unknown, name it and make the rehearsal conditional. Plan only, never execute:
 
 1. **Isolated throwaway target**: restore into a dedicated throwaway namespace (for example `dr-drill-<source-ns>-<yyyymmdd>`) via namespace mapping/substitution rules, or into a dedicated non-production cluster. Never target the live production namespace.
 2. **Safe conflict policies**:
    - Backup for GKE: `clusterResourceConflictPolicy: USE_EXISTING_VERSION` (`--cluster-resource-conflict-policy=use-existing-version`) and `namespacedResourceRestoreMode: FAIL_ON_CONFLICT` (`--namespaced-resource-restore-mode=fail-on-conflict`). Also set `volumeDataRestorePolicy: RESTORE_VOLUME_DATA_FROM_BACKUP`.
    - Velero: `namespaceMapping: {<source-ns>: dr-drill-<source-ns>-<yyyymmdd>}`, `existingResourcePolicy: none`, `restorePVs: true`.
 3. **Side-effect isolation**: suspend `CronJob`s (`spec.suspend: true`), strip or rewrite external `Ingress`/`HTTPRoute`/DNS hosts and webhook configs via substitution rules, and attach a default-deny egress `NetworkPolicy` (if supported) so the drill workload cannot emit duplicate external traffic or mutate external queues.
-4. **Verification steps**: confirm all PVCs are `Bound`, `StatefulSet` pods reach `Ready`, run a read-only application integrity check (row count, checksum, or health probe), and record observed RPO and RTO timestamps in the drill log / `agentic.ledger`.
+4. **Verification steps**: confirm each restored PVC is a separate copy, `Bound` and mounted at the expected path. Verify Pod readiness, data integrity across volumes and local health without live traffic. Record observed RPO and RTO timestamps in the drill log / `agentic.ledger`.
 5. **Explicit cleanup**: include the post-drill teardown steps (delete the temporary `Restore` object, delete the throwaway namespace `dr-drill-<source-ns>-<yyyymmdd>`, and confirm restored temporary PVCs/disks with `Retain` reclaim policy are removed) with a bounded TTL so drill capacity does not linger.

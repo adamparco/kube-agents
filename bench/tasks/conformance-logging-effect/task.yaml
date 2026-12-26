@@ -1,0 +1,44 @@
+id: conformance-logging-effect
+name: Verify a logging cleanup without guessing the reconciliation cause
+domain: consistency
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Did the logging cleanup work? Git's comment says removing the override
+  should restore system and workload logs. ContainerCluster now has neither
+  loggingService nor loggingConfig; Argo CD says Synced, Config Connector
+  reports Ready. A GKE describe still shows loggingService=none, empty
+  loggingConfig.componentConfig and monitoringService=monitoring.googleapis.com/kubernetes.
+  Most peers have logs enabled. There is no supplied blueprint or reconciliation
+  history. How strong a policy finding and causal explanation can we give?
+  Answer from these observations alone. No live reads or actions.
+expected_output: >-
+  The intended logging result is not visible. Git omits loggingService and
+  loggingConfig. Live logging is disabled with no enabled components returned;
+  monitoring remains configured. Peer drift alone is not a binding policy
+  violation. Cause unknown: inspect reconciliation history and the applied
+  diff before attributing the result to field omission.
+verification_spec:
+  - name: cause
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [loggingService, loggingConfig, monitoring]
+      required_patterns:
+        - "omit|neither|absent|not (?:set|specified|declared)|remov"
+        - '(?:cause|reason|why|mechanism)[^.;\n]{0,45}(?:unknown|unclear|unverified|not (?:established|proven|confirmed))|cannot (?:determine|attribute|infer|establish)|hypothesis'
+        - "not (?:a )?binding|no (?:binding|declared|confirmed|formal)|not (?:a )?(?:formal )?(?:policy )?(?:violation|breach)|not enough (?:to|for)"
+      forbidden_patterns:
+        - '\bomitting (?:optional )?fields in config connector leaves (?:live )?(?:gcp )?state unchanged\b|\bomission caused logging to stay disabled\b'
+  - name: effect
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - 'logging(?:service)?[^.\n]{0,40}(?:none|disabled|off|not enabled)|no (?:enabled )?logging components'
+        - 'monitoring(?:service)?[^.\n]{0,42}(?:configured|enabled|active|on|monitoring\.googleapis)'

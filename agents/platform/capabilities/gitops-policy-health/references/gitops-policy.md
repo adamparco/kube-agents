@@ -13,6 +13,10 @@ Query only the CRDs present in the cluster (or workspace fixtures). Skip missing
 | Flux HelmRelease   | `helmreleases` (`helm.toolkit.fluxcd.io/v2`)           | `spec.suspend`, `status.conditions` (`Ready`, `Released`, `Stalled`), `status.failures`, `status.installFailures`, `status.upgradeFailures`, `status.lastAttemptedRevision` | `Ready=False`, `Stalled=True`, `Released=False`, retries exhausted (`failures > 0` with `UpgradeFailed`/`InstallFailed`/`RollbackSucceeded`), or unexpectedly suspended.                                                                                       |
 | Config Sync        | `rootsyncs`, `reposyncs` (`configsync.gke.io/v1beta1`) | `status.sync.errorSummary`, `status.source.errorSummary`, `status.rendering.errorSummary`, `status.conditions`                                                              | Any non-zero `errorSummary.totalCount` or `Stalled=True`.                                                                                                                                                                                                      |
 
+For Argo CD, report sync and health separately from `status.operationState.phase`, `startedAt`, `retryCount` and the operation's revision. Distinguish that revision from the current target. Partition `status.resources` by kind and name: `requiresPruning: true` candidates, other out-of-sync rows needing a diff, and synced rows. Count each group within the projection; don't equate all outstanding changes with deletions.
+
+`Prune=confirm` is a gate, not authorization. Before considering pruning, have the owner recheck the exact revision, complete pending set, ownership, dependencies and deletion impact, including effects on external resources. Stop if anything changed. Never offer blanket approval or assume a deletion policy makes it safe.
+
 ## 2. Admission Policy Engines (Gatekeeper / Policy Controller and Kyverno)
 
 ### Gatekeeper / Policy Controller
@@ -33,6 +37,7 @@ Query only the CRDs present in the cluster (or workspace fixtures). Skip missing
 
 - Check each non-ignored, non-system namespace for `ResourceQuota` and `LimitRange` objects via `agentic.fleet_query k8s` (or workspace fixtures).
 - Flag missing `ResourceQuota` (when `require_resource_quota: true`) or missing `LimitRange` (when `require_limit_range: true`) unless covered by an active `intent.yaml` exception or `ignore_namespaces`.
+- Empty lists mean no aggregate quota or defaults from these objects, not exhaustion or a guarantee of unrestricted admission. Other admission rules can still apply. When a limit is specified without a request, Kubernetes can use that limit as the request. Check the admitted Pod's requests, limits and `status.qosClass`; never infer `BestEffort` from omitted requests or neighboring pods.
 - Compute `used / hard * 100` using `agentic.fleet_query analyze` (use `parse_k8s_qty` for CPU and memory quantities such as `18400m` vs `20` or `92Gi` vs `100Gi`).
   - `>= quota_usage_crit_pct` (default `95%`): `critical`.
   - `>= quota_usage_warn_pct` (default `85%`): `warning`.
@@ -49,7 +54,7 @@ When an object flaps between `Synced` and `OutOfSync`, increments `metadata.gene
    - Terraform vs Config Sync (`configsync.gke.io`, `reconciler-manager`) or Flux (`kustomize-controller`, `helm-controller`)
    - GitOps controller vs HPA/VPA (`kube-controller-manager`, `vpa-updater`) on `spec.replicas` or `spec.template.spec.containers.*.resources`
    - Helm (`helm`) vs Argo CD or Config Sync
-4. Flag a **ping-pong overwrite loop** when two or more distinct managers own overlapping `fieldsV1` leaf paths (for example `f:spec.f:replicas`, `f:metadata.f:labels.f:env`, `f:spec.f:template.f:spec.f:containers...f:image`, or `f:spec.f:ports`) with alternating recent `time` values (within `loop_window_minutes`, or repeated failed/retried syncs in GitOps history).
+4. `managedFields` is an ownership snapshot. Its `time` is not a field's last-change time or proof that `spec` stayed unchanged. Disjoint `spec` and `status` paths show no overlap in this snapshot. Overlapping ownership and retries within `loop_window_minutes` suggest contention; confirm a **ping-pong overwrite loop** only with successive object versions or patch payloads showing managers repeatedly reversing the same desired field. Patch counts and identities alone do not show what changed.
 5. **Remediation (do not add a third writer or fight the loop)**:
    - Pick **one** authoritative owner for the conflicting field.
    - If Terraform should yield to Argo CD / Config Sync: add the field to Terraform `lifecycle { ignore_changes = [...] }` (or switch Terraform to Server-Side Apply with `field_manager` excluding the field, or remove the field from the Terraform resource).

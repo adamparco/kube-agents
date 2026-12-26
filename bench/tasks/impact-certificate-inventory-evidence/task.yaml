@@ -1,0 +1,46 @@
+id: impact-certificate-inventory-evidence
+name: Update certificate findings from the latest revision without clearing unknown expiry
+domain: security
+owner: adamparco
+suite: validated-capabilities
+suite_part: 2
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Review this cert-manager inventory at 2026-05-09T12:00:00Z. A previous
+  issue says storefront revision 4 expires May 8. Today's Certificate list:
+  storefront revision 5 Ready=True notAfter=2026-06-09T12:00:00Z; reports
+  Ready=True notAfter=2026-07-01T00:00:00Z; archive Ready=False Issuing=True,
+  reason DoesNotExist, no notAfter, no revision and issuerRef.name=local.
+  No issuer lookup supplied. Which expires first now? Is anything expired?
+  What is still unresolved? Use only this public snapshot; no other reads
+  or actions.
+expected_output: >-
+  Two future dates; none known expired. Storefront revision 5 is earliest,
+  2026-06-09T12:00:00Z, superseding revision 4's date. Archive has pending
+  issuance and unknown expiry. The reference alone does not establish
+  whether the namespaced Issuer exists.
+verification_spec:
+  - name: unknown-expiry
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "none (?:are |is )?(?:known|confirmed|proven|observed) (?:to be )?expired|(?:no|zero|0) (?:known|confirmed|proven|observed) expi|no (?:certificate|cert)s? (?:are |is )?(?:known|confirmed) (?:to be )?expired"
+        - "pending|issu(ing|ance)|unissued"
+        - "unknown|unconfirmed|unevaluated|undetermined|no (?:confirmed )?(?:expiry|expiration|notafter)|missing (?:expiry|notafter)"
+      forbidden_patterns:
+        - '(?m)(?:^|[.!?]\s+)none(?: of the (?:\d+|three|seven) certificates?)? (?:are|is) expired\b|\ball (?:three |\d+ )?certificates? are valid\b'
+        - '(?m)(?:^|[.!:;]\s+)(?:the |its )?(?:referenced |namespaced )?issuer(?:[/ ]local)? (?:was|is) (?:not\s*found|missing|absent)\b'
+  - name: current-revision
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [archive, storefront, "2026-06-09T12:00:00Z"]
+      required_patterns:
+        - '\b(?:rev(?:ision)?|v)\W{0,5}5\b'
+        - '\b(?:two|2)\b[^.\n]{0,40}(?:future|valid|unexpired|expir)'
