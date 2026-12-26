@@ -57,6 +57,33 @@ DEFAULT_PREFLIGHT_INVARIANTS: tuple[dict[str, Any], ...] = (
     {"type": "system_namespaces_excluded"},
     {"type": "pdb_allows_disruption"},
 )
+KCC_POOL_PREFIX = renderer.KCC_NODE_POOL_KIND + "/"
+KCC_POOL_SHAPE = "node_config.machine_type"
+KCC_POOL_CREATE = "*"
+KCC_POOL_LOCATIONS = "nodeLocations"
+KCC_POOL_SEED = "initialNodeCount"
+KCC_AUTOSCALING = "autoscaling"
+KCC_POOL_MAX = "totalMaxNodeCount"
+KCC_ZONE_MAX = "maxNodeCount"
+KCC_POOL_SEED_CHECK = "node_pool_seed"
+KCC_POOL_OVERLAP = (
+    "For a parallel pool, check initialNodeCount per zone against pool-wide totalMaxNodeCount. "
+    "Budget overlap as old nodes x old shape plus new nodes x new shape for both vCPU and memory, "
+    "including the full creation seed and any additional concurrent surge. Verify quota and IP space."
+)
+KCC_POOL_MIN_SEED = (
+    "{pool}: if the replacement copies these settings, even one node per zone means {zones} new nodes, "
+    "above totalMaxNodeCount={maximum}. Resolve the bounds before recommending a manifest."
+)
+KCC_POOL_SEED_GAP = "{pool}: confirm initialNodeCount, effective node locations and the autoscaling limit before rollout."
+KCC_ZONE_SEED_CONFLICT = (
+    "{pool}: initialNodeCount={initial} per zone exceeds maxNodeCount={maximum} per zone. "
+    "Verify a compatible seed and cap."
+)
+KCC_POOL_SEED_CONFLICT = (
+    "{pool}: initialNodeCount={initial} per zone requests {seed} new nodes across {zones} zones, "
+    "above totalMaxNodeCount={maximum}. Verify a compatible seed and cap; do not assume automatic clipping."
+)
 KCC_NETWORK_FIELDS = frozenset({"network", "subnetwork"})
 KCC_NETWORK_REASON = (
     "A different VPC or subnet (ContainerCluster networkRef/subnetworkRef) requires a new cluster. "
@@ -87,6 +114,9 @@ BOUNDS_FIX = "Correct the bounds and have the owner verify admission with a serv
 BOUNDS_DETAIL = "{kind}/{name}: {reason}. " + BOUNDS_REJECTION + " " + BOUNDS_FIX
 BOUNDS_MIXED_IMPACT = BOUNDS_REJECTION + " Separate changes: {impact}"
 BOUNDS_UNVERIFIED_IMPACT = BOUNDS_REJECTION + " Other runtime effects are unverified."
+PREFLIGHT_FAILED_RISK = "This change is blocked by the risk assessment. Review the blockers before merging."
+PREFLIGHT_HOLD = "do not merge until the blockers below are resolved"
+PREFLIGHT_COUNTS = "All checks and technical details ({passed} passed, {failed} failed, {unknown} unknown, 0 N/A)"
 MAX_REASONS_IN_SUMMARY = 20
 MAX_PREFLIGHT_MARKDOWN_CHARS = 60_000
 _TRUNCATION_NOTICE = (
@@ -207,6 +237,71 @@ def _resource_checks(classified: ClassificationResult) -> tuple[list[AssertionRe
     return checks, remaining, list(dict.fromkeys(effects))
 
 
+def _pool_sizing(rendered: Mapping[str, Any]) -> tuple[list[str], list[AssertionResult]]:
+    """Check declared KCC creates. A hypothetical replacement only merits advice."""
+    targets = dict.fromkeys(
+        (change["resource"], change["field"])
+        for change in rendered.get("attribute_changes") or ()
+        if isinstance(change, Mapping) and change.get("source") == renderer.FORMAT_KCC
+        and isinstance(change.get("resource"), str) and change["resource"].startswith(KCC_POOL_PREFIX)
+        and (change.get("field") == KCC_POOL_SHAPE or (
+            change.get("field") == KCC_POOL_CREATE and change.get("before") is None and change.get("after")
+        ))
+    )
+    if not targets:
+        return [], []
+    notes = [KCC_POOL_OVERLAP] if any(field == KCC_POOL_SHAPE for _, field in targets) else []
+    checks = []
+    # Attribute changes identify a pool by kind/name, not namespace. Never
+    # borrow zoning or bounds from a same-named object in another overlay.
+    specs = {}
+    for obj in rendered.get("objects_after") or ():
+        if not isinstance(obj, Mapping) or obj.get("kind") != renderer.KCC_NODE_POOL_KIND:
+            continue
+        if not str(obj.get("apiVersion")).startswith(renderer.KCC_GKE_API_PREFIX):
+            continue
+        meta = obj.get("metadata")
+        if isinstance(meta, Mapping):
+            pool = KCC_POOL_PREFIX + str(meta.get("name"))
+            specs[pool] = None if pool in specs else obj.get("spec")
+    for pool, changed in targets:
+        spec = specs.get(pool)
+        if not isinstance(spec, Mapping):
+            if changed == KCC_POOL_CREATE and pool in specs:
+                checks.append(AssertionResult(KCC_POOL_SEED_CHECK, VERDICT_UNKNOWN, KCC_POOL_SEED_GAP.format(pool=pool)))
+            continue
+        bounds = spec.get(KCC_AUTOSCALING)
+        if not isinstance(bounds, Mapping) or (KCC_POOL_MAX not in bounds and KCC_ZONE_MAX not in bounds):
+            continue
+        pool_wide = KCC_POOL_MAX in bounds
+        maximum = bounds[KCC_POOL_MAX if pool_wide else KCC_ZONE_MAX]
+        locations = spec.get(KCC_POOL_LOCATIONS)
+        zones = len(locations) if (
+            isinstance(locations, list) and all(isinstance(z, str) and z.strip() for z in locations)
+            and len(set(locations)) == len(locations)
+        ) else 0
+        known = type(maximum) is int and maximum >= 0 and not (pool_wide and KCC_ZONE_MAX in bounds)
+        if changed == KCC_POOL_SHAPE:
+            if pool_wide and known and zones > maximum:
+                notes.append(KCC_POOL_MIN_SEED.format(pool=pool, zones=zones, maximum=maximum))
+            continue
+        if KCC_POOL_SEED not in spec:
+            continue
+        initial = spec[KCC_POOL_SEED]
+        if not known or type(initial) is not int or initial < 0 or (pool_wide and not zones):
+            detail = KCC_POOL_SEED_GAP.format(pool=pool)
+        elif not pool_wide and initial > maximum:
+            detail = KCC_ZONE_SEED_CONFLICT.format(pool=pool, initial=initial, maximum=maximum)
+        elif pool_wide and initial * zones > maximum:
+            detail = KCC_POOL_SEED_CONFLICT.format(pool=pool, initial=initial, zones=zones,
+                                                   seed=initial * zones, maximum=maximum)
+        else:
+            continue
+        # Hold for verification, not a prediction of API acceptance or rejection.
+        checks.append(AssertionResult(KCC_POOL_SEED_CHECK, VERDICT_UNKNOWN, detail))
+    return notes, checks
+
+
 def _assess_risk(
     rendered: Mapping[str, Any], *, repo_dir: str | Path | None = None
 ) -> tuple[RiskSummary, list[AssertionResult]]:
@@ -215,7 +310,7 @@ def _assess_risk(
     from risk_classifier.types import CHANGE_ADDED, CHANGE_DELETED, CHANGE_MODIFIED, FileChange
 
     disruption = str(rendered.get("disruption") or DISRUPTION_IN_PLACE)
-    reasons: list[str] = []
+    reasons, pool_checks = _pool_sizing(rendered)
     # A PR may mix Terraform replacements, KCC deletes (field "*") and edits.
     # The aggregate format and disruption alone do not identify an update.
     if any(
@@ -365,7 +460,7 @@ def _assess_risk(
     deduped_reasons = tuple(dict.fromkeys(reasons))[:MAX_REASONS_IN_SUMMARY]
     return RiskSummary(
         level=level, supported=supported, disruption=disruption, reasons=deduped_reasons, runtime_detail=runtime_detail,
-    ), resource_checks
+    ), [*resource_checks, *pool_checks]
 
 
 def _compute_blockers(
@@ -554,8 +649,12 @@ def format_preflight_markdown(result: VerifyResult) -> str:
         else:
             lead = "No blocking issues were found; this change is ready for human review."
             decision_note = "ready for human review"
+    elif result.verdict == VERDICT_FAIL and not failing:
+        # A risk veto isn't a failing assertion. Blockers may also name the
+        # same finding twice, or describe unknowns rather than failures.
+        lead, decision_note = PREFLIGHT_FAILED_RISK, PREFLIGHT_HOLD
     elif result.verdict == VERDICT_FAIL:
-        issue_count = len(failing) or len(result.blockers) or 1
+        issue_count = len(failing)
         lead = (
             f"This change failed {issue_count} check(s) and should not be merged "
             "until the blocker(s) below are fixed."
@@ -643,12 +742,7 @@ def format_preflight_markdown(result: VerifyResult) -> str:
             meta_lines.append(f"  - `{reason}`")
     detail_parts.append("\n".join(meta_lines))
 
-    summary_bits: list[str] = [f"{len(passing)} passed"]
-    if failing:
-        summary_bits.append(f"{len(failing)} failed")
-    if unknown:
-        summary_bits.append(f"{len(unknown)} unknown")
-    summary_label = f"Passing checks and technical details ({', '.join(summary_bits)})"
+    summary_label = PREFLIGHT_COUNTS.format(passed=len(passing), failed=len(failing), unknown=len(unknown))
     lines.extend(["", render_details(summary_label, "\n\n".join(detail_parts)), ""])
 
     output = "\n".join(lines)

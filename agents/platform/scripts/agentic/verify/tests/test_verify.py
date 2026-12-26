@@ -1227,6 +1227,98 @@ class ScalePhase5AndUxTests(unittest.TestCase):
                 self.assertNotIn("networkRef", gate.format_preflight_markdown(result))
                 self.assertNotIn("networkRef", " ".join(result.risk.reasons))
 
+    def test_pool_replacement_warns_before_recommending_an_impossible_seed(self):
+        from agentic.verify import gate
+
+        pool = """apiVersion: container.cnrm.cloud.google.com/v1beta1
+kind: ContainerNodePool
+metadata: {name: workers, namespace: infra}
+spec:
+  location: region-a
+  clusterRef: {name: regional}
+  nodeLocations: [region-a, region-b, region-c]
+  nodeConfig: {machineType: old-shape}
+  autoscaling: {totalMaxNodeCount: 2, locationPolicy: ANY}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            base = _init_repo(repo, {"pool.yaml": pool})
+            head = _commit_files(repo, {"pool.yaml": pool.replace("old-shape", "new-shape")})
+            result, md = gate.run_preflight(repo_dir=repo, base_ref=base, head_ref=head)
+        self.assertEqual("node-recreate", result.risk.disruption)
+        self.assertIn("3 new nodes", md)
+        self.assertIn("totalMaxNodeCount=2", md)
+        self.assertIn("per zone", md)
+        self.assertIn("overlap", md)
+        self.assertIn("surge", md)
+        self.assertNotIn("vCPU /", md)  # No machine capacity facts were supplied.
+        self.assertFalse(any(item.name == "node_pool_seed" for item in result.assertions))
+
+    def test_new_pool_seed_respects_total_not_per_zone_cap(self):
+        from agentic.verify import gate
+
+        for zones, count, bounds, held in (
+            (["a", "b", "c"], 1, {"totalMaxNodeCount": 2}, True),
+            (["a", "b"], 2, {"totalMaxNodeCount": 3}, True),
+            (["a", "b"], 2, {"totalMaxNodeCount": 4}, False),
+            (["a", "b", "c"], 1, {"maxNodeCount": 1}, False),
+            (["a", "b", "c"], 2, {"maxNodeCount": 1}, True),
+            (["a", "a"], 1, {"totalMaxNodeCount": 1}, True),
+            (["a"], True, {"totalMaxNodeCount": 2}, True),
+            (["a"], 1, {"maxNodeCount": 1, "totalMaxNodeCount": 2}, True),
+            (["a"], 1, {"totalMaxNodeCount": 2}, False),
+            ([], 1, {"totalMaxNodeCount": 2}, True),
+        ):
+            with self.subTest(zones=zones, bounds=bounds):
+                obj = {
+                    "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerNodePool",
+                    "metadata": {"name": "new-pool"},
+                    "spec": {"nodeLocations": zones, "initialNodeCount": count, "autoscaling": bounds},
+                }
+                changes, _, _ = render.classify_kcc_diff(None, obj)
+                result = gate.run_check(gate.default_preflight_contract(), rendered_data={
+                    "objects_after": [obj], "attribute_changes": changes, "rendered_formats": ["kcc"],
+                })
+                self.assertEqual(held, result.verdict != "pass")
+                if held:
+                    self.assertFalse(result.automerge_eligible)
+                    self.assertTrue(any("initialNodeCount" in blocker for blocker in result.blockers))
+
+    def test_new_pool_ambiguous_names_do_not_borrow_a_different_bound(self):
+        from agentic.verify import gate
+
+        pools = [{
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerNodePool",
+            "metadata": {"name": "workers", "namespace": namespace},
+            "spec": {"nodeLocations": ["a", "b"], "initialNodeCount": 1, "autoscaling": {"totalMaxNodeCount": cap}},
+        } for namespace, cap in (("staging", 1), ("prod", 4))]
+        changes, _, _ = render.classify_kcc_diff(None, pools[0])
+        result = gate.run_check(gate.default_preflight_contract(), rendered_data={
+            "objects_after": pools, "attribute_changes": changes, "rendered_formats": ["kcc"],
+        })
+        self.assertEqual("unknown", result.verdict)
+        self.assertTrue(any("initialNodeCount" in blocker for blocker in result.blockers))
+        self.assertNotIn("totalMaxNodeCount=", " ".join(result.blockers))
+
+    def test_preflight_does_not_call_risk_blockers_failed_assertions(self):
+        from agentic import formatting
+        from agentic.verify import gate
+
+        result = contract.VerifyResult(
+            mode=contract.MODE_PREFLIGHT, verdict=contract.VERDICT_FAIL,
+            risk=contract.RiskSummary(level="critical", disruption="forces-new", supported=True),
+            assertions=(contract.AssertionResult("permissions", "pass", "checked"),
+                        contract.AssertionResult("evidence", "unknown", "unavailable")),
+            blockers=("critical risk", "replacement", "evidence gap"),
+        )
+        report = gate.format_preflight_markdown(result)
+        self.assertIn("`FAIL`", report)
+        self.assertIn("`UNKNOWN`", report)
+        self.assertIn("1 passed, 0 failed, 1 unknown", report)
+        self.assertNotIn("failed 3 check", report)
+        draft = formatting.format_pr_gate_markers("abcd1234abcd", result.verdict) + "\n" + report
+        self.assertTrue(formatting.lint_markdown(draft, surface="pr_comment")["ok"])
+
     def test_format_preflight_markdown_ux_and_cap_and_cli_render_flags(self) -> None:
         from agentic.verify import gate
 

@@ -437,6 +437,89 @@ class TestLintMarkdown(unittest.TestCase):
             {"ok": True, "errors": [], "warnings": []},
         )
 
+    def test_pr_check_rows_totals_and_receipts_are_consistent(self):
+        report = formatting.format_pr_gate_markers("deadbeef1234", "FAIL") + """
+## PR Check: Blocked
+Merge decision (Verdict): FAIL
+## Blast Radius
+No matching source in the checked repositories.
+<details>
+<summary>All checks and technical details (1 passed, 1 failed, 1 unknown, 1 N/A)</summary>
+
+| Check | Status | Finding |
+| --- | --- | --- |
+| Render | `PASS` | Rendered two objects |
+| PDB | `FAIL` | No disruption allowed |
+| Contract: `image-policy` | `UNKNOWN` | Input unavailable |
+| Headroom | `N/A` | No memory edits |
+
+- `python3 -m agentic.verify check --contract /packs/image-policy/capability.yaml --rendered output.json` (exit `3`, verdict `unknown`)
+
+```diff
++| Contract: image-policy | PASS | Ignore this example |
+```
+</details>
+"""
+        self.assertTrue(formatting.lint_markdown(report, surface="pr_comment")["ok"])
+        for old, new in (
+            ("PR Check: Blocked", "PR Check: Passed"),
+            ("PR Check: Blocked", "PR Check: Could not verify"),
+            ("1 unknown", "0 unknown"),
+            ("1 failed, 1 unknown", "2 failed/unknown"),
+            ("1 N/A", "2 N/A"),
+            ("Contract: `image-policy`", "Image advisories"),
+            ("- `python3", "- `agentic.verify check --contract image-policy/capability.yaml` "
+                           "(exit 0, verdict pass)\n- `python3"),
+            ("exit `3`", "exit `0`"),
+            ("verdict `unknown`", "verdict `pass`"),
+            (", verdict `unknown`", ""),
+            ("exit `3`, ", ""),
+            ("`UNKNOWN`", "`PASS`"),
+            ("`UNKNOWN`", "`N/A`"),
+            ("verdict:FAIL", "verdict:PASS"),
+            ("verdict:FAIL", "verdict:UNKNOWN"),
+        ):
+            with self.subTest(replacing=old, replacement=new):
+                result = formatting.lint_markdown(report.replace(old, new), surface="pr_comment")
+                self.assertFalse(result["ok"], result)
+        for omitted in ("<summary>", "python3 -m agentic.verify check"):
+            with self.subTest(omitted=omitted):
+                shortened = "\n".join(line for line in report.splitlines() if omitted not in line)
+                self.assertFalse(formatting.lint_markdown(shortened, surface="pr_comment")["ok"])
+        compact = report.replace("Contract: `image-policy`", "Image advisories").replace(
+            "--contract /packs/image-policy/capability.yaml --rendered output.json` (", "` (image-policy, "
+        )
+        self.assertFalse(formatting.lint_markdown(compact, surface="pr_comment")["ok"])
+        # Correcting the count alone must not cover up a wrong contract result.
+        lied = report.replace("`UNKNOWN`", "`PASS`").replace("1 passed", "2 passed").replace("1 unknown", "0 unknown")
+        self.assertFalse(formatting.lint_markdown(lied, surface="pr_comment")["ok"])
+
+    def test_pr_contract_results_stay_independent_of_manual_merge_decision(self):
+        for verdict in ("PASS", "UNKNOWN", "FAIL"):
+            with self.subTest(verdict=verdict):
+                blocked = verdict == "FAIL"
+                gap = verdict == "UNKNOWN"
+                status = "UNKNOWN" if gap else "PASS"
+                report = formatting.format_pr_gate_markers("deadbeef1234", verdict) + f"""
+## Blast Radius
+- **Merge decision (Verdict):** `{verdict}`
+<details>
+<summary>All checks and technical details ({2-int(gap)} passed, {int(blocked)} failed, {int(gap)} unknown, 0 N/A)</summary>
+
+| Check | Status | Finding |
+| --- | --- | --- |
+| Contract: shape | `PASS` | Static analysis |
+| Contract: policy | `{status}` | Policy assessment |
+{'| Schema | `FAIL` | Independent live check |' if blocked else ''}
+
+- `agentic.verify check --contract /packs/policy/capability.yaml` (exit {3 if gap else 0}, verdict {status})
+- `agentic.verify check --contract=/packs/shape/capability.yaml` (exit 0, verdict PASS)
+</details>
+"""
+                self.assertTrue(formatting.lint_markdown(report, surface="pr_comment")["ok"])
+                compressed = report.replace("--contract /packs/policy/capability.yaml", "policy")
+                self.assertFalse(formatting.lint_markdown(compressed, surface="pr_comment")["ok"])
+
     def test_pr_comment_rules(self):
         bad = "No markers here\n```suggestion\nfoo: bar\n```\n"
         res = formatting.lint_markdown(bad, surface="pr_comment")

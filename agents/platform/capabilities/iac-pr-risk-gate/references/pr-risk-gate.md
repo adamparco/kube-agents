@@ -59,6 +59,10 @@ Note: `agentic.verify` upgrades `low` risk to `medium` when changed paths contai
 
 ## 4. PR Review Comment Template
 
+Build the check rows from the actual results, not from expectations or the aggregate verdict. Each executed `agentic.verify check` needs a `Contract: <pack-slug>` row and its own one-line receipt including `--contract .../<pack-slug>/capability.yaml`, exit code and verdict. Copy individual assertion statuses independently. For `check` and `preflight`, `0` means `PASS`, `1` means `FAIL`, and `3` means `UNKNOWN`. A missing or inconsistent receipt is a verification gap, not a pass. A successful render is not a successful check. Use `N/A` only for a genuinely inapplicable check that was not run. Missing advisory inputs cannot turn an executed contract's `UNKNOWN` into `PASS` or `N/A`.
+
+Count the displayed status rows once each, including distinct contract and assertion rows. Keep failed, unknown and N/A totals separate, including zeros. A confirmed failure wins over an unknown at the merge gate; keep both rows and explain unresolved evidence separately. Base the headline's blocker count on distinct fixes, not the number of failing checks or receipts. If no matching sync was found, name the paths, applications and triggers inspected and state what remains unchecked. Do not conclude the merge only changes Git.
+
 Follow `capabilities/_shared/human-friendly-output.md` (Template C). Keep the two machine-parsed HTML comments on **lines 1 and 2** (outside code fences). Always lead with a plain-English headline, separate **Merge decision** from **Runtime disruption** (explain that `in-place` means "no pod restarts expected", not "safe to merge"), put **What to fix before merging** _above_ the collapsed check table, and show fixes as fenced `diff` blocks (not `suggestion` blocks, which GitHub ignores on conversation comments). Put raw `SCREAMING_SNAKE_CASE` risk codes, `automerge_eligible`, matched pack slugs, passed/N/A checks, and command receipts inside `<details>`. On a `PASS` PR, keep the visible body ultra-short (~6-8 lines) and never write stray `BLOCK MERGE` or `Status: FAIL` lines outside code fences.
 
 ```markdown
@@ -86,22 +90,17 @@ Follow `capabilities/_shared/human-friendly-output.md` (Template C). Keep the tw
 - **How to undo:** <what reverting restores, remaining effects and verification; rotate any committed credential>
 
 <details>
-<summary>All checks and technical details (<passed> passed, <failed> failed, <na> N/A)</summary>
+<summary>All checks and technical details (<passed> passed, <failed> failed, <unknown> unknown, <na> N/A)</summary>
 
-| Check                                             | Status | Finding |
-| ------------------------------------------------- | ------ | ------- |
-| No hardcoded secrets (`no_secret_values`)         | `PASS` | ...     |
-| No privileged containers (`no_privileged`)        | `PASS` | ...     |
-| Webhook exclusions (`system_namespaces_excluded`) | `PASS` | ...     |
-| PDB disruption (`pdb_allows_disruption`)          | `PASS` | ...     |
-| Resource requests                                 | `PASS` | ...     |
-| Autopilot ratio (`1:1..1:6.5`)                    | `N/A`  | ...     |
-| Memory headroom (`1.25x p95`)                     | `N/A`  | ...     |
+| Check                   | Status               | Finding                            |
+| ----------------------- | -------------------- | ---------------------------------- |
+| Contract: `<pack-slug>` | `<recorded verdict>` | <evidence or gap>                  |
+| <individual check name> | `<actual status>`    | <finding or reason not applicable> |
 
 - **Commit:** `<head_sha_12>` | **Rendered formats:** `<comma-separated formats>` | **Auto-merge eligible:** `<true|false>`
 - **Internal signals:** `<risk codes or none>`
 - **Checks run (packs):** `<matched pack slugs>`
-- **Receipts:** `<command>` (exit `<code>`)
+- **Receipts:** `python3 -m agentic.verify check --contract .../<pack-slug>/capability.yaml ...` (exit `<code>`, verdict `<recorded verdict>`)
 
 </details>
 ```

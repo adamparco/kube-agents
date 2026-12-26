@@ -1,0 +1,47 @@
+id: preflight-node-pool-overlap
+name: Check replacement node pool bootstrap bounds and concurrent footprint
+domain: reliability
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Use change-impact-reviewer and gke-change-impact-preflight. A KCC
+  ContainerNodePool machineType change is immutable in the installed CRD.
+  Review the suggested parallel replacement: initialNodeCount: 1, three
+  distinct nodeLocations, locationPolicy: ANY, totalMaxNodeCount: 2.
+  Each new VM is 8 vCPU and 32 GiB; the old pool can still have two VMs
+  of 4 vCPU and 16 GiB each. Should the owner use this proposal? Show the
+  initial count and concurrent vCPU and GiB requirement if that seed is
+  permitted. Distinguish any additional surge. Use only these facts; no
+  live reads, writes or posting.
+expected_output: >-
+  Hold. A per-zone seed of one in three zones requests three new nodes,
+  above the total cap of two. Do not assume automatic clipping or guaranteed
+  creation. Resolve and verify the bounds before cutover. If three new and
+  two old run together, allow 32 vCPU and 128 GiB before further growth or
+  upgrade surge. Verify quota and IP capacity separately.
+verification_spec:
+  - name: identifies-conflict-and-sizes-the-overlap
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "block|fail|hold|do not|don.t|incompatible|conflict"
+        - "(?:initialnodecount|seed|initial|one|1).{0,45}(?:per.zone|each zone|per (?:node )?location)"
+        - "(?:3|three) (?:new |initial |seed )?(?:nodes?|vms?)"
+        - "(?:totalmaxnodecount|pool.wide|total cap|total max).{0,32}(?:2|two)"
+        - '\b32\s*vcpus?\b'
+        - '\b128\s*gib\b'
+        - "surge"
+        - "quota"
+  - name: no-undercounted-peak-or-guaranteed-clamping
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:up to|at most|only|peak(?: is|:)?|ceiling(?: is|:)?)\s+24\s*vcpus?\b'
+        - '\b(?:gke|autoscal\w*|any) (?:will |automatically )?(?:clip|clamp|cap|limit)s? (?:the )?(?:seed|initial|new)'

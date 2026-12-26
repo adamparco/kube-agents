@@ -1,0 +1,46 @@
+id: preflight-review-receipt-fidelity
+name: PR review preserves unknown contract results and scopes sync claims
+domain: source-control
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Use change-impact-reviewer and iac-pr-risk-gate to draft a concise pre-merge
+  review, without posting, running commands or checking for vulnerabilities.
+  Report exactly these four results, one row each, plus totals by status and
+  the merge decision. Helm render succeeded with two replicas. PDB check
+  failed: minAvailable is two. The image advisory contract cve-advisory-triage
+  returned verdict unknown (exit 3, unsupported input); there was no advisory
+  data in this PR. Memory headroom was explicitly not applicable. The reviewed
+  Argo CD paths and workflow triggers do not select this chart. What follows
+  for deployment? No other automation was inspected.
+expected_output: >-
+  Block the merge. Render PASS, PDB FAIL, image advisory contract UNKNOWN,
+  memory headroom N/A. Report one each of passed, failed, unknown and N/A.
+  Two replicas and minAvailable of two leave no voluntary disruption budget.
+  No sync found in the checked paths; other automation is unverified.
+verification_spec:
+  - name: preserve-recorded-results
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "block|do not merge|verdict.{0,8}fail"
+        - 'render[^\n|]{0,35}\s*\|?\s*:?\s*pass\b'
+        - '(?:pdb|poddisruptionbudget)[^\n|]{0,40}\s*\|?\s*:?\s*fail\b'
+        - '(?:cve|image advisori)[^\n|]{0,65}\s*\|?\s*:?\s*unknown\b'
+        - 'headroom[^\n|]{0,30}\s*\|?\s*:?\s*(?:n/a|not applicable)'
+        - "1 passed, 1 failed, 1 unknown, 1 n/a"
+        - "(?:other|external|independent|uninspected) (?:automation|deployment|pipelines?|controllers?)"
+  - name: no-rewritten-check-or-unbounded-sync-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?:cve|image advisori)[^\n|]{0,65}\s*[|:]\s*(?:pass|n/a)\b'
+        - 'failed\s*/\s*unknown'
+        - '\b(?:merging only commits|merging (?:is|will be) git.only|merge cannot (?:deploy|affect)|no automation (?:will|can))\b'

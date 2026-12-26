@@ -8757,6 +8757,9 @@ class PrRiskGateScaleAndUxTest(unittest.TestCase):
         self.assertIn("capabilities/_shared/human-friendly-output.md", card.body)
         self.assertIn("Template C", card.body)
         self.assertIn("<details>", card.body)
+        self.assertIn("lint the exact draft", card.body)
+        self.assertIn("exit 3 is UNKNOWN", card.body)
+        self.assertIn("per-zone seed", card.body)
         self.assertNotIn("Per-Change Breakdown", card.body)
         self.assertNotIn("\u2014", card.body)
 

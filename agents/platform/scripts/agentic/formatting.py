@@ -603,6 +603,35 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*$")
 _TABLE_SEP_RE = re.compile(
     r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$"
 )
+# Template C only. A failed aggregate gate can coexist with an unknown
+# contract and passing assertions. Join a receipt to its own slug, not to a
+# guess about which check a friendly label (or the overall verdict) meant.
+_CHECK_HEADER = re.compile(r"^\|\s*check\s*\|\s*status\s*\|", re.I)
+_CHECK_ROW = re.compile(r"^\|\s*([^|]+)\|\s*(PASS|FAIL|UNKNOWN|N/A)\s*\|", re.I)
+_CHECK_SUMMARY = re.compile(r"<summary>\s*All checks and technical details\s*\(([^)]*)\)", re.I)
+_CONTRACT_ROW = re.compile(r"contract:\s*([a-z0-9._-]+)", re.I)
+_CONTRACT_COMMAND = re.compile(r"\bagentic\.verify\s+check\b", re.I)
+_CONTRACT_RECEIPT = re.compile(
+    r"--contract(?:=|\s+)[\"']?(?:[^\s\"']*/)?([a-z0-9._-]+)/capability\.yaml\b",
+    re.I,
+)
+_CHECK_EXIT = re.compile(r"\bexit(?:\s+code)?[ :=]+(\d+)\b", re.I)
+_CHECK_VERDICT = re.compile(r"\bverdict[ :=]+(pass|fail|unknown)\b", re.I)
+_GATE_DECISION = re.compile(r"^[-* ]*merge decision \(verdict\):\s*(pass|fail|unknown)\b", re.I)
+_GATE_HEADLINE = re.compile(r"^## PR Check:\s*(passed|blocked|could not verify)\b", re.I)
+_GATE_HEADLINE_STATUS = {"passed": "PASS", "blocked": "FAIL", "could not verify": "UNKNOWN"}
+_CHECK_EXIT_STATUS = {"0": "PASS", "1": "FAIL", "3": "UNKNOWN"}
+_CHECK_COUNTS = "{PASS} passed, {FAIL} failed, {UNKNOWN} unknown, {N/A} N/A"
+_CHECK_COUNTS_ERROR = "Recount the check rows separately: {expected}."
+_CHECK_ROW_ERROR = "Each check needs one status: PASS, FAIL, UNKNOWN or N/A."
+_CHECK_RECEIPT_ERROR = "Match the Contract: {pack} row and receipt to the recorded result ({status})."
+_CHECK_RECEIPT_MISSING = "Include one check receipt for Contract: {pack} with its recorded exit code and verdict."
+_CHECK_COMMAND_ERROR = "Put each check receipt on its own line with --contract .../<pack-slug>/capability.yaml."
+_CHECK_DUPLICATE_ERROR = "Report each executed contract once, using its final result."
+_GATE_DECISION_ERROR = "Reconcile the headline, merge decision, verdict marker and failed or unknown checks."
+_CHECK_STATUS_ORDER = {"PASS": 0, "N/A": 0, "UNKNOWN": 1, "FAIL": 2}
+_TABLE_PIPE = "|"
+_INLINE_MARKUP = str.maketrans("", "", "`*")
 _SHA256_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _ROLLBACK_RE = re.compile(r"\b(?:rollback|roll\s+back|revert|undo)\b", re.IGNORECASE)
 _EVIDENCE_H2_RE = re.compile(r"^ {0,3}##\s+evidence\b", re.IGNORECASE)
@@ -972,6 +1001,76 @@ def require_reviewable_finding(
         raise ValueError(_REFUSAL + _SEPARATOR.join(dict.fromkeys(errors)))
 
 
+def _pr_check_errors(prose: str, verdict: str) -> list[str]:
+    """Check the draft's internal evidence, not the truth of external receipts."""
+    errors = []
+    counts = dict.fromkeys(_CHECK_STATUS_ORDER, 0)
+    contracts = {}
+    receipts = {}
+    summary = None
+    in_table = False
+    for raw in prose.splitlines():
+        line = raw.strip().translate(_INLINE_MARKUP)
+        if _CHECK_HEADER.match(line):
+            in_table = True
+            continue
+        if in_table and line.startswith(_TABLE_PIPE):
+            if _TABLE_SEP_RE.fullmatch(line):
+                continue
+            row = _CHECK_ROW.match(line)
+            if not row:
+                errors.append(_CHECK_ROW_ERROR)
+                continue
+            label, status = row[1].strip(), row[2].upper()
+            counts[status] += 1
+            contract = _CONTRACT_ROW.fullmatch(label)
+            if contract:
+                pack = contract[1].lower()
+                if pack in contracts:
+                    errors.append(_CHECK_DUPLICATE_ERROR)
+                contracts[pack] = status
+            continue
+        in_table = False
+        if match := _CHECK_SUMMARY.search(line):
+            summary = match[1].strip()
+        headline = _GATE_HEADLINE.match(line)
+        decision = _GATE_DECISION.match(line)
+        if (headline and _GATE_HEADLINE_STATUS[headline[1].lower()] != verdict) or (
+            decision and decision[1].upper() != verdict
+        ):
+            errors.append(_GATE_DECISION_ERROR)
+        command = _CONTRACT_COMMAND.search(line)
+        if not command:
+            continue
+        receipt = _CONTRACT_RECEIPT.search(line, command.end())
+        if _CONTRACT_COMMAND.search(line, command.end()) or (not receipt and _CHECK_EXIT.search(line)):
+            errors.append(_CHECK_COMMAND_ERROR)
+        elif receipt:
+            pack = receipt[1].lower()
+            code = _CHECK_EXIT.search(line, receipt.end())
+            reported = _CHECK_VERDICT.search(line, receipt.end())
+            status = _CHECK_EXIT_STATUS.get(code[1] if code else "", "UNKNOWN")
+            if not code or not reported:
+                errors.append(_CHECK_RECEIPT_MISSING.format(pack=pack))
+            elif reported[1].upper() != status:
+                errors.append(_CHECK_RECEIPT_ERROR.format(pack=pack, status=status))
+            if pack in receipts:
+                errors.append(_CHECK_DUPLICATE_ERROR)
+            receipts[pack] = status
+    expected = _CHECK_COUNTS.format_map(counts)
+    if (summary is not None or any(counts.values())) and (summary or "").lower() != expected.lower():
+        errors.append(_CHECK_COUNTS_ERROR.format(expected=expected))
+    if any(count and _CHECK_STATUS_ORDER[s] > _CHECK_STATUS_ORDER.get(verdict, 0) for s, count in counts.items()):
+        errors.append(_GATE_DECISION_ERROR)
+    for pack in contracts:
+        if pack not in receipts:
+            errors.append(_CHECK_RECEIPT_MISSING.format(pack=pack))
+    for pack, status in receipts.items():
+        if contracts.get(pack) != status:
+            errors.append(_CHECK_RECEIPT_ERROR.format(pack=pack, status=status))
+    return errors
+
+
 def lint_markdown(
     text: str,
     *,
@@ -1024,6 +1123,7 @@ def lint_markdown(
             )
         else:
             verdict = verdict_match.group(1)
+            errors.extend(_pr_check_errors(no_fences_no_comments, verdict))
         if verdict == "PASS":
             stray = _PASS_STRAY_FAIL_RE.search(no_fences_no_comments)
             if stray:
