@@ -494,6 +494,30 @@ No matching source in the checked repositories.
         lied = report.replace("`UNKNOWN`", "`PASS`").replace("1 passed", "2 passed").replace("1 unknown", "0 unknown")
         self.assertFalse(formatting.lint_markdown(lied, surface="pr_comment")["ok"])
 
+    def test_skipped_contract_requires_no_receipt_and_cannot_hide_an_execution(self):
+        report = formatting.format_pr_gate_markers("deadbeef1234", "FAIL") + """
+## PR Check: Blocked
+Merge decision (Verdict): FAIL
+## Blast Radius
+<details>
+<summary>All checks and technical details (0 passed, 1 failed, 0 unknown, 1 N/A)</summary>
+
+| Check | Status | Finding |
+| --- | --- | --- |
+| Contract: iac-pr-risk-gate | FAIL | PDB prevents eviction |
+| Contract: gke-change-impact-preflight | N/A | No GKE infrastructure files |
+
+- `agentic.verify check --contract iac-pr-risk-gate/capability.yaml` (exit 1, verdict fail)
+</details>
+"""
+        result = formatting.lint_markdown(report, surface="pr_comment")
+        self.assertTrue(result["ok"], result)
+        extra = "- `agentic.verify check --contract gke-change-impact-preflight/capability.yaml` (exit 3, verdict unknown)"
+        executed = report.replace("</details>", extra + "\n</details>")
+        self.assertFalse(formatting.lint_markdown(executed, surface="pr_comment")["ok"])
+        missing = "\n".join(line for line in report.splitlines() if "agentic.verify check" not in line)
+        self.assertFalse(formatting.lint_markdown(missing, surface="pr_comment")["ok"])
+
     def test_pr_contract_results_stay_independent_of_manual_merge_decision(self):
         for verdict in ("PASS", "UNKNOWN", "FAIL"):
             with self.subTest(verdict=verdict):

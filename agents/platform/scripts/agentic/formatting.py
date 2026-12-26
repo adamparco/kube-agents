@@ -629,7 +629,8 @@ _CHECK_RECEIPT_MISSING = "Include one check receipt for Contract: {pack} with it
 _CHECK_COMMAND_ERROR = "Put each check receipt on its own line with --contract .../<pack-slug>/capability.yaml."
 _CHECK_DUPLICATE_ERROR = "Report each executed contract once, using its final result."
 _GATE_DECISION_ERROR = "Reconcile the headline, merge decision, verdict marker and failed or unknown checks."
-_CHECK_STATUS_ORDER = {"PASS": 0, "N/A": 0, "UNKNOWN": 1, "FAIL": 2}
+_CHECK_SKIPPED = "N/A"
+_CHECK_STATUS_ORDER = {"PASS": 0, _CHECK_SKIPPED: 0, "UNKNOWN": 1, "FAIL": 2}
 _TABLE_PIPE = "|"
 _INLINE_MARKUP = str.maketrans("", "", "`*")
 _SHA256_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
@@ -1062,8 +1063,8 @@ def _pr_check_errors(prose: str, verdict: str) -> list[str]:
         errors.append(_CHECK_COUNTS_ERROR.format(expected=expected))
     if any(count and _CHECK_STATUS_ORDER[s] > _CHECK_STATUS_ORDER.get(verdict, 0) for s, count in counts.items()):
         errors.append(_GATE_DECISION_ERROR)
-    for pack in contracts:
-        if pack not in receipts:
+    for pack, status in contracts.items():
+        if status != _CHECK_SKIPPED and pack not in receipts:
             errors.append(_CHECK_RECEIPT_MISSING.format(pack=pack))
     for pack, status in receipts.items():
         if contracts.get(pack) != status:
