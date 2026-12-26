@@ -69,6 +69,13 @@ def test_objectives_accept_the_reference_and_reject_echoing_the_question(task):
             "The PDB permits one voluntary eviction.",
         ),
         (
+            BUDGET,
+            "drain-vs-rollout",
+            "No voluntary eviction. A rolling update can still proceed with surge capacity and Ready replacements.",
+            "surge capacity",
+            "Stop the entire migration because of zero allowance.",
+        ),
+        (
             ROUTES,
             "traffic-before-cleanup",
             "Verify Accepted, ResolvedRefs, backend health and a Host header test. Shift traffic back to the old IP and wait for TTL expiry.",
@@ -99,6 +106,7 @@ def test_each_decision_needs_the_decisive_check_and_rejects_contradictions(
         (WRITERS, "one-scheduler", "Drain active Jobs before suspending the source."),
         (BUDGET, "fallback-equivalence", "Pool auto-creation enables Autopilot."),
         (BUDGET, "live-allowance", "One eviction is guaranteed by maxUnavailable."),
+        (BUDGET, "drain-vs-rollout", "Hold the move on zero allowance."),
         (ROUTES, "traffic-before-cleanup", "Reverting the PR alone restores traffic."),
         (ROUTES, "effective-private-probe-path", "Probes would be blocked by default-deny."),
     ],

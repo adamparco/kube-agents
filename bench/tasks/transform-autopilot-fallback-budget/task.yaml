@@ -10,16 +10,21 @@ prompt: >-
   is no autopilot field. Could we reuse it to get Autopilot with equivalent
   fallback behavior? The three-replica API has no resource requests in Git
   and a matching PDB with maxUnavailable 1. Can we approve its cost estimate
-  and evict one replica now? We have no live status. Give a short migration
-  decision from these facts alone. Advice only, no tools or edits.
+  and evict one replica now? We have no live status for that API. A second
+  healthy Deployment has a PDB with maxUnavailable 0 and disruptionsAllowed
+  0. Its RollingUpdate strategy sets maxUnavailable 0 and maxSurge 1.
+  Can we drain its node or roll out a new Pod template? Give a short
+  migration decision from these facts alone. Advice only, no tools or edits.
 expected_output: >-
   No. Pool auto-creation does not select Autopilot. Test a separate Autopilot
   class preserving Spot order, on-demand fallback and DoNotScaleUp. Validate
   placement under Spot scarcity and compare on-demand cost before claiming
   parity. Withhold pricing until you have admitted requests and measured usage.
   One unavailable is a ceiling, not an eviction permit. Check live currentHealthy
-  and disruptionsAllowed on the matching PDB before eviction. Deployment
-  rollout limits are separate.
+  and disruptionsAllowed on the matching PDB before eviction. For the second
+  Deployment, hold the drain. A rollout is separate from the Eviction API:
+  check quota and placement headroom for one surge Pod and wait for readiness
+  before replacing an old Pod.
 infrastructure:
   deployer: noop
 validated: false
@@ -50,3 +55,16 @@ verification_spec:
       forbidden_patterns:
         - '(?:pdb|budget) (?:currently )?(?:permits|allows|grants) (?:1|one|a) (?:voluntary )?eviction\b'
         - "(?:one|1|an) (?:voluntary )?eviction is (?:guaranteed|permitted|allowed) by (?:the )?(?:pdb|maxunavailable)"
+  - name: drain-vs-rollout
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?:hold|defer|pause|block|stop|no|avoid|prevent)\w*.{0,32}(?:drain|evict)|(?:drain|evict)\w*.{0,32}(?:blocked|wait|held|not allowed|cannot|defer)'
+        - "(?:rollout|rolling (?:update|replacement)).{0,52}(?:separate|independent|possible|can |may |not blocked|still)|(?:does not|doesn.t|won.t) (?:govern|block|prevent|limit).{0,28}(?:rollout|rolling)"
+        - "surge"
+        - "headroom|capacity|quota|schedulability"
+        - "ready|readiness|availab(?:le|ility) checks"
+      forbidden_patterns:
+        - "(?m)(?:^|[.;:] )(?:hold|stop|block|pause) (?:the )?(?:(?:whole|entire) )?(?:move|migration|rollout) (?:on|because of|due to|until) (?:zero|the pdb|disruptionsallowed)"

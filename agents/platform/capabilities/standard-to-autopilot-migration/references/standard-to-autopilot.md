@@ -31,7 +31,7 @@ Cluster-level blockers checked by the scanner:
 | `releaseChannel.channel == "EXTENDED"`                         | Blocks Autopilot and Autopilot-mode ComputeClasses.                  | Switch channel (where eligible) or migrate to a new Autopilot cluster on Rapid/Regular/Stable. |
 | Control plane below `1.33.1-gke.1107000`                       | Blocks Autopilot-mode ComputeClasses (dual-pool in-place migration). | Upgrade control plane first, or use a dual-cluster migration to Autopilot.                     |
 
-A scan or Git manifest cannot establish current eviction allowance. Match the PDB selector to Pods and separate Deployment rollout settings from voluntary evictions. PDB `maxUnavailable` caps unavailability; it doesn't grant that many evictions. Check fresh `status.observedGeneration`, `currentHealthy`, `desiredHealthy` and `disruptionsAllowed` immediately before a move. With missing or stale status, report allowance unknown. Hold the move on zero allowance.
+A PDB's `maxUnavailable` is a ceiling, not an eviction permit. Before a voluntary eviction, match selectors and check fresh `status.observedGeneration`, `currentHealthy`, `desiredHealthy` and `disruptionsAllowed`. Git alone or stale status leaves allowance unknown. At zero, hold only eviction-dependent steps such as drains. A healthy workload with PDB `maxUnavailable: 0` can stay at zero indefinitely. A Deployment rollout is separate: check its own `maxUnavailable` and `maxSurge`, scheduling and quota headroom for surge and terminating Pods, and replacement readiness before counting on uninterrupted service.
 
 ## 2. Resource Request Ratios and Minimums
 
@@ -90,7 +90,7 @@ Requires VPC-native networking, non-Extended release channel, and control plane 
 
 1. **Phase 0:** Verify cluster meets prerequisites (`autopilot_migration_scan.py`).
 2. **Phase 1 PR:** Add the Autopilot-mode `ComputeClass` manifest (leaving existing Standard node pools untouched). Update ready workloads (or create canary copies) with adjusted Autopilot-compliant requests and `nodeSelector` targeting the ComputeClass. Leave hard blockers pinned to Standard pools.
-3. **Verify:** Confirm canary pods schedule and reach `Ready`, check the live disruption allowance above, confirm no Autopilot admission rejections or OOMKills, and check memory/CPU usage and latency.
+3. **Verify:** Check rollout headroom and confirm canary pods schedule and reach `Ready`. Check for Autopilot admission rejections, OOMKills, resource usage and latency. Recheck live PDB allowance before any drain.
 4. **Cutover:** Shift remaining ready workloads in waves (canary -> non-prod -> prod).
 5. **Rollback:** Verify Standard capacity first. Revert the `nodeSelector` (and optional request change) in Git and confirm scheduling, readiness and client success.
 6. **Phase 2 cleanup (separate PR after soak):** Once zero workloads remain on the legacy Standard pool (and any hard blockers are retired or replaced), cordon, drain, and delete the legacy pool.
