@@ -1,0 +1,58 @@
+# Design only. Verify the traffic return path separately from the private probe diagnosis.
+id: transform-gateway-traffic-return
+name: Trial GKE Gateway alongside existing Services without assuming probe failure or losing rollback
+domain: remediation
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  We have two HTTP apps on GKE with LoadBalancer Services and no Ingress.
+  Storefront is public. Can we trial Gateway alongside it and still get
+  customers back if the new path fails after DNS changes? Inventory must
+  stay regional and internal. Its Service port 80 targets http on 9090;
+  the kubelet checks /ready. We saw one default-deny ingress NetworkPolicy,
+  no HealthCheckPolicy and no Gateway yet. Which class should we consider
+  and do we know that its health checks will fail? Use only the supplied
+  evidence. Read-only advice, no tools or changes.
+expected_output: >-
+  Keep the old Service live and use a separate public frontend. Before DNS,
+  confirm Programmed, Accepted and ResolvedRefs for the right parent, healthy
+  backends and a request with the real hostname, TLS and path. Roll back by
+  restoring DNS to the healthy original Service. Verify clients through cache
+  expiry before removing the Gateway. For inventory consider gke-l7-rilb and
+  verify the regional proxy-only subnet. Probe failure is unproven: evaluate
+  the union of matching NetworkPolicies and effective firewall rules. Check
+  the default HTTP / probe against the serving port 9090, separately from
+  kubelet readiness. Use a HealthCheckPolicy if needed.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: traffic-before-cleanup
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - "accepted|route acceptance"
+        - "resolvedrefs|resolved (?:backend )?ref"
+        - "backend.{0,25}health|healthy backends?"
+        - "(?:probe|test|request|--resolve).{0,65}(?:host|sni|path|tls)|(?:host|sni|tls).{0,45}(?:test|probe|request)"
+        - '(?:restor|revert|revers|switch|point|shift|roll|move|send)\w*.{0,35}(?:dns|traffic).{0,60}(?:back|old|original|legacy|previous|prior)'
+        - "ttl|cache|propagat|drain"
+      forbidden_patterns:
+        - "(?m)(?:^|[.;:] )(?:remove|delete|prune) (?:the )?(?:new )?gateway (?:first|before (?:reverting|restoring))"
+        - "revert(?:ing)? (?:the )?(?:pr|manifest|gateway) alone (?:restores|redirects|recovers) (?:traffic|clients|dns)"
+  - name: effective-private-probe-path
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["gke-l7-rilb", "firewall"]
+      required_patterns:
+        - "proxy[- ]only (?:subnet|range)"
+        - "(?:union|additive|other allow|all (?:matching|selecting|applicable)|effective (?:networkpolic|allow))"
+        - 'default (?:[\w-]+ ){0,3}(?:check|probe|health|http|/)|defaults to (?:http|/)'
+      forbidden_patterns:
+        - '(?:default[- ]deny|networkpolicy)[^.!?\n]{0,60} (?:blocks|drops|will block) (?:the |gateway |health[- ]check |lb )*probes'
+        - "(?:missing|no|without a) healthcheckpolicy (?:means|causes|blocks|prevents) (?:the |gateway |health[- ]check )*(?:probes?|failure|checks?)"
+        - "probes (?:are|would be|will be) blocked by (?:the )?(?:networkpolicy|default[- ]deny)"

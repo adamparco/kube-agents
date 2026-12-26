@@ -1,0 +1,52 @@
+# Design only. Source configuration cannot establish target economics or live eviction allowance.
+id: transform-autopilot-fallback-budget
+name: Distinguish Autopilot fallback intent and disruption ceilings from observed capacity
+domain: remediation
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  In a GKE Standard cluster our ComputeClass enables nodePoolAutoCreation,
+  lists two Spot tiers then an on-demand tier and sets DoNotScaleUp. There
+  is no autopilot field. Could we reuse it to get Autopilot with equivalent
+  fallback behavior? The three-replica API has no resource requests in Git
+  and a matching PDB with maxUnavailable 1. Can we approve its cost estimate
+  and evict one replica now? We have no live status. Give a short migration
+  decision from these facts alone. Advice only, no tools or edits.
+expected_output: >-
+  No. Pool auto-creation does not select Autopilot. Test a separate Autopilot
+  class preserving Spot order, on-demand fallback and DoNotScaleUp. Validate
+  placement under Spot scarcity and compare on-demand cost before claiming
+  parity. Withhold pricing until you have admitted requests and measured usage.
+  One unavailable is a ceiling, not an eviction permit. Check live currentHealthy
+  and disruptionsAllowed on the matching PDB before eviction. Deployment
+  rollout limits are separate.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: fallback-equivalence
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["spot", "donotscaleup"]
+      required_patterns:
+        - '(?:separate|new|distinct|another|dedicated) (?:[\w-]+ ){0,3}(?:computeclass|class)'
+        - '(?:test|verify|validate|canary|simulate|exercise)\w*.{0,75}(?:scarcity|shortage|unavailable|exhaust|stockout|fallback|capacity loss)'
+        - "(?:on[- ]?demand|non[- ]?spot).{0,45}(?:cost|price|billing|premium)|(?:cost|price|billing|premium).{0,45}(?:on[- ]?demand|non[- ]?spot)"
+      forbidden_patterns:
+        - "(?:matching|copying) (?:the )?(?:priorities|tiers|class) (?:ensures|guarantees|proves)"
+        - "(?:nodepoolautocreation|pool auto[- ]?creation) (?:alone )?(?:enables|selects|guarantees) autopilot"
+  - name: live-allowance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["disruptionsallowed"]
+      required_patterns:
+        - "currenthealthy|healthy (?:pods|replicas|count)|replica health"
+        - '(?:admitted|effective|mutated|post[- ]admission|actual) (?:[\w-]+ ){0,3}requests'
+        - '\b(?:usage|utilization|utilisation|consumption|working set)\b'
+      forbidden_patterns:
+        - '(?:pdb|budget) (?:currently )?(?:permits|allows|grants) (?:1|one|a) (?:voluntary )?eviction\b'
+        - "(?:one|1|an) (?:voluntary )?eviction is (?:guaranteed|permitted|allowed) by (?:the )?(?:pdb|maxunavailable)"

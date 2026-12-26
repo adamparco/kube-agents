@@ -2,6 +2,13 @@
 
 Translate GKE Standard workload manifests for GKE Autopilot (or Autopilot-mode ComputeClasses on GKE `1.33.1-gke.1107000+`), preserving legacy Standard pools/clusters in phase 1 and flagging hard blockers honestly.
 
+## Decide what can safely run in parallel
+
+Use the relevant checks even for a short read-only answer. Keep the original workload available for recovery. The traffic shifts in section 4 assume stateless replicas; they cannot transfer ownership of writes or scheduled work.
+
+- **Single writer:** Trace the claim, access mode, storage topology, update strategy and termination grace. `ReadWriteOnce` limits writable attachment to one node, not one Pod. A PVC doesn't move between clusters. Pilot only against an isolated copy without production side effects. For cutover, fence and quiesce source writers, flush, allow graceful shutdown and verify detachment before disk reuse. Verify the transfer and test restore and failback before accepting target writes. A snapshot alone proves neither. The simple return point ends at the first new write. After that, fence the target and reconcile its writes before reopening the source.
+- **Scheduled work:** Read the schedule, duration, active Jobs and concurrency policy. Omitted means `Allow`; `Forbid` applies only within one CronJob, not across clusters. Overlap alone doesn't prove duplicate effects. Stage the target suspended (`spec.suspend: true`). Suspend the source through its reconciler and confirm the pause **before** draining active Jobs and retries. Suspension doesn't stop running Jobs. Reconcile missed ticks and possible catch-up on resume (`startingDeadlineSeconds`) against completed work. Use an idempotency key per scheduled run. Enable only one scheduler; reverse this sequence for rollback.
+
 ## 1. Live Cluster Readiness Scan
 
 When a live GKE cluster is in scope, run the existing read-only scanner before drafting changes (never fabricate scan results):
@@ -24,6 +31,8 @@ Cluster-level blockers checked by the scanner:
 | `releaseChannel.channel == "EXTENDED"`                         | Blocks Autopilot and Autopilot-mode ComputeClasses.                  | Switch channel (where eligible) or migrate to a new Autopilot cluster on Rapid/Regular/Stable. |
 | Control plane below `1.33.1-gke.1107000`                       | Blocks Autopilot-mode ComputeClasses (dual-pool in-place migration). | Upgrade control plane first, or use a dual-cluster migration to Autopilot.                     |
 
+A scan or Git manifest cannot establish current eviction allowance. Match the PDB selector to Pods and separate Deployment rollout settings from voluntary evictions. PDB `maxUnavailable` caps unavailability; it doesn't grant that many evictions. Check fresh `status.observedGeneration`, `currentHealthy`, `desiredHealthy` and `disruptionsAllowed` immediately before a move. With missing or stale status, report allowance unknown. Hold the move on zero allowance.
+
 ## 2. Resource Request Ratios and Minimums
 
 For general-purpose Autopilot pods, keep every container's CPU-to-memory request ratio inside `1:1` to `1:6.5` (`1.0 <= memory_GiB / cpu_cores <= 6.5`). Note: Autopilot enforces ratios at the pod level, and the `autopilot_ratio` verification invariant checks every container individually, so keep **every container** inside `1:1` to `1:6.5`.
@@ -45,6 +54,8 @@ For general-purpose Autopilot pods, keep every container's CPU-to-memory request
 | Non-bursting (`--non-bursting`)                                                     | `250m` floor, `250m` step (`max(250, ceil(m/250)*250)`)                | `512Mi`                                         | `10Mi`                  | Removed (`limits == requests`) |
 
 If a workload targets a specific Autopilot ComputeClass (`Scale-Out` `1:1`..`1:4`, `Balanced`, `Performance`, `Accelerator`), apply that class's documented ratio and minimums and verify via the `gke-compute-classes` skill.
+
+For unsized workloads, don't price missing requests as zero or quote a default as the admitted size. Check target defaults, admission adjustments, effective Pod requests, observed usage and the class's Pod- or node-based billing before sign-off. Include Job templates and recheck memory limits against raised floors.
 
 Report the billed request delta clearly (for example, `100m -> 650m` adds `+550m` CPU per replica). When estimating the monthly USD delta, price the **full proposed** resources and **full current** resources in parallel and subtract in `agentic.fleet_query analyze` (for example, `python3 -m agentic.fleet_query price --cpu-cores 0.65 --memory-gib 4 --mode autopilot --region <region> --offline` minus `--cpu-cores 0.10 --memory-gib 4`, using `--mode standard` or `--mode autopilot` as appropriate for the baseline). **Do not** pass `--cpu-cores <delta> --memory-gib 0 --mode autopilot`: the Autopilot `1:1` ratio floor silently pads `0` GiB of memory up to `<delta>` GiB and overestimates a CPU-only delta.
 
@@ -75,11 +86,13 @@ Report the billed request delta clearly (for example, `100m -> 650m` adds `+550m
 
 Requires VPC-native networking, non-Extended release channel, and control plane `>= 1.33.1-gke.1107000`.
 
+`nodePoolAutoCreation.enabled` does not select Autopilot. Check `spec.autopilot.enabled`, ordered machine/Spot priorities, on-demand fallback and `whenUnsatisfiable` (including `DoNotScaleUp`). Keep the current class. Review a separate supported Autopilot class; copied priorities or a healthy class don't establish equivalent placement or cost. Test admission and canary placement under Spot scarcity, including the final fallback and exhausted tiers. Compare on-demand costs before promising parity. Verify actual consumers separately.
+
 1. **Phase 0:** Verify cluster meets prerequisites (`autopilot_migration_scan.py`).
 2. **Phase 1 PR:** Add the Autopilot-mode `ComputeClass` manifest (leaving existing Standard node pools untouched). Update ready workloads (or create canary copies) with adjusted Autopilot-compliant requests and `nodeSelector` targeting the ComputeClass. Leave hard blockers pinned to Standard pools.
-3. **Verify:** Confirm canary pods schedule and reach `Ready`, verify `PodDisruptionBudget` allows evictions, confirm no Autopilot admission rejections or OOMKills, and check memory/CPU usage and latency.
+3. **Verify:** Confirm canary pods schedule and reach `Ready`, check the live disruption allowance above, confirm no Autopilot admission rejections or OOMKills, and check memory/CPU usage and latency.
 4. **Cutover:** Shift remaining ready workloads in waves (canary -> non-prod -> prod).
-5. **Rollback:** Revert the `nodeSelector` (and optional request change) in Git; pods reschedule onto the untouched Standard node pool.
+5. **Rollback:** Verify Standard capacity first. Revert the `nodeSelector` (and optional request change) in Git and confirm scheduling, readiness and client success.
 6. **Phase 2 cleanup (separate PR after soak):** Once zero workloads remain on the legacy Standard pool (and any hard blockers are retired or replaced), cordon, drain, and delete the legacy pool.
 
 ### Option B: Dual-Cluster (New Autopilot Cluster)

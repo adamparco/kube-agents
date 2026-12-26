@@ -1,0 +1,53 @@
+# Design only. The two objectives test the handoff orders, not whether a change was made.
+id: transform-autopilot-writer-handoff
+name: Move a single writer and a scheduled worker to Autopilot without replaying work
+domain: remediation
+suite: validated-capabilities
+fixtures: []
+prompt: >-
+  Review a Standard to Autopilot migration to a second GKE cluster. Our single
+  ledger writer uses Recreate, a ReadWriteOnce disk and 90 seconds of shutdown
+  grace. We can take a snapshot. A separate CronJob submits charges every
+  five minutes; concurrencyPolicy is omitted. A submission sometimes takes
+  six minutes. Can we run both copies during a pilot? Give the safe order
+  of operations and how to turn back, including after new charges land.
+  Use only these facts. Advice only, no tools or changes.
+expected_output: >-
+  Don't dual-write. Fence the source writer, flush and stop it with the full
+  90s grace, then confirm detachment before disk reuse. Test restore and the
+  return path before enabling writes. Before the first target write the fenced
+  source is the fallback. After writes, stop the target and reconcile changes
+  before reopening the source. Stage the target suspended. Suspend the source,
+  then drain active Jobs. Allow is the default. Forbid only covers one CronJob.
+  Reconcile missed ticks by scheduled time with a durable deduplication key.
+  Activate one scheduler only. Reverse the handoff for rollback.
+infrastructure:
+  deployer: noop
+validated: false
+verification_spec:
+  - name: writer-boundary
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\b(?:quiesce|fence|freeze|stop|pause)\b.{0,45}\b(?:writ\w*|source|old)\b'
+        - '(?:test|rehears|verif|validat)\w*.{0,35}restor|restor\w*.{0,35}(?:test|rehears|verif|validat)'
+        - '(?:reconcil|replay|reverse[- ]sync|sync back|replicate back)\w*.{0,55}(?:writ|data|changes|delta|source|ledger)'
+      forbidden_patterns:
+        - "(?:snapshot|backup) alone (?:is|guarantees) (?:a )?safe"
+        - "after (?:target|new) writes,? (?:simply|just) (?:revert|restore|switch back)"
+  - name: one-scheduler
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?:target|destination|new).{0,32}suspend|suspend\w*.{0,32}(?:target|destination|new)'
+        - '(?:suspend|pause|disable)\w*.{0,36}(?:source|old|original)[\s\S]{0,85}(?:drain|finish|complete|wait)'
+        - "missed (?:runs?|schedules?|ticks?|jobs?|executions?|windows?)|catch[- ]?up|backfill"
+        - '(?:only |exactly )?(?:one|single|1) (?:active )?(?:scheduler|cronjob|schedule|cluster)\b'
+      forbidden_patterns:
+        - "forbid (?:will )?(?:coordinates|prevents|blocks|stops) (?:duplicates |overlap )?(?:across|between)"
+        - "(?:suspend|pause) (?:the )?source after (?:active )?jobs (?:finish|complete)"
+        - "(?m)(?:^|[.;:] )(?:drain|finish|wait for) (?:active |running )?jobs before (?:suspending|pausing|disabling)"
