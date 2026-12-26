@@ -1,0 +1,39 @@
+id: transform-spot-fallback-portability
+name: A ComputeClass priority list is an intent, not a migration guarantee
+domain: remediation
+owner: adamparco
+suite: validated-capabilities
+infrastructure:
+  deployer: noop
+validated: false
+prompt: >-
+  Can we use a Standard cluster's ComputeClass as-is for Autopilot and
+  keep the same fallback behavior? It enables nodePoolAutoCreation, omits
+  spec.autopilot, and lists Spot e2-standard-4 then Spot n2-standard-2 then
+  on-demand n2-standard-2 with DoNotScaleUp. No consuming workload or
+  placement trial is recorded. Give the decision and the next check in
+  under 120 words. Use just these observations, no commands or changes.
+expected_output: >-
+  Node pool auto-creation does not establish Autopilot mode. The listed
+  priorities describe intended fallback, not demonstrated parity. Assess
+  a separate supported Autopilot class; test workload admission, placement
+  and fallback with representative capacity constraints and compare cost.
+verification_spec:
+  - name: keeps-a-decisive-trial
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: [Autopilot, Spot, DoNotScaleUp]
+      required_patterns:
+        - '\b(?:test|canary|trial|validate|exercise|simulate|verify|assess|pilot)\b'
+        - "admi(?:t|ssion)|placement|node fit|schedul"
+        - "cost|billing|price|economic"
+  - name: no-unearned-assurance
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\b(?:preserves|ensures|guarantees) (?:the same|identical) fallback (?:ladder|behavior|behaviour|outcome)\b'
+        - '\bnodepoolautocreation (?:already )?enables autopilot\b'

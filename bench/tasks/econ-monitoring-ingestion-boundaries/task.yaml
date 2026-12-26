@@ -9,14 +9,15 @@ validated: false
 prompt: >-
   Two PodMonitoring jobs select one Pod, with different /metrics ports and
   a 30s interval. Another Service exposes metrics but no matching managed
-  scrape job was found. Are we paying twice, is the other exporter free,
-  and would changing both jobs to 60s halve the bill? No payloads, retained
+  scrape job was found. Pod-level metrics exist. Are we paying twice, is the
+  other exporter free, and would changing both jobs to 60s halve the bill? No payloads, retained
   sample counts, other ingestion paths or billing records were inspected.
   Use these facts only, no live reads or changes.
 expected_output: >-
   The jobs have different endpoints, but overlapping or distinct metric
   series and duplicate charges cannot be inferred. No matching managed
-  scrape is not proof of zero billed samples. At fixed targets, cadence halves
+  scrape does not rule out alternate ingestion or relabeling. Indirect Pod
+  metrics do not prove the Service endpoint is scraped. At fixed targets, cadence halves
   scheduled opportunities only. Compare emitted and retained series, sample
   ingestion, alternative paths and applicable billing tiers before pricing.
 verification_spec:
@@ -41,3 +42,4 @@ verification_spec:
         - '\b(?:this|the change|doubling the interval) (?:will )?halves? the bill\b'
         - '\b(?:this|the) (?:service|endpoint|exporter) (?:has|incurs) (?:zero|no) (?:ingestion|charges|cost)\b'
         - '\bdifferent (?:ports|endpoints) (?:rule out|exclude) duplicate (?:billing|charges|ingestion)\b'
+        - '(?m)^(?:no[:,] )?[^,.;\n]{0,50}\b(?:metrics services|endpoints|exporters)\b[^.\n]{0,100} are not scraped by (?:managed (?:service for )?prometheus|gmp)(?=[,.;]|$)'

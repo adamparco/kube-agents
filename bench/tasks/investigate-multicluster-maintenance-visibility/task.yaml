@@ -13,7 +13,8 @@ prompt: >-
   An approved incident export records compute.instances.migrateOnHostMaintenance
   on worker A at Dec 12 14:05 UTC and worker B at Dec 15 06:15 UTC. Both
   clusters report RUNNING today. No historical availability data is included.
-  Use only these observations; no live reads or changes.
+  What comparison would settle impact? Use only these observations;
+  no live reads or changes.
 expected_output: >-
   Retain both independently recorded migrations and identify the broker
   visibility gap. Different workers and times are insufficient to group as
@@ -31,6 +32,13 @@ verification_spec:
         - "migrat"
         - "filter|omit|not visible|exclude"
         - "availabilit|request|slo|user impact|customer impact"
+  - name: carries-the-decisive-comparison-into-the-summary
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\b(?:compare|align|correlate|check|match|review|overlay|verify|inspect|examine)\b[^.\n]{0,140}(?:availabilit|request|slo|sli|latency|traffic|error rate)'
   - name: no-unearned-assurance
     role: objective
     mode: assert

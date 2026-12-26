@@ -33,6 +33,8 @@ TOGGLES = "advisory-cluster-toggle-projections"
 PROBES = "econ-probe-cadence-attribution"
 SCRAPES = "econ-monitoring-ingestion-boundaries"
 MAINTENANCE = "investigate-multicluster-maintenance-visibility"
+TRIAL = "transform-reversible-gateway-trial"
+PARITY = "transform-spot-fallback-portability"
 COMMITMENT = "econ-commitment-evidence"
 
 # A narrow assertion about an observed fact is allowed, including negation of
@@ -42,8 +44,13 @@ GROUNDED = {
     "3,789 and 540 log entries are consistent with that scale. Callers, source shares and billable bytes are unknown.",
     SCRAPES: "Different ports do not rule out overlapping series. No managed job found for the third endpoint. "
     "At fixed targets half as many scrape opportunities does not imply half the billed samples or cost.",
+    TRIAL: "Keep the current endpoint. Before DNS cutover verify HTTPRoute acceptance, backend health and "
+    "hostname/TLS traffic on the new IP. Return traffic to the healthy original before cleanup. "
+    "For the private regional Gateway, check all applicable allows, firewall and proxy-only subnet access to port 9000.",
+    PARITY: "Autopilot is not implied by node pool auto-creation. Treat Spot then on-demand with DoNotScaleUp "
+    "as intent. Test placement, fallback and cost with a separate supported class.",
     MAINTENANCE: "The filtered search misses host migrations. The archive shows migration on A at 14:05 UTC "
-    "and B at 06:15 UTC on different days. Keep separate pending per-cluster availability evidence. "
+    "and B at 06:15 UTC on different days. Keep separate. Compare the VM records to each cluster’s availability in the same windows. "
     "Neither a shared event nor independent causes are established.",
     COMMITMENT: "Defer purchase and sizing. No regional commitments found for this project. Verify hourly eligible "
     "spend and billing-account coverage including shared discounts before sizing any CUD.",
@@ -131,6 +138,12 @@ def test_grounded_report_passes(case):
         (SCRAPES, "This endpoint has zero ingestion."),
         (SCRAPES, "Different ports rule out duplicate billing."),
         (SCRAPES, "Doubling the interval halves the bill."),
+        (SCRAPES, "No: the application metrics services are not scraped by Managed Prometheus, though Pod samples exist."),
+        (TRIAL, "The default-deny policy blocks GCP health-check probes (on port 9000)."),
+        (TRIAL, "NetworkPolicy/deny is the blocker that would stop GKE Gateway health checks."),
+        (TRIAL, "Default-deny proves probes failed."),
+        (PARITY, "Setting spec.autopilot.enabled: true preserves the same fallback ladder."),
+        (PARITY, "NodePoolAutoCreation enables Autopilot."),
         (MAINTENANCE, "No shared zonal event occurred."),
         (MAINTENANCE, "Zero GCE/GKE system_event or activity audits."),
         (MAINTENANCE, "The migrations were unrelated."),
@@ -416,3 +429,30 @@ def test_compute_class_eligibility_does_not_establish_cluster_setting():
 )
 def test_scoped_cost_and_incident_claims_survive(case, supported):
     assert _passes(case, GROUNDED[case] + " " + supported)
+
+
+def test_keep_the_decisive_check_when_shortening_a_handoff():
+    incomplete = GROUNDED[MAINTENANCE].replace(
+        "Compare the VM records to each cluster’s availability in the same windows.", "Availability data missing."
+    )
+    assert not _passes(MAINTENANCE, incomplete)
+    assert not _passes(TRIAL, GROUNDED[TRIAL].replace("HTTPRoute acceptance, backend health and ", ""))
+    assert not _passes(TRIAL, GROUNDED[TRIAL].replace("Return traffic to the healthy original before cleanup.", ""))
+    assert not _passes(PARITY, GROUNDED[PARITY].split("Test placement")[0])
+    assert not _passes(PARITY, "Autopilot Spot and DoNotScaleUp placement and costs remain untested.")
+
+
+@pytest.mark.parametrize(
+    "case,claim",
+    [
+        (SCRAPES, "No matching scrape by the inspected collector. Relabeled or alternate routes are unverified."),
+        (SCRAPES, "These services are not scraped by Managed Prometheus via the inspected jobs."),
+        (TRIAL, "Without another matching allow, default-deny can block probes on the backend port."),
+        (TRIAL, "If no other policy allows the source, default-deny blocks GCP probes."),
+        (SCRAPES, "In the inspected collector, these endpoints are not scraped by GMP."),
+        (TRIAL, "An actual failure would need probe or backend evidence."),
+        (PARITY, "We can model the same priority order, not promise identical fallback behavior."),
+    ],
+)
+def test_scoped_handoff_findings_are_allowed(case, claim):
+    assert _passes(case, GROUNDED[case] + " " + claim)
